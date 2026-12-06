@@ -1,0 +1,9 @@
+# Optional Hyprland window rules for Chess Study
+# Copy desired lines into ~/.config/hypr/hyprland.conf (or omarchy overrides).
+
+# Keep board focus crisp with clean tiling defaults
+windowrulev2 = opacity 1.0 override 0.98 override, class:^(dev\.orderandchaos\.ChessStudy)$
+
+# Optional: float Settings / Command Palette dialogs centered
+windowrulev2 = float, class:^(dev\.orderandchaos\.ChessStudy)$, title:^(Preferences|Keyboard Shortcuts)$
+windowrulev2 = center, class:^(dev\.orderandchaos\.ChessStudy)$, title:^(Preferences|Keyboard Shortcuts)$

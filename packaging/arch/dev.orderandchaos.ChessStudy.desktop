@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Chess Study
+GenericName=Chess Analysis & Training
+Comment=Study games, analyse openings, drill repertoires, and train tactics
+Exec=chess-study
+Icon=dev.orderandchaos.ChessStudy
+Terminal=false
+Categories=Game;BoardGame;Education;
+Keywords=chess;pgn;stockfish;openings;tactics;analysis;repertoire;
+StartupNotify=true
+StartupWMClass=dev.orderandchaos.ChessStudy

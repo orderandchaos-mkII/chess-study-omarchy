@@ -1,0 +1,40 @@
+{
+  "source": "https://api.chess.com/pub/player/erik/games/2009/10",
+  "retrieved": "2026-10-20",
+  "transport": "web research fetch, first complete public game record only",
+  "games": [
+    {
+      "url": "https://www.chess.com/game/daily/29099782",
+      "pgn": "[Event \"Let's Play!\"]\n[Site \"Chess.com\"]\n[Date \"2009.10.01\"]\n[Round \"-\"]\n[White \"Mainline_Novelty\"]\n[Black \"erik\"]\n[Result \"1-0\"]\n[CurrentPosition \"r2q1rk1/3nppbp/2pp1np1/pp4Nb/3PP1P1/PBN1B2P/1PPQ1P2/R3K2R b KQ g3 1 12\"]\n[Timezone \"UTC\"]\n[ECO \"B06\"]\n[ECOUrl \"https://www.chess.com/openings/Modern-Defense-Standard-Two-Knights-Suttles-Variation-5.Be3-Nf6-6.Qd2\"]\n[UTCDate \"2009.10.01\"]\n[UTCTime \"23:14:41\"]\n[WhiteElo \"1633\"]\n[BlackElo \"1920\"]\n[TimeControl \"1/259200\"]\n[Termination \"Mainline_Novelty won by resignation\"]\n[StartTime \"23:14:41\"]\n[EndDate \"2009.10.04\"]\n[EndTime \"15:38:54\"]\n[Link \"https://www.chess.com/game/daily/29099782\"]\n\n1. e4 d6 2. d4 Nf6 3. Nc3 g6 4. Be3 Bg7 5. Qd2 c6 6. Nf3 Bg4 7. Bc4 b5 8. Bb3 a5 9. a3 Nbd7 10. Ng5 O-O 11. h3 Bh5 12. g4 1-0\n",
+      "time_control": "1/259200",
+      "end_time": 1254670734,
+      "rated": true,
+      "accuracies": {
+        "white": 96.18,
+        "black": 83.72
+      },
+      "tcn": "mCZRlB!Tbs2Ucu92dlYQgv6EfAXHArWGiq5ZvM8!pxENoE",
+      "uuid": "3277772e-aee0-11de-830e-00000001000b",
+      "initial_setup": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+      "fen": "r2q1rk1/3nppbp/2pp1np1/pp4Nb/3PP1P1/PBN1B2P/1PPQ1P2/R3K2R b KQ g3 1 12",
+      "start_time": 1254438881,
+      "time_class": "daily",
+      "rules": "chess",
+      "white": {
+        "rating": 1633,
+        "result": "win",
+        "@id": "https://api.chess.com/pub/player/mainline_novelty",
+        "username": "Mainline_Novelty",
+        "uuid": "9c535e34-2dd0-11dd-8006-000000000000"
+      },
+      "black": {
+        "rating": 1920,
+        "result": "resigned",
+        "@id": "https://api.chess.com/pub/player/erik",
+        "username": "erik",
+        "uuid": "fe696c00-fcba-11db-8029-000000000000"
+      },
+      "eco": "https://www.chess.com/openings/Modern-Defense-Standard-Two-Knights-Suttles-Variation-5.Be3-Nf6-6.Qd2"
+    }
+  ]
+}

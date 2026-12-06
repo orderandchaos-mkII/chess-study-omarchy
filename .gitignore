@@ -1,0 +1,14 @@
+target/
+**/*.rs.bk
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.wav
+*.bin
+.DS_Store
+
+# Arch makepkg outputs
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/*.pkg.tar.*

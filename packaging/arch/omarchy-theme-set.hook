@@ -1,0 +1,4 @@
+#!/bin/sh
+# Install to ~/.config/omarchy/hooks/theme-set (chmod +x) to push instant
+# theme reloads to a running Chess Study instance on Super+Alt+Space switches.
+pkill -USR1 -x chess-study 2>/dev/null || true

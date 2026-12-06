@@ -1,0 +1,49 @@
+# Maintainer: Sean Cooper <1910955+OrderAndCh4oS@users.noreply.github.com>
+pkgname=chess-study
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native GTK 4 / Libadwaita chess study workspace for Omarchy"
+arch=('x86_64' 'aarch64')
+url="https://github.com/OrderAndCh4oS/chess-study-omarchy"
+license=('MIT')
+depends=('gtk4' 'libadwaita' 'curl')
+makedepends=('cargo' 'pkgconf')
+optdepends=(
+  'stockfish: local UCI engine evaluation, game reviews, and Training Gym'
+  'whisper.cpp: optional on-device voice note transcription (whisper-cli)'
+)
+options=('!lto')
+
+build() {
+  cd "${startdir}/../.."
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked --workspace
+}
+
+check() {
+  cd "${startdir}/../.."
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --release --locked --workspace
+}
+
+package() {
+  cd "${startdir}/../.."
+  install -Dm755 target/release/chess-study-cli "${pkgdir}/usr/bin/chess-study-cli"
+  if [[ -f target/release/chess-study ]]; then
+    install -Dm755 target/release/chess-study "${pkgdir}/usr/bin/chess-study"
+  fi
+  install -Dm644 packaging/arch/dev.orderandchaos.ChessStudy.desktop \
+    "${pkgdir}/usr/share/applications/dev.orderandchaos.ChessStudy.desktop"
+  install -Dm644 assets/icons/dev.orderandchaos.ChessStudy.svg \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/dev.orderandchaos.ChessStudy.svg"
+
+  install -dm755 "${pkgdir}/usr/share/chess-study/pieces"
+  install -dm755 "${pkgdir}/usr/share/chess-study/textures"
+  install -m644 assets/pieces/*.svg "${pkgdir}/usr/share/chess-study/pieces/"
+  install -m644 assets/textures/*.jpg "${pkgdir}/usr/share/chess-study/textures/"
+
+  install -dm755 "${pkgdir}/usr/share/licenses/${pkgname}"
+  install -m644 assets/licenses/* "${pkgdir}/usr/share/licenses/${pkgname}/"
+}

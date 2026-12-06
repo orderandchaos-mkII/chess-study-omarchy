@@ -1,0 +1,34 @@
+Chess Study board artwork
+
+The UI palette uses the user-supplied Coppola anchors: #AD5228, #608775,
+#E7DEC2, #8A836B, #211D17. Piece SVGs remain crisp black and white.
+
+Wood Table 001 by Dimitrios Savva and Rico Cilliers / Poly Haven. CC0.
+Source: https://polyhaven.com/a/wood_table_001
+Licence: https://polyhaven.com/license
+File: wood_table_001_diff_1k.jpg, distributed here as wood-table.jpg.
+
+Wood 049 by Lennart Demes / ambientCG. CC0.
+Source: https://ambientcg.com/view?id=Wood049
+Licence: https://docs.ambientcg.com/license/
+File: Wood049_1K-JPG_Color.jpg, distributed here as wood-oak.jpg.
+
+Both texture images are unmodified. Colour and grain intensity are applied
+by CSS. Walnut, Honey oak, Rosewood and Olive ash are UI finish names, not
+claims that these source textures depict four different wood species.
+
+Cburnett by Colin M. L. Burnett. GPL-2.0-or-later.
+Merida by Armando Hernandez Marroquin. GPL-2.0-or-later.
+Chessnut by Alexis Luengas. Apache-2.0.
+Original Chessnut project: https://github.com/LexLuengas/chessnut-pieces
+
+All 36 SVGs are unmodified, renamed with their set as a prefix.
+Downloaded from lichess-org/lila commit:
+104a754b35740129fade423f920ad6de965031dd
+Source: https://github.com/lichess-org/lila/tree/104a754b35740129fade423f920ad6de965031dd/public/piece
+Attribution: https://github.com/lichess-org/lila/blob/104a754b35740129fade423f920ad6de965031dd/COPYING.md
+Licence texts are bundled in ../licenses.
+https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
+https://www.apache.org/licenses/LICENSE-2.0
+
+Retrieved 6 November 2026. No Lichess application code is included.
