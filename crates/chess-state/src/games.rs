@@ -70,6 +70,69 @@ impl GamesTab {
     }
 }
 
+/// Quick date range presets shown directly on `Games → Overview`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateRangePreset {
+    Days7,
+    Days30,
+    Days90,
+    Year1,
+    Ytd,
+    All,
+}
+
+impl DateRangePreset {
+    pub const ALL: [Self; 6] = [
+        Self::Days7,
+        Self::Days30,
+        Self::Days90,
+        Self::Year1,
+        Self::Ytd,
+        Self::All,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Days7 => "7d",
+            Self::Days30 => "30d",
+            Self::Days90 => "90d",
+            Self::Year1 => "1y",
+            Self::Ytd => "YTD",
+            Self::All => "All",
+        }
+    }
+
+    /// Computes inclusive `(date_from, date_to)` strings (`YYYY-MM-DD`, UTC) relative to `now_unix`.
+    pub fn range_utc(self, now_unix: i64) -> (String, String) {
+        let today_days = now_unix.div_euclid(86_400);
+        let fmt = |d: i64| {
+            let (y, m, day) = civil_from_days(d);
+            format!("{y:04}-{m:02}-{day:02}")
+        };
+        match self {
+            Self::Days7 => (fmt(today_days - 6), String::new()),
+            Self::Days30 => (fmt(today_days - 29), String::new()),
+            Self::Days90 => (fmt(today_days - 89), String::new()),
+            Self::Year1 => (fmt(today_days - 364), String::new()),
+            Self::Ytd => {
+                let (y, _, _) = civil_from_days(today_days);
+                (format!("{y:04}-01-01"), String::new())
+            }
+            Self::All => (String::new(), String::new()),
+        }
+    }
+
+    /// Detects whether `(date_from, date_to)` matches one of the standard presets.
+    pub fn detect(date_from: &str, date_to: &str, now_unix: i64) -> Option<Self> {
+        let df = date_from.trim().replace('.', "-");
+        let dt = date_to.trim().replace('.', "-");
+        Self::ALL.into_iter().find(|&p| {
+            let (pf, pt) = p.range_utc(now_unix);
+            df == pf && dt == pt
+        })
+    }
+}
+
 /// Toggleable trend chart displayed inside `Games → Overview`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverviewChartMode {
@@ -454,6 +517,10 @@ impl GameFilterState {
             let t = s.trim();
             (!t.is_empty()).then(|| t.to_ascii_uppercase())
         };
+        let pgn_date = |s: &str| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.replace('-', "."))
+        };
         Some(Filters {
             collection,
             fen: None,
@@ -464,8 +531,8 @@ impl GameFilterState {
             color,
             eco_from: eco_clean(&self.eco_from),
             eco_to: eco_clean(&self.eco_to),
-            date_from: non_empty(&self.date_from),
-            date_to: non_empty(&self.date_to),
+            date_from: pgn_date(&self.date_from),
+            date_to: pgn_date(&self.date_to),
             event: non_empty(&self.event),
             result: self.result.clone(),
             time_category: store_speed,
@@ -1467,6 +1534,35 @@ mod tests {
         assert_eq!(format_unix_date(ts), "2026-12-07");
         let end = parse_date_end_exclusive_utc("2026-12-07").unwrap();
         assert_eq!(end - ts, 86_400);
+
+        let (f7, t7) = DateRangePreset::Days7.range_utc(ts);
+        assert_eq!((f7.as_str(), t7.as_str()), ("2026-12-01", ""));
+        assert_eq!(
+            DateRangePreset::detect(&f7, &t7, ts),
+            Some(DateRangePreset::Days7)
+        );
+        assert_eq!(
+            DateRangePreset::detect("2026-01-01", "", ts),
+            Some(DateRangePreset::Ytd)
+        );
+        assert_eq!(
+            DateRangePreset::detect("", "", ts),
+            Some(DateRangePreset::All)
+        );
+        assert_eq!(
+            DateRangePreset::detect("2026-05-01", "2026-06-01", ts),
+            None
+        );
+
+        let gf = GameFilterState {
+            database: Some("Test".into()),
+            date_from: "2026-11-01".into(),
+            date_to: "2026-12-07".into(),
+            ..Default::default()
+        };
+        let sf = gf.to_store_filters(None, 0).unwrap();
+        assert_eq!(sf.date_from.as_deref(), Some("2026.11.01"));
+        assert_eq!(sf.date_to.as_deref(), Some("2026.12.07"));
 
         let report = json!({
             "summary": {

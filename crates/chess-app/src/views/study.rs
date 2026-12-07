@@ -10,7 +10,7 @@ use crate::{
 };
 use chess_state::{
     EngineWorkerState, ExplorerScope, StudyTab,
-    board::{PieceColor, parse_uci_squares},
+    board::{AnnotationColor, Arrow, Highlight, PieceColor, parse_uci_squares},
     config::AppConfig,
     eval::{EvalScore, GradeCounts},
     study::{PlayVsEngine, StudyState},
@@ -72,6 +72,12 @@ pub enum StudyAction {
     ExportPgn,
     SaveLineToRepertoire,
     CommentChanged(String),
+    ClearComment,
+    ToggleMoveNag(u8),
+    BoardAnnotationsChanged(Vec<Highlight>, Vec<Arrow>),
+    ClearBoardAnnotations,
+    SetAnnotationColor(AnnotationColor),
+    ToggleDrawMode(bool),
     ExplorerSelectDb(String),
     ExplorerSetScope(ExplorerScope),
     ExplorerToggleVariations(bool),
@@ -93,8 +99,12 @@ pub struct StudyView {
     top_dot: gtk::Box,
     top_player: gtk::Label,
     top_result: gtk::Label,
+    top_clock_box: gtk::Box,
+    top_clock_lbl: gtk::Label,
     bottom_dot: gtk::Box,
     bottom_player: gtk::Label,
+    bottom_clock_box: gtk::Box,
+    bottom_clock_lbl: gtk::Label,
     board: BoardWidget,
     nav_first: gtk::Button,
     nav_prev: gtk::Button,
@@ -108,7 +118,15 @@ pub struct StudyView {
     opening_label: gtk::Label,
     opening_help: gtk::MenuButton,
     moves_widget: MovesWidget,
-    comment_entry: gtk::Entry,
+    note_header_label: gtk::Label,
+    nag_buttons: [(u8, gtk::ToggleButton); 6],
+    clear_comment_btn: gtk::Button,
+    comment_view: gtk::TextView,
+    comment_placeholder: gtk::Label,
+    draw_mode_btn: gtk::ToggleButton,
+    swatch_buttons: [(AnnotationColor, gtk::ToggleButton); 4],
+    marks_status_label: gtk::Label,
+    clear_marks_btn: gtk::Button,
     personal_record_label: gtk::Label,
 
     // Explorer tab
@@ -233,9 +251,31 @@ impl StudyView {
             .label("*")
             .css_classes(["chess-pill", "tabular-nums", "dim-label"])
             .build();
+        let make_clock_pill = || {
+            let pill = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(5)
+                .valign(gtk::Align::Center)
+                .halign(gtk::Align::End)
+                .visible(false)
+                .css_classes(["chess-clock", "inactive"])
+                .build();
+            let icon = gtk::Image::builder()
+                .icon_name("preferences-system-time-symbolic")
+                .pixel_size(12)
+                .valign(gtk::Align::Center)
+                .css_classes(["chess-clock-icon"])
+                .build();
+            let lbl = gtk::Label::builder().label("0:00").xalign(1.0).build();
+            pill.append(&icon);
+            pill.append(&lbl);
+            (pill, lbl)
+        };
+        let (top_clock_box, top_clock_lbl) = make_clock_pill();
         top_bar.append(&top_dot);
         top_bar.append(&top_player);
         top_bar.append(&top_result);
+        top_bar.append(&top_clock_box);
         let top_clamp = wrap_clamp(top_bar.upcast_ref());
         board_col.append(&top_clamp);
 
@@ -259,6 +299,12 @@ impl StudyView {
         {
             let cb = Rc::clone(&on_action);
             board.connect_move(move |uci| cb(StudyAction::PlayUci(uci)));
+        }
+        {
+            let cb = Rc::clone(&on_action);
+            board.connect_annotations(move |hls, arrs| {
+                cb(StudyAction::BoardAnnotationsChanged(hls, arrs));
+            });
         }
         board_col.append(board.widget());
 
@@ -288,9 +334,11 @@ impl StudyView {
             let cb = Rc::clone(&on_action);
             flip_btn.connect_clicked(move |_| cb(StudyAction::FlipBoard));
         }
+        let (bottom_clock_box, bottom_clock_lbl) = make_clock_pill();
         bottom_bar.append(&bottom_dot);
         bottom_bar.append(&bottom_player);
         bottom_bar.append(&flip_btn);
+        bottom_bar.append(&bottom_clock_box);
         let bottom_clamp = wrap_clamp(bottom_bar.upcast_ref());
         board_col.append(&bottom_clamp);
 
@@ -464,22 +512,221 @@ impl StudyView {
         let moves_widget = MovesWidget::new();
         moves_page.append(moves_widget.widget());
 
-        moves_page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        let comment_entry = gtk::Entry::builder()
-            .placeholder_text("Add a note at current move…")
-            .primary_icon_name("document-edit-symbolic")
+        // Multiline Note & Board Annotation card
+        let note_card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(5)
             .margin_top(2)
+            .css_classes(["chess-note-card"])
+            .build();
+
+        // Row 1: Move header + NAG glyphs (! ? !! ?? !? ?!) + Clear comment button
+        let note_hdr = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .build();
+        let note_header_label = gtk::Label::builder()
+            .label("NOTE")
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["chess-section-label"])
+            .build();
+        note_hdr.append(&note_header_label);
+
+        let nag_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(2)
+            .build();
+        let make_nag_btn = |nag: u8, glyph: &str, tip: &str| {
+            let btn = gtk::ToggleButton::builder()
+                .label(glyph)
+                .tooltip_text(tip)
+                .can_focus(false)
+                .css_classes(["flat", "chess-nag-btn"])
+                .build();
+            let cb = Rc::clone(&on_action);
+            let guard = Rc::clone(&syncing_ui);
+            btn.connect_toggled(move |_| {
+                if !guard.get() {
+                    cb(StudyAction::ToggleMoveNag(nag));
+                }
+            });
+            nag_row.append(&btn);
+            (nag, btn)
+        };
+        let nag_buttons = [
+            make_nag_btn(1, "!", "Good move (!)"),
+            make_nag_btn(2, "?", "Mistake (?)"),
+            make_nag_btn(3, "!!", "Brilliant move (!!)"),
+            make_nag_btn(4, "??", "Blunder (??)"),
+            make_nag_btn(5, "!?", "Interesting move (!?)"),
+            make_nag_btn(6, "?!", "Dubious move (?!)"),
+        ];
+        note_hdr.append(&nag_row);
+
+        let clear_comment_btn = gtk::Button::builder()
+            .icon_name("user-trash-symbolic")
+            .tooltip_text("Remove comment on this move")
+            .can_focus(false)
+            .sensitive(false)
+            .css_classes(["flat", "chess-nag-btn"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            clear_comment_btn.connect_clicked(move |_| cb(StudyAction::ClearComment));
+        }
+        note_hdr.append(&clear_comment_btn);
+        note_card.append(&note_hdr);
+
+        // Row 2: Scrollable multiline TextView with subtle placeholder overlay
+        let comment_view = gtk::TextView::builder()
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .accepts_tab(false)
+            .left_margin(8)
+            .right_margin(8)
+            .top_margin(6)
+            .bottom_margin(6)
+            .hexpand(true)
+            .vexpand(false)
+            .css_classes(["chess-note-view"])
+            .build();
+        let comment_placeholder = gtk::Label::builder()
+            .label("Write a note on this move…")
+            .xalign(0.0)
+            .yalign(0.0)
+            .margin_start(9)
+            .margin_top(6)
+            .can_target(false)
+            .css_classes(["dim-label", "caption"])
             .build();
         {
             let cb = Rc::clone(&on_action);
             let guard = Rc::clone(&syncing_ui);
-            comment_entry.connect_changed(move |entry| {
+            let ph = comment_placeholder.clone();
+            comment_view.buffer().connect_changed(move |buf| {
+                let text = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), false)
+                    .to_string();
+                ph.set_visible(text.is_empty());
                 if !guard.get() {
-                    cb(StudyAction::CommentChanged(entry.text().to_string()));
+                    cb(StudyAction::CommentChanged(text));
                 }
             });
         }
-        moves_page.append(&comment_entry);
+        let comment_overlay = gtk::Overlay::builder().child(&comment_view).build();
+        comment_overlay.add_overlay(&comment_placeholder);
+        let comment_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .height_request(92)
+            .hexpand(true)
+            .vexpand(false)
+            .propagate_natural_height(false)
+            .css_classes(["chess-note-scroll"])
+            .child(&comment_overlay)
+            .build();
+        note_card.append(&comment_scroll);
+
+        // Row 3: Board annotation toolbar (Draw toggle + 4 color swatches + Clear marks)
+        let ann_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(5)
+            .build();
+        let draw_inner = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .build();
+        draw_inner.append(
+            &gtk::Image::builder()
+                .icon_name("document-edit-symbolic")
+                .pixel_size(12)
+                .build(),
+        );
+        draw_inner.append(&gtk::Label::new(Some("Draw")));
+        let draw_mode_btn = gtk::ToggleButton::builder()
+            .child(&draw_inner)
+            .can_focus(false)
+            .tooltip_text("Draw mode: left-click to highlight square, left-drag for arrow (or right-click anytime; Shift/Ctrl/Alt change color)")
+            .css_classes(["flat", "chess-draw-btn"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            let guard = Rc::clone(&syncing_ui);
+            draw_mode_btn.connect_toggled(move |btn| {
+                if !guard.get() {
+                    cb(StudyAction::ToggleDrawMode(btn.is_active()));
+                }
+            });
+        }
+        ann_row.append(&draw_mode_btn);
+
+        let swatch_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .valign(gtk::Align::Center)
+            .build();
+        let make_swatch = |color: AnnotationColor, css: &str, group: Option<&gtk::ToggleButton>| {
+            let btn = gtk::ToggleButton::builder()
+                .can_focus(false)
+                .valign(gtk::Align::Center)
+                .tooltip_text(format!("{} highlight / arrow", color.label()))
+                .css_classes(["chess-swatch", css])
+                .build();
+            if let Some(g) = group {
+                btn.set_group(Some(g));
+            }
+            let cb = Rc::clone(&on_action);
+            let guard = Rc::clone(&syncing_ui);
+            btn.connect_toggled(move |b| {
+                if !guard.get() && b.is_active() {
+                    cb(StudyAction::SetAnnotationColor(color));
+                }
+            });
+            swatch_row.append(&btn);
+            btn
+        };
+        let sw_g = make_swatch(AnnotationColor::Green, "green", None);
+        let sw_r = make_swatch(AnnotationColor::Red, "red", Some(&sw_g));
+        let sw_y = make_swatch(AnnotationColor::Yellow, "yellow", Some(&sw_g));
+        let sw_b = make_swatch(AnnotationColor::Blue, "blue", Some(&sw_g));
+        syncing_ui.set(true);
+        sw_g.set_active(true);
+        syncing_ui.set(false);
+        let swatch_buttons = [
+            (AnnotationColor::Green, sw_g),
+            (AnnotationColor::Red, sw_r),
+            (AnnotationColor::Yellow, sw_y),
+            (AnnotationColor::Blue, sw_b),
+        ];
+        ann_row.append(&swatch_row);
+
+        let marks_status_label = gtk::Label::builder()
+            .label("Right-click board")
+            .xalign(1.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["caption", "dim-label", "tabular-nums"])
+            .build();
+        ann_row.append(&marks_status_label);
+
+        let clear_marks_btn = gtk::Button::builder()
+            .icon_name("edit-clear-symbolic")
+            .tooltip_text(
+                "Remove all highlights and arrows on this move (right-click a mark to remove one)",
+            )
+            .can_focus(false)
+            .sensitive(false)
+            .css_classes(["flat", "chess-nag-btn"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            clear_marks_btn.connect_clicked(move |_| cb(StudyAction::ClearBoardAnnotations));
+        }
+        ann_row.append(&clear_marks_btn);
+        note_card.append(&ann_row);
+
+        moves_page.append(&note_card);
 
         let personal_record_label = gtk::Label::builder()
             .xalign(0.0)
@@ -901,8 +1148,12 @@ impl StudyView {
             top_dot,
             top_player,
             top_result,
+            top_clock_box,
+            top_clock_lbl,
             bottom_dot,
             bottom_player,
+            bottom_clock_box,
+            bottom_clock_lbl,
             board,
             nav_first,
             nav_prev,
@@ -919,7 +1170,15 @@ impl StudyView {
             opening_label,
             opening_help,
             moves_widget,
-            comment_entry,
+            note_header_label,
+            nag_buttons,
+            clear_comment_btn,
+            comment_view,
+            comment_placeholder,
+            draw_mode_btn,
+            swatch_buttons,
+            marks_status_label,
+            clear_marks_btn,
             personal_record_label,
             explorer_db_dropdown,
             explorer_db_names,
@@ -1113,6 +1372,66 @@ impl StudyView {
             self.top_result.add_css_class("active");
         }
 
+        // Chess.com-style digital player clocks (visible only on games with `[%clk ...]` tags)
+        let at_decided_end = is_over
+            || (st.result_tag() != "*"
+                && st
+                    .game
+                    .nodes
+                    .get(st.current_node)
+                    .is_some_and(|n| n.children.is_empty()));
+        if let Some(clocks) = st.current_clocks() {
+            let apply_clock = |pill: &gtk::Box, lbl: &gtk::Label, side: PieceColor| {
+                let (secs, last_spent, side_name) = match side {
+                    PieceColor::White => (clocks.white_secs, clocks.white_last_spent, "White"),
+                    PieceColor::Black => (clocks.black_secs, clocks.black_last_spent, "Black"),
+                };
+                let Some(s) = secs else {
+                    pill.set_visible(false);
+                    return;
+                };
+                lbl.set_label(&chess_state::moves::format_clock_pill(s));
+                pill.remove_css_class("white");
+                pill.remove_css_class("black");
+                pill.remove_css_class("active");
+                pill.remove_css_class("inactive");
+                pill.remove_css_class("low");
+                pill.remove_css_class("critical");
+                pill.add_css_class(if side == PieceColor::White {
+                    "white"
+                } else {
+                    "black"
+                });
+                let is_active = !at_decided_end && side == turn_side;
+                pill.add_css_class(if is_active { "active" } else { "inactive" });
+                if s < 20.0 {
+                    pill.add_css_class("critical");
+                } else if s < 60.0 {
+                    pill.add_css_class("low");
+                }
+                let mut tip = format!(
+                    "{side_name} clock: {}",
+                    chess_state::moves::format_clock_exact(s)
+                );
+                if let Some(sp) = last_spent {
+                    tip.push_str(&format!(
+                        " · Last move: {}",
+                        chess_state::moves::format_think_time(sp)
+                    ));
+                }
+                if let Some(ref tc) = clocks.time_control_label {
+                    tip.push_str(&format!(" · Time control: {tc}"));
+                }
+                pill.set_tooltip_text(Some(&tip));
+                pill.set_visible(true);
+            };
+            apply_clock(&self.top_clock_box, &self.top_clock_lbl, top.side);
+            apply_clock(&self.bottom_clock_box, &self.bottom_clock_lbl, bottom.side);
+        } else {
+            self.top_clock_box.set_visible(false);
+            self.bottom_clock_box.set_visible(false);
+        }
+
         // Navigation button availability
         let can_back = st.current_node > 0;
         let can_forward = st
@@ -1161,6 +1480,9 @@ impl StudyView {
                 m.interaction.cursor = saved_cursor;
             } else {
                 m.interaction.last_move = st.interaction.last_move;
+                m.interaction.highlights = st.interaction.highlights.clone();
+                m.interaction.arrows = st.interaction.arrows.clone();
+                m.interaction.preserve_annotations = true;
             }
             m.palette = palette.clone();
             m.preset = config.board_preset;
@@ -1171,6 +1493,8 @@ impl StudyView {
             m.show_eval_bar = st.show_eval_bar;
             m.eval_score = displayed_eval;
             m.input_locked = input_locked;
+            m.annotation_color = st.annotation_color;
+            m.draw_mode = st.draw_mode;
         });
 
         // Active right-pane tab
@@ -1188,8 +1512,63 @@ impl StudyView {
         self.opening_label.set_label(&opening);
         self.opening_help.set_visible(true);
 
-        if self.comment_entry.text().as_str() != st.current_comment() {
-            self.comment_entry.set_text(st.current_comment());
+        let move_lbl = st.current_move_label();
+        self.note_header_label
+            .set_label(&format!("NOTE · {move_lbl}"));
+
+        let cur_nags = st.current_nags();
+        let can_nag = st.current_node > 0;
+        for (nag, btn) in &self.nag_buttons {
+            btn.set_sensitive(can_nag);
+            btn.set_active(can_nag && cur_nags.contains(nag));
+        }
+
+        let visible_comment = st.current_comment();
+        let buf = self.comment_view.buffer();
+        let cur_buf_text = buf
+            .text(&buf.start_iter(), &buf.end_iter(), false)
+            .to_string();
+        if (position_changed || !self.comment_view.has_focus()) && cur_buf_text != visible_comment {
+            buf.set_text(&visible_comment);
+        }
+        let has_note = if self.comment_view.has_focus() && !position_changed {
+            !cur_buf_text.trim().is_empty()
+        } else {
+            !visible_comment.is_empty()
+        };
+        self.comment_placeholder.set_visible(
+            if self.comment_view.has_focus() && !position_changed {
+                cur_buf_text.is_empty()
+            } else {
+                visible_comment.is_empty()
+            },
+        );
+        self.clear_comment_btn.set_sensitive(has_note);
+        if has_note {
+            self.clear_comment_btn.add_css_class("destructive-action");
+        } else {
+            self.clear_comment_btn
+                .remove_css_class("destructive-action");
+        }
+
+        self.draw_mode_btn.set_active(st.draw_mode);
+        for (col, btn) in &self.swatch_buttons {
+            if *col == st.annotation_color && !btn.is_active() {
+                btn.set_active(true);
+            }
+        }
+        let mark_count = st.current_board_mark_count();
+        self.marks_status_label.set_label(&match mark_count {
+            0 if st.draw_mode => "Click / drag board".into(),
+            0 => "Right-click board".into(),
+            1 => "1 mark".into(),
+            n => format!("{n} marks"),
+        });
+        self.clear_marks_btn.set_sensitive(mark_count > 0);
+        if mark_count > 0 {
+            self.clear_marks_btn.add_css_class("destructive-action");
+        } else {
+            self.clear_marks_btn.remove_css_class("destructive-action");
         }
         if let Some(ref headline) = st.personal_record {
             self.personal_record_label.set_label(headline);

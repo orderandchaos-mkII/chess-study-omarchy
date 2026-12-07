@@ -1707,6 +1707,31 @@ pub fn create_database(path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Updates a stored game's PGN, searchable annotation text, and mainline ply count
+/// in place inside an `IMMEDIATE` transaction (preserving `id`, `fingerprint`,
+/// linked reviews, and `master_sessions`). Returns `true` if the row existed.
+pub fn update_game_pgn(path: &Path, id: i64, game: &Game) -> Result<bool> {
+    let pgn = game.to_pgn();
+    let annotations = game
+        .nodes
+        .iter()
+        .map(|n| format!("{} {}", n.starting_comment, n.comment))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let plies = game.mainline().len().saturating_sub(1) as i64;
+    let mut db = pooled(path)?;
+    let tx = write_transaction(&mut db)?;
+    let changed = tx
+        .execute(
+            "UPDATE games SET pgn=?1, annotations=?2, plies=?3 WHERE id=?4",
+            params![pgn, annotations, plies, id],
+        )
+        .map_err(err)?;
+    tx.commit().map_err(err)?;
+    Ok(changed > 0)
+}
+
 /// Removes a single game and cascades to its occurrences, analyses, and linked
 /// metadata inside an `IMMEDIATE` transaction. Returns `true` if a row existed.
 pub fn delete_game(path: &Path, id: i64) -> Result<bool> {
@@ -2153,6 +2178,15 @@ mod delete_tests {
         drop(conn);
 
         assert_eq!(collections(&db).unwrap(), vec![("Test".into(), 1)]);
+        let mut edited = load_game(&db, id).unwrap();
+        edited.nodes[1].comment =
+            "[%clk 0:09:55.6] [%csl Ge4] [%cal Ge2e4] Central push\nLine 2".into();
+        edited.nodes[1].nags = vec![1];
+        assert!(update_game_pgn(&db, id, &edited).unwrap());
+        let reloaded = load_game(&db, id).unwrap();
+        assert!(reloaded.nodes[1].comment.contains("[%csl Ge4]"));
+        assert!(reloaded.nodes[1].comment.contains("Central push\nLine 2"));
+        assert_eq!(reloaded.nodes[1].nags, vec![1]);
         assert!(delete_game(&db, id).unwrap());
         assert!(!delete_game(&db, id).unwrap());
         assert_eq!(collections(&db).unwrap(), vec![("Test".into(), 0)]);

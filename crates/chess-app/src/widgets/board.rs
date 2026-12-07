@@ -8,8 +8,8 @@ use chess_core::chess::LegalMove;
 use chess_state::{
     CoordMode, PieceSet,
     board::{
-        BoardAction, BoardGeometry, BoardInteraction, DragState, Orientation, Piece, PieceColor,
-        PieceRole, Square, king_square, parse_fen_pieces,
+        AnnotationColor, Arrow, BoardAction, BoardGeometry, BoardInteraction, DragState, Highlight,
+        Orientation, Piece, PieceColor, PieceRole, Square, king_square, parse_fen_pieces,
     },
     eval::EvalScore,
 };
@@ -23,6 +23,7 @@ use std::{
 
 type MoveCallback = Rc<RefCell<Option<Rc<dyn Fn(String)>>>>;
 type StageWidthCallback = Rc<RefCell<Option<Rc<dyn Fn(i32)>>>>;
+type AnnotationsCallback = Rc<RefCell<Option<Rc<dyn Fn(Vec<Highlight>, Vec<Arrow>)>>>>;
 
 const EVAL_BAR_WIDTH: f64 = 28.0;
 const EVAL_BAR_GAP: f64 = 10.0;
@@ -31,7 +32,23 @@ const EVAL_BAR_GAP: f64 = 10.0;
 struct RightPreview {
     from: Square,
     to: Square,
-    secondary: bool,
+    color: AnnotationColor,
+}
+
+fn resolve_annotation_color(base: AnnotationColor, mods: gdk::ModifierType) -> AnnotationColor {
+    if mods.contains(gdk::ModifierType::ALT_MASK) {
+        AnnotationColor::Blue
+    } else if mods.contains(gdk::ModifierType::CONTROL_MASK) {
+        AnnotationColor::Yellow
+    } else if mods.contains(gdk::ModifierType::SHIFT_MASK) {
+        if base == AnnotationColor::Red {
+            AnnotationColor::Green
+        } else {
+            AnnotationColor::Red
+        }
+    } else {
+        base
+    }
 }
 
 #[derive(Clone)]
@@ -55,7 +72,11 @@ pub struct BoardRenderModel {
     pub eval_score: Option<EvalScore>,
     /// When `true`, blocks user piece moves (e.g. while Stockfish is thinking in Play mode).
     pub input_locked: bool,
-    /// Transient preview arrow while holding right-drag.
+    /// Active brush color for square highlights and arrows.
+    pub annotation_color: AnnotationColor,
+    /// When `true`, left-click/drag also toggles highlights and arrows (trackpad-friendly).
+    pub draw_mode: bool,
+    /// Transient preview arrow while holding right-drag (or left-drag in `draw_mode`).
     right_preview: Option<RightPreview>,
 }
 
@@ -91,6 +112,8 @@ impl BoardRenderModel {
             show_eval_bar,
             eval_score: None,
             input_locked: false,
+            annotation_color: AnnotationColor::Green,
+            draw_mode: false,
             right_preview: None,
         }
     }
@@ -103,6 +126,7 @@ pub struct BoardWidget {
     cursor_name: Rc<Cell<Option<&'static str>>>,
     on_move: MoveCallback,
     on_stage_width: StageWidthCallback,
+    on_annotations: AnnotationsCallback,
     last_stage_width: Rc<Cell<i32>>,
 }
 
@@ -139,6 +163,7 @@ impl BoardWidget {
         let model = Rc::new(RefCell::new(initial));
         let on_move: MoveCallback = Rc::new(RefCell::new(None));
         let on_stage_width: StageWidthCallback = Rc::new(RefCell::new(None));
+        let on_annotations: AnnotationsCallback = Rc::new(RefCell::new(None));
         let last_stage_width: Rc<Cell<i32>> = Rc::new(Cell::new(-1));
         let cursor_name: Rc<Cell<Option<&'static str>>> = Rc::new(Cell::new(None));
 
@@ -272,14 +297,27 @@ impl BoardWidget {
                 let Some(sq) = geo.point_to_square(x, y, m.orientation) else {
                     m.interaction.selected = None;
                     m.interaction.dragging = None;
-                    m.interaction.highlights.clear();
-                    m.interaction.arrows.clear();
+                    if !m.interaction.preserve_annotations {
+                        m.interaction.highlights.clear();
+                        m.interaction.arrows.clear();
+                    }
                     area.queue_draw();
                     return;
                 };
+                if m.draw_mode {
+                    m.interaction.selected = None;
+                    m.interaction.dragging = None;
+                    m.interaction.right_drag_start = Some(sq);
+                    m.right_preview = None;
+                    set_cursor_cached(&area, &cursor_name, Some("crosshair"));
+                    area.queue_draw();
+                    return;
+                }
                 if m.input_locked {
-                    m.interaction.highlights.clear();
-                    m.interaction.arrows.clear();
+                    if !m.interaction.preserve_annotations {
+                        m.interaction.highlights.clear();
+                        m.interaction.arrows.clear();
+                    }
                     area.queue_draw();
                     return;
                 }
@@ -309,10 +347,11 @@ impl BoardWidget {
             let area = area.clone();
             let model = Rc::clone(&model);
             let drag_origin = Rc::clone(&drag_origin);
-            left_drag.connect_drag_update(move |_, dx, dy| {
+            left_drag.connect_drag_update(move |gesture, dx, dy| {
                 let (sx, sy) = *drag_origin.borrow();
                 let px = sx + dx;
                 let py = sy + dy;
+                let mods = gesture.current_event_state();
                 let mut m = model.borrow_mut();
                 let geo = board_geometry(
                     f64::from(area.width()),
@@ -321,6 +360,26 @@ impl BoardWidget {
                     m.show_eval_bar,
                 );
                 let hover = geo.point_to_square(px, py, m.orientation);
+                if m.draw_mode {
+                    let color = resolve_annotation_color(m.annotation_color, mods);
+                    let next = m
+                        .interaction
+                        .right_drag_start
+                        .and_then(|from| hover.filter(|&to| to != from).map(|to| (from, to)))
+                        .map(|(from, to)| RightPreview { from, to, color });
+                    let changed = match (m.right_preview, next) {
+                        (None, None) => false,
+                        (Some(a), Some(b)) => {
+                            a.from != b.from || a.to != b.to || a.color != b.color
+                        }
+                        _ => true,
+                    };
+                    if changed {
+                        m.right_preview = next;
+                        area.queue_draw();
+                    }
+                    return;
+                }
                 let inter = &mut m.interaction;
                 if let Some(ref mut drag) = inter.dragging {
                     if dx.hypot(dy) > 4.0 {
@@ -340,11 +399,13 @@ impl BoardWidget {
             let drag_origin = Rc::clone(&drag_origin);
             let cursor_name = Rc::clone(&cursor_name);
             let dispatch = Rc::clone(&dispatch_action);
-            left_drag.connect_drag_end(move |_, dx, dy| {
+            let on_ann = Rc::clone(&on_annotations);
+            left_drag.connect_drag_end(move |gesture, dx, dy| {
                 let (sx, sy) = *drag_origin.borrow();
                 let end_x = sx + dx;
                 let end_y = sy + dy;
-                let (action, next_cursor) = {
+                let mods = gesture.current_event_state();
+                let (action, next_cursor, ann_update) = {
                     let mut m = model.borrow_mut();
                     let geo = board_geometry(
                         f64::from(area.width()),
@@ -353,33 +414,60 @@ impl BoardWidget {
                         m.show_eval_bar,
                     );
                     let target = geo.point_to_square(end_x, end_y, m.orientation);
-                    let action = if m.input_locked {
-                        m.interaction.dragging = None;
-                        m.interaction.selected = None;
-                        BoardAction::None
-                    } else {
-                        let legal = m.legal_moves.clone();
-                        if m.interaction.dragging.is_some() {
-                            m.interaction.finish_drag(target, &legal)
-                        } else if let Some(sq) = target {
-                            m.interaction.select_or_move(sq, &legal)
+                    if m.draw_mode {
+                        m.right_preview = None;
+                        let color = resolve_annotation_color(m.annotation_color, mods);
+                        let changed = if let Some(end) = target {
+                            m.interaction.finish_right_drag(end, color)
                         } else {
-                            m.interaction.selected = None;
-                            m.interaction.highlights.clear();
-                            m.interaction.arrows.clear();
-                            BoardAction::None
-                        }
-                    };
-                    let hovering_movable = !m.input_locked
-                        && target.is_some_and(|sq| {
-                            !m.interaction
-                                .legal_targets_from(sq, &m.legal_moves)
-                                .is_empty()
+                            m.interaction.right_drag_start = None;
+                            false
+                        };
+                        let upd = changed.then(|| {
+                            (
+                                m.interaction.highlights.clone(),
+                                m.interaction.arrows.clone(),
+                            )
                         });
-                    (action, hovering_movable.then_some("grab"))
+                        (BoardAction::None, target.map(|_| "crosshair"), upd)
+                    } else {
+                        let action = if m.input_locked {
+                            m.interaction.dragging = None;
+                            m.interaction.selected = None;
+                            BoardAction::None
+                        } else {
+                            let legal = m.legal_moves.clone();
+                            if m.interaction.dragging.is_some() {
+                                m.interaction.finish_drag(target, &legal)
+                            } else if let Some(sq) = target {
+                                m.interaction.select_or_move(sq, &legal)
+                            } else {
+                                m.interaction.selected = None;
+                                if !m.interaction.preserve_annotations {
+                                    m.interaction.highlights.clear();
+                                    m.interaction.arrows.clear();
+                                }
+                                BoardAction::None
+                            }
+                        };
+                        let hovering_movable = !m.input_locked
+                            && target.is_some_and(|sq| {
+                                !m.interaction
+                                    .legal_targets_from(sq, &m.legal_moves)
+                                    .is_empty()
+                            });
+                        (action, hovering_movable.then_some("grab"), None)
+                    }
                 };
                 set_cursor_cached(&area, &cursor_name, next_cursor);
-                dispatch(action);
+                if let Some((hls, arrs)) = ann_update {
+                    area.queue_draw();
+                    if let Some(cb) = on_ann.borrow().as_ref().cloned() {
+                        cb(hls, arrs);
+                    }
+                } else {
+                    dispatch(action);
+                }
             });
         }
         {
@@ -403,6 +491,17 @@ impl BoardWidget {
             let cursor_name = Rc::clone(&cursor_name);
             motion_ctrl.connect_motion(move |_, x, y| {
                 let m = model.borrow();
+                if m.draw_mode {
+                    let geo = board_geometry(
+                        f64::from(area.width()),
+                        f64::from(area.height()),
+                        m.coords,
+                        m.show_eval_bar,
+                    );
+                    let over_board = geo.point_to_square(x, y, m.orientation).is_some();
+                    set_cursor_cached(&area, &cursor_name, over_board.then_some("crosshair"));
+                    return;
+                }
                 if m.interaction.dragging.is_some() {
                     set_cursor_cached(&area, &cursor_name, Some("grabbing"));
                     return;
@@ -461,10 +560,9 @@ impl BoardWidget {
             let right_origin = Rc::clone(&right_origin);
             right_drag.connect_drag_update(move |gesture, dx, dy| {
                 let (sx, sy) = *right_origin.borrow();
-                let secondary = gesture
-                    .current_event_state()
-                    .contains(gdk::ModifierType::SHIFT_MASK);
+                let mods = gesture.current_event_state();
                 let mut m = model.borrow_mut();
+                let color = resolve_annotation_color(m.annotation_color, mods);
                 let Some(from) = m.interaction.right_drag_start else {
                     return;
                 };
@@ -477,16 +575,10 @@ impl BoardWidget {
                 let next = geo
                     .point_to_square(sx + dx, sy + dy, m.orientation)
                     .filter(|&to| to != from)
-                    .map(|to| RightPreview {
-                        from,
-                        to,
-                        secondary,
-                    });
+                    .map(|to| RightPreview { from, to, color });
                 let changed = match (m.right_preview, next) {
                     (None, None) => false,
-                    (Some(a), Some(b)) => {
-                        a.from != b.from || a.to != b.to || a.secondary != b.secondary
-                    }
+                    (Some(a), Some(b)) => a.from != b.from || a.to != b.to || a.color != b.color,
                     _ => true,
                 };
                 if changed {
@@ -499,25 +591,40 @@ impl BoardWidget {
             let area = area.clone();
             let model = Rc::clone(&model);
             let right_origin = Rc::clone(&right_origin);
+            let on_ann = Rc::clone(&on_annotations);
             right_drag.connect_drag_end(move |gesture, dx, dy| {
                 let (sx, sy) = *right_origin.borrow();
-                let secondary = gesture
-                    .current_event_state()
-                    .contains(gdk::ModifierType::SHIFT_MASK);
-                let mut m = model.borrow_mut();
-                m.right_preview = None;
-                let geo = board_geometry(
-                    f64::from(area.width()),
-                    f64::from(area.height()),
-                    m.coords,
-                    m.show_eval_bar,
-                );
-                if let Some(end) = geo.point_to_square(sx + dx, sy + dy, m.orientation) {
-                    m.interaction.finish_right_drag(end, secondary);
-                } else {
-                    m.interaction.right_drag_start = None;
-                }
+                let mods = gesture.current_event_state();
+                let ann_update = {
+                    let mut m = model.borrow_mut();
+                    m.right_preview = None;
+                    let color = resolve_annotation_color(m.annotation_color, mods);
+                    let geo = board_geometry(
+                        f64::from(area.width()),
+                        f64::from(area.height()),
+                        m.coords,
+                        m.show_eval_bar,
+                    );
+                    let changed =
+                        if let Some(end) = geo.point_to_square(sx + dx, sy + dy, m.orientation) {
+                            m.interaction.finish_right_drag(end, color)
+                        } else {
+                            m.interaction.right_drag_start = None;
+                            false
+                        };
+                    changed.then(|| {
+                        (
+                            m.interaction.highlights.clone(),
+                            m.interaction.arrows.clone(),
+                        )
+                    })
+                };
                 area.queue_draw();
+                if let Some((hls, arrs)) = ann_update
+                    && let Some(cb) = on_ann.borrow().as_ref().cloned()
+                {
+                    cb(hls, arrs);
+                }
             });
         }
         {
@@ -627,6 +734,7 @@ impl BoardWidget {
             cursor_name,
             on_move,
             on_stage_width,
+            on_annotations,
             last_stage_width,
         }
     }
@@ -644,6 +752,13 @@ impl BoardWidget {
         F: Fn(String) + 'static,
     {
         *self.on_move.borrow_mut() = Some(Rc::new(callback));
+    }
+
+    pub fn connect_annotations<F>(&self, callback: F)
+    where
+        F: Fn(Vec<Highlight>, Vec<Arrow>) + 'static,
+    {
+        *self.on_annotations.borrow_mut() = Some(Rc::new(callback));
     }
 
     /// Notifies the parent layout of the total pixel width of the centered
@@ -965,9 +1080,9 @@ fn draw_board(
         let _ = cr.fill();
     }
     for &hl in &m.interaction.highlights {
-        let (r, g, b) = colors.check.to_floats();
-        let (x, y, s) = geo.square_rect(hl, m.orientation);
-        cr.set_source_rgba(r, g, b, 0.42);
+        let (r, g, b) = hl.color.rgb();
+        let (x, y, s) = geo.square_rect(hl.square, m.orientation);
+        cr.set_source_rgba(r, g, b, 0.44);
         cr.rectangle(x, y, s, s);
         let _ = cr.fill();
     }
@@ -1053,25 +1168,39 @@ fn draw_board(
         draw_piece(cr, assets, m.piece_set, piece, x, y, s, phys_px, alpha);
     }
 
-    // 7. Engine best-move hint arrow, user right-click arrows, and live right-drag preview
+    // 7. Engine best-move hint arrow, user board arrows, and live drag preview
     if let Some((from, to)) = m.engine_arrow {
-        draw_arrow(cr, geo, m.orientation, from, to, colors.arrow_primary, 0.52);
+        draw_arrow_rgb(
+            cr,
+            geo,
+            m.orientation,
+            from,
+            to,
+            colors.arrow_primary.to_floats(),
+            0.52,
+        );
     }
     for arrow in &m.interaction.arrows {
-        let col = if arrow.secondary {
-            colors.arrow_secondary
-        } else {
-            colors.arrow_primary
-        };
-        draw_arrow(cr, geo, m.orientation, arrow.from, arrow.to, col, 0.72);
+        draw_arrow_rgb(
+            cr,
+            geo,
+            m.orientation,
+            arrow.from,
+            arrow.to,
+            arrow.color.rgb(),
+            0.78,
+        );
     }
     if let Some(prev) = m.right_preview {
-        let col = if prev.secondary {
-            colors.arrow_secondary
-        } else {
-            colors.arrow_primary
-        };
-        draw_arrow(cr, geo, m.orientation, prev.from, prev.to, col, 0.44);
+        draw_arrow_rgb(
+            cr,
+            geo,
+            m.orientation,
+            prev.from,
+            prev.to,
+            prev.color.rgb(),
+            0.46,
+        );
     }
 
     // 9. Crisp roving keyboard focus indicator
@@ -1293,13 +1422,13 @@ fn draw_coordinates(
     }
 }
 
-fn draw_arrow(
+fn draw_arrow_rgb(
     cr: &cairo::Context,
     geo: BoardGeometry,
     orientation: Orientation,
     from: Square,
     to: Square,
-    color: chess_theme::Rgb,
+    rgb: (f64, f64, f64),
     alpha: f64,
 ) {
     if from == to {
@@ -1324,7 +1453,7 @@ fn draw_arrow(
     let shaft_end_x = x2 - ux * head_len * 0.72;
     let shaft_end_y = y2 - uy * head_len * 0.72;
 
-    let (r, g, b) = color.to_floats();
+    let (r, g, b) = rgb;
     cr.push_group();
     cr.set_source_rgb(r, g, b);
     cr.set_line_width((s * 0.14).max(4.0));

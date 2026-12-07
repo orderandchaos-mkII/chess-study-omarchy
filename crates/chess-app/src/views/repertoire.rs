@@ -430,6 +430,7 @@ impl RepertoireView {
                 .build(),
         );
         let moves_widget = MovesWidget::new();
+        moves_widget.set_show_clocks(false);
         browse_box.append(moves_widget.widget());
         browse_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let comment_lbl = gtk::Label::builder()
@@ -905,7 +906,8 @@ impl RepertoireView {
             } else {
                 self.moves_widget.set_active_node(st.current_node);
             }
-            let cmt = st.current_comment().trim();
+            let cmt_owned = st.current_comment();
+            let cmt = cmt_owned.trim();
             if cmt.is_empty() {
                 self.comment_lbl.set_visible(false);
             } else {

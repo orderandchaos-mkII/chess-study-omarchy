@@ -7,9 +7,10 @@ use crate::widgets::charts::{TrendChartWidget, wdl_bar_widget};
 use adw::prelude::*;
 use chess_core::{insights::Opening as InsightOpening, store::GameSummary};
 use chess_state::games::{
-    BreakdownKind, ChesscomAccount, FilterChipKey, GamesState, GamesTab, MAX_BATCH_SELECT,
-    OpeningSort, OverviewChartMode, TakeawayTone, format_unix_date, parse_opening_rows,
-    parse_overview_stats, parse_scout_moments, parse_scout_takeaways, score_percent, title_case,
+    BreakdownKind, ChesscomAccount, DateRangePreset, FilterChipKey, GamesState, GamesTab,
+    MAX_BATCH_SELECT, OpeningSort, OverviewChartMode, TakeawayTone, format_unix_date,
+    parse_opening_rows, parse_overview_stats, parse_scout_moments, parse_scout_takeaways,
+    score_percent, title_case,
 };
 use chess_theme::OmarchyPalette;
 use gtk4 as gtk;
@@ -70,6 +71,11 @@ pub enum GamesAction {
     SyncActiveAccount {
         full: bool,
     },
+    SetDateRangePreset(DateRangePreset),
+    SetDateRange {
+        date_from: String,
+        date_to: String,
+    },
     SetChartMode(OverviewChartMode),
     SetBreakdown(BreakdownKind),
     SetOpeningsByFamily(bool),
@@ -80,6 +86,7 @@ pub enum GamesAction {
     SelectScoutReport(i64),
     CreateScoutReport,
     AnalyzeActiveScout,
+    StopScoutAnalysis,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -184,6 +191,10 @@ pub struct GamesView {
     games_scroller: gtk::ScrolledWindow,
 
     // Tab 2: Overview
+    overview_date_bar: gtk::Box,
+    date_preset_buttons: [(DateRangePreset, gtk::ToggleButton); 6],
+    overview_date_from: gtk::Entry,
+    overview_date_to: gtk::Entry,
     trend_chart: TrendChartWidget,
     chart_mode_buttons: [(OverviewChartMode, gtk::ToggleButton); 3],
     breakdown_dropdown: gtk::DropDown,
@@ -738,6 +749,107 @@ impl GamesView {
             .build();
         overview_box.append(&overview_notice_box);
 
+        // Quick Date Range bar (7d | 30d | 90d | 1y | YTD | All + custom UTC range)
+        let overview_date_bar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .css_classes(["chess-stat-card"])
+            .build();
+        let preset_grp = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .halign(gtk::Align::Start)
+            .css_classes(["linked", "chess-tab-strip"])
+            .build();
+        let mk_preset = |preset: DateRangePreset| {
+            let btn = gtk::ToggleButton::builder()
+                .label(preset.label())
+                .can_focus(false)
+                .tooltip_text(match preset {
+                    DateRangePreset::Days7 => "Last 7 days (UTC)",
+                    DateRangePreset::Days30 => "Last 30 days (UTC)",
+                    DateRangePreset::Days90 => "Last 90 days (UTC)",
+                    DateRangePreset::Year1 => "Last 365 days (UTC)",
+                    DateRangePreset::Ytd => "Year to date (UTC)",
+                    DateRangePreset::All => "All games (no date limit)",
+                })
+                .build();
+            let cb = Rc::clone(&on_action);
+            let guard = Rc::clone(&syncing_ui);
+            btn.connect_toggled(move |b| {
+                if guard.get() {
+                    return;
+                }
+                if b.is_active() {
+                    cb(GamesAction::SetDateRangePreset(preset));
+                } else {
+                    guard.set(true);
+                    b.set_active(true);
+                    guard.set(false);
+                }
+            });
+            preset_grp.append(&btn);
+            (preset, btn)
+        };
+        let p_7 = mk_preset(DateRangePreset::Days7);
+        let p_30 = mk_preset(DateRangePreset::Days30);
+        let p_90 = mk_preset(DateRangePreset::Days90);
+        let p_1y = mk_preset(DateRangePreset::Year1);
+        let p_ytd = mk_preset(DateRangePreset::Ytd);
+        let p_all = mk_preset(DateRangePreset::All);
+        let date_preset_buttons = [p_7, p_30, p_90, p_1y, p_ytd, p_all];
+
+        let custom_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .hexpand(true)
+            .halign(gtk::Align::End)
+            .build();
+        let overview_date_from = gtk::Entry::builder()
+            .placeholder_text("YYYY-MM-DD")
+            .tooltip_text("Start date (UTC, inclusive)")
+            .width_chars(10)
+            .max_width_chars(11)
+            .build();
+        let overview_date_to = gtk::Entry::builder()
+            .placeholder_text("YYYY-MM-DD")
+            .tooltip_text("End date (UTC, inclusive)")
+            .width_chars(10)
+            .max_width_chars(11)
+            .build();
+        let apply_date_btn = gtk::Button::builder()
+            .label("Apply")
+            .can_focus(false)
+            .build();
+        {
+            let df = overview_date_from.clone();
+            let dt = overview_date_to.clone();
+            let cb = Rc::clone(&on_action);
+            let trigger = move || {
+                cb(GamesAction::SetDateRange {
+                    date_from: df.text().to_string(),
+                    date_to: dt.text().to_string(),
+                });
+            };
+            let t1 = trigger.clone();
+            apply_date_btn.connect_clicked(move |_| t1());
+            let t2 = trigger.clone();
+            overview_date_from.connect_activate(move |_| t2());
+            overview_date_to.connect_activate(move |_| trigger());
+        }
+        custom_row.append(&overview_date_from);
+        custom_row.append(
+            &gtk::Label::builder()
+                .label("–")
+                .css_classes(["dim-label"])
+                .build(),
+        );
+        custom_row.append(&overview_date_to);
+        custom_row.append(&apply_date_btn);
+
+        overview_date_bar.append(&preset_grp);
+        overview_date_bar.append(&custom_row);
+        overview_box.append(&overview_date_bar);
+
         let overview_kpi_flow = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .homogeneous(true)
@@ -1165,6 +1277,10 @@ impl GamesView {
             next_btn,
             games_rows_box,
             games_scroller,
+            overview_date_bar,
+            date_preset_buttons,
+            overview_date_from,
+            overview_date_to,
             trend_chart,
             chart_mode_buttons: [
                 (OverviewChartMode::Rating, cm_rating),
@@ -1223,12 +1339,16 @@ impl GamesView {
             self.root.set_margin_end(10);
             self.top_row.set_orientation(gtk::Orientation::Vertical);
             self.filter_row.set_orientation(gtk::Orientation::Vertical);
+            self.overview_date_bar
+                .set_orientation(gtk::Orientation::Vertical);
             self.overview_kpi_flow.set_max_children_per_line(2);
         } else {
             self.root.set_margin_start(16);
             self.root.set_margin_end(16);
             self.top_row.set_orientation(gtk::Orientation::Horizontal);
             self.filter_row
+                .set_orientation(gtk::Orientation::Horizontal);
+            self.overview_date_bar
                 .set_orientation(gtk::Orientation::Horizontal);
             self.overview_kpi_flow.set_max_children_per_line(4);
         }
@@ -1240,6 +1360,7 @@ impl GamesView {
         palette: &OmarchyPalette,
         has_engine: bool,
         job_busy: bool,
+        scout_progress: Option<(u64, u64)>,
         flags: GamesSyncFlags,
     ) {
         self.syncing_ui.set(true);
@@ -1293,6 +1414,24 @@ impl GamesView {
                 }
             }
             GamesTab::Overview => {
+                let active_preset = DateRangePreset::detect(
+                    &st.filters.date_from,
+                    &st.filters.date_to,
+                    chess_core::chesscom::now(),
+                );
+                for (preset, btn) in &self.date_preset_buttons {
+                    btn.set_active(active_preset == Some(*preset));
+                }
+                if !self.overview_date_from.has_focus()
+                    && self.overview_date_from.text().as_str() != st.filters.date_from
+                {
+                    self.overview_date_from.set_text(&st.filters.date_from);
+                }
+                if !self.overview_date_to.has_focus()
+                    && self.overview_date_to.text().as_str() != st.filters.date_to
+                {
+                    self.overview_date_to.set_text(&st.filters.date_to);
+                }
                 for (mode, btn) in &self.chart_mode_buttons {
                     if *mode == st.chart_mode {
                         btn.set_active(true);
@@ -1337,7 +1476,7 @@ impl GamesView {
                 self.scout_new_btn
                     .set_sensitive(active_acct.is_some() && !job_busy);
                 if self.dirty_scout.replace(false) {
-                    self.render_scout(st, palette, has_engine, job_busy);
+                    self.render_scout(st, palette, has_engine, job_busy, scout_progress);
                 }
             }
         }
@@ -2552,6 +2691,7 @@ impl GamesView {
         palette: &OmarchyPalette,
         has_engine: bool,
         job_busy: bool,
+        scout_progress: Option<(u64, u64)>,
     ) {
         clear_box(&self.scout_body_box);
 
@@ -2631,14 +2771,26 @@ impl GamesView {
         };
 
         let status = report["status"].as_str().unwrap_or("ready");
+        let is_scouting_now = scout_progress.is_some();
         let needs_analysis = status != "complete";
         self.scout_analyze_btn.set_visible(needs_analysis);
         self.scout_analyze_btn
             .set_sensitive(has_engine && !job_busy);
-        self.scout_analyze_btn.set_label(match status {
-            "paused" | "partial" => "Resume Stockfish analysis",
-            _ => "Analyze with Stockfish",
+        self.scout_analyze_btn.set_label(if is_scouting_now {
+            "Analyzing…"
+        } else {
+            match status {
+                "paused" | "partial" => "Resume Stockfish analysis",
+                _ => "Analyze with Stockfish",
+            }
         });
+        if needs_analysis && !is_scouting_now {
+            self.scout_analyze_btn.add_css_class("suggested-action");
+            self.scout_new_btn.remove_css_class("suggested-action");
+        } else {
+            self.scout_analyze_btn.remove_css_class("suggested-action");
+            self.scout_new_btn.add_css_class("suggested-action");
+        }
 
         let sum = &report["summary"];
         let games = sum["games"].as_u64().unwrap_or(0);
@@ -2647,6 +2799,21 @@ impl GamesView {
         let losses = sum["losses"].as_u64().unwrap_or(0);
         let analyzed = sum["analyzed"].as_u64().unwrap_or(0);
         let created = report["created"].as_i64().unwrap_or(0);
+
+        let status_label = if let Some((done, total)) = scout_progress {
+            if total > 0 {
+                format!("analyzing ({done}/{total})")
+            } else {
+                "starting Stockfish…".into()
+            }
+        } else {
+            match status {
+                "ready" => "awaiting Stockfish analysis".into(),
+                "paused" | "partial" => "paused (partial)".into(),
+                "complete" => "complete".into(),
+                other => other.to_string(),
+            }
+        };
 
         // Header summary card
         let hdr_card = gtk::Box::builder()
@@ -2673,9 +2840,10 @@ impl GamesView {
         left.append(
             &gtk::Label::builder()
                 .label(format!(
-                    "W {wins} · D {draws} · L {losses} · {analyzed}/{games} engine-reviewed · status: {status}"
+                    "W {wins} · D {draws} · L {losses} · {analyzed}/{games} engine-reviewed · {status_label}"
                 ))
                 .xalign(0.0)
+                .wrap(true)
                 .css_classes(["caption", "dim-label", "tabular-nums"])
                 .build(),
         );
@@ -2693,8 +2861,100 @@ impl GamesView {
         hdr_card.append(&wdl_bar_widget(wins, draws, losses, 0, 130, 12, palette));
         self.scout_body_box.append(&hdr_card);
 
-        // Concise Strength / Leak lead cards
-        let takeaways = parse_scout_takeaways(report);
+        // Live progress card while Stockfish analysis is running, or clear CTA when unanalyzed
+        if let Some((done, total)) = scout_progress {
+            let p_card = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(8)
+                .css_classes(["chess-stat-card"])
+                .build();
+            let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            top.append(
+                &gtk::Label::builder()
+                    .label(if total > 0 {
+                        format!("Analyzing game {done} of {total} with Stockfish…")
+                    } else {
+                        "Starting Stockfish snapshot analysis…".into()
+                    })
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .css_classes(["heading", "tabular-nums"])
+                    .build(),
+            );
+            let stop_btn = gtk::Button::builder()
+                .label("Stop")
+                .css_classes(["destructive-action"])
+                .build();
+            {
+                let cb = Rc::clone(&self.on_action);
+                stop_btn.connect_clicked(move |_| cb(GamesAction::StopScoutAnalysis));
+            }
+            top.append(&stop_btn);
+            p_card.append(&top);
+            let bar = gtk::ProgressBar::new();
+            if total > 0 {
+                bar.set_fraction((done as f64 / total as f64).clamp(0.0, 1.0));
+            } else {
+                bar.set_fraction(0.03);
+            }
+            p_card.append(&bar);
+            p_card.append(
+                &gtk::Label::builder()
+                    .label("Partial progress saves after every game — you can stop and resume any time.")
+                    .xalign(0.0)
+                    .wrap(true)
+                    .css_classes(["caption", "dim-label"])
+                    .build(),
+            );
+            self.scout_body_box.append(&p_card);
+        } else if analyzed == 0 && games > 0 {
+            let cta = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(12)
+                .css_classes(["chess-stat-card"])
+                .build();
+            let txt = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(3)
+                .hexpand(true)
+                .build();
+            txt.append(
+                &gtk::Label::builder()
+                    .label(format!("{games} games frozen — not analyzed yet"))
+                    .xalign(0.0)
+                    .wrap(true)
+                    .css_classes(["heading"])
+                    .build(),
+            );
+            txt.append(
+                &gtk::Label::builder()
+                    .label("Snapshots only lock which 40 games belong to this report. Start Stockfish to compute opening exits, conversion, recovery, and critical moments.")
+                    .xalign(0.0)
+                    .wrap(true)
+                    .css_classes(["caption", "dim-label"])
+                    .build(),
+            );
+            let go = gtk::Button::builder()
+                .label(format!("Analyze {games} games"))
+                .valign(gtk::Align::Center)
+                .sensitive(has_engine && !job_busy)
+                .css_classes(["suggested-action"])
+                .build();
+            {
+                let cb = Rc::clone(&self.on_action);
+                go.connect_clicked(move |_| cb(GamesAction::AnalyzeActiveScout));
+            }
+            cta.append(&txt);
+            cta.append(&go);
+            self.scout_body_box.append(&cta);
+        }
+
+        // Concise Strength / Leak lead cards (skip redundant "Ready" placeholder when CTA is shown)
+        let takeaways = if analyzed == 0 {
+            Vec::new()
+        } else {
+            parse_scout_takeaways(report)
+        };
         if !takeaways.is_empty() {
             let flow = gtk::FlowBox::builder()
                 .selection_mode(gtk::SelectionMode::None)

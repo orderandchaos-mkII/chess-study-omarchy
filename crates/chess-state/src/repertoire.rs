@@ -492,11 +492,11 @@ impl RepertoireState {
         build_move_rows(g, &HashMap::new())
     }
 
-    pub fn current_comment(&self) -> &str {
+    pub fn current_comment(&self) -> String {
         self.active_game()
             .and_then(|g| g.nodes.get(self.current_node))
-            .map(|n| n.comment.as_str())
-            .unwrap_or("")
+            .map(|n| crate::moves::visible_comment(&n.comment))
+            .unwrap_or_default()
     }
 
     pub fn current_fen(&self) -> &str {
@@ -643,7 +643,10 @@ impl RepertoireState {
             ..Default::default()
         };
         if let Some(hint) = self.drill.as_ref().and_then(DrillSession::hint_square) {
-            self.interaction.highlights.push(hint);
+            self.interaction.highlights.push(crate::board::Highlight {
+                square: hint,
+                color: crate::board::AnnotationColor::Yellow,
+            });
         }
     }
 }
@@ -726,7 +729,7 @@ pub fn extract_drill_prompts(games: &[Game], side: &str) -> Vec<DrillPrompt> {
                     expected_sans,
                     expected_after,
                     primary_child,
-                    comment: primary.comment.clone(),
+                    comment: crate::moves::visible_comment(&primary.comment),
                     after_fen: primary.fen.clone(),
                     after_last_move: parse_uci_squares(&primary.uci),
                 });

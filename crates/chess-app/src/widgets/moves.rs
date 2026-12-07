@@ -1,14 +1,19 @@
 //! Clickable variation-aware two-column mainline move list widget.
 
-use chess_state::moves::{MoveRow, MoveToken};
-use gtk4::{self as gtk, glib, prelude::*};
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use chess_state::moves::{MoveRow, MoveToken, format_clock_exact, format_think_time};
+use gtk4::{self as gtk, cairo, glib, prelude::*};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
 
 pub struct MovesWidget {
     scroller: gtk::ScrolledWindow,
     rows_box: gtk::Box,
     buttons: Rc<RefCell<HashMap<usize, gtk::Button>>>,
     active_node: Rc<RefCell<Option<usize>>>,
+    show_clocks: Cell<bool>,
 }
 
 impl Default for MovesWidget {
@@ -38,7 +43,12 @@ impl MovesWidget {
             rows_box,
             buttons: Rc::new(RefCell::new(HashMap::new())),
             active_node: Rc::new(RefCell::new(None)),
+            show_clocks: Cell::new(true),
         }
+    }
+
+    pub fn set_show_clocks(&self, show: bool) {
+        self.show_clocks.set(show);
     }
 
     pub fn widget(&self) -> &gtk::ScrolledWindow {
@@ -108,6 +118,14 @@ impl MovesWidget {
         }
 
         let mut active_btn: Option<gtk::Button> = None;
+        let show_clocks = self.show_clocks.get()
+            && rows.iter().any(|r| match r {
+                MoveRow::MainlinePair { white, black, .. } => {
+                    white.as_ref().is_some_and(|t| t.clock_ds.is_some())
+                        || black.as_ref().is_some_and(|t| t.clock_ds.is_some())
+                }
+                MoveRow::VariationLine { .. } => false,
+            });
 
         for row in rows {
             match row {
@@ -136,7 +154,13 @@ impl MovesWidget {
                         .build();
 
                     if let Some(tok) = white {
-                        let btn = make_move_button(tok, current_node, true, Rc::clone(&on_select));
+                        let btn = make_move_button(
+                            tok,
+                            current_node,
+                            true,
+                            show_clocks,
+                            Rc::clone(&on_select),
+                        );
                         if tok.node_id == current_node {
                             active_btn = Some(btn.clone());
                         }
@@ -154,7 +178,13 @@ impl MovesWidget {
                     }
 
                     if let Some(tok) = black {
-                        let btn = make_move_button(tok, current_node, true, Rc::clone(&on_select));
+                        let btn = make_move_button(
+                            tok,
+                            current_node,
+                            true,
+                            show_clocks,
+                            Rc::clone(&on_select),
+                        );
                         if tok.node_id == current_node {
                             active_btn = Some(btn.clone());
                         }
@@ -260,6 +290,7 @@ fn make_move_button<F>(
     tok: &MoveToken,
     current_node: usize,
     expand: bool,
+    show_clocks: bool,
     on_select: Rc<F>,
 ) -> gtk::Button
 where
@@ -271,6 +302,8 @@ where
         .build();
     let label_text = if tok.has_comment {
         format!("{}{} ·", tok.san, tok.nags)
+    } else if tok.has_board_marks {
+        format!("{}{} ◦", tok.san, tok.nags)
     } else {
         format!("{}{}", tok.san, tok.nags)
     };
@@ -290,6 +323,41 @@ where
         inner.append(&dot);
     }
 
+    if show_clocks && let Some(spent_ds) = tok.spent_ds {
+        let spent_secs = f64::from(spent_ds) / 10.0;
+        let is_critical = tok.clock_ds.is_some_and(|c| c < 200);
+        let is_long = spent_ds >= 300 && tok.spent_permille >= 650;
+
+        let mut bar_cls = vec!["chess-time-bar"];
+        if is_critical {
+            bar_cls.push("critical");
+        } else if is_long {
+            bar_cls.push("long");
+        }
+        let bar = gtk::DrawingArea::builder()
+            .content_width(20)
+            .content_height(10)
+            .valign(gtk::Align::Center)
+            .css_classes(bar_cls)
+            .build();
+        let frac = (f64::from(tok.spent_permille) / 1000.0).clamp(0.0, 1.0);
+        bar.set_draw_func(move |area, cr, w, h| {
+            draw_think_bar(area, cr, f64::from(w), f64::from(h), frac);
+        });
+        inner.append(&bar);
+
+        let mut time_cls = vec!["chess-move-time"];
+        if is_critical {
+            time_cls.push("critical");
+        }
+        let time_lbl = gtk::Label::builder()
+            .label(format_think_time(spent_secs))
+            .xalign(1.0)
+            .css_classes(time_cls)
+            .build();
+        inner.append(&time_lbl);
+    }
+
     let mut classes = vec!["flat", "chess-move-btn"];
     if tok.node_id == current_node {
         classes.push("move-current");
@@ -300,7 +368,81 @@ where
         .css_classes(classes)
         .child(&inner)
         .build();
+
+    if (show_clocks && tok.clock_ds.is_some()) || tok.has_comment || tok.has_board_marks {
+        let move_prefix = if tok.is_black {
+            format!("{}… {}", tok.move_number, tok.san)
+        } else {
+            format!("{}. {}", tok.move_number, tok.san)
+        };
+        let mut tip = move_prefix;
+        if show_clocks && let Some(clk_ds) = tok.clock_ds {
+            tip.push_str(&format!(
+                " · Clock {}",
+                format_clock_exact(f64::from(clk_ds) / 10.0)
+            ));
+            if let Some(spent_ds) = tok.spent_ds {
+                tip.push_str(&format!(
+                    " · Spent {}",
+                    format_think_time(f64::from(spent_ds) / 10.0)
+                ));
+            }
+        }
+        if let Some(grade) = tok.grade {
+            tip.push_str(&format!(" · {}", grade.label()));
+        }
+        if tok.has_comment {
+            tip.push_str(" · Has note");
+        }
+        if tok.has_board_marks {
+            tip.push_str(" · Board annotations");
+        }
+        btn.set_tooltip_text(Some(&tip));
+    }
+
     let node_id = tok.node_id;
     btn.connect_clicked(move |_| on_select(node_id));
     btn
+}
+
+fn draw_think_bar(area: &gtk::DrawingArea, cr: &cairo::Context, w: f64, h: f64, frac: f64) {
+    if w < 4.0 || h < 2.0 {
+        return;
+    }
+    let col = area.color();
+    let bh = 3.5_f64.min(h);
+    let y = (h - bh) * 0.5;
+    let r = bh * 0.5;
+
+    // Subtle track
+    cr.set_source_rgba(
+        f64::from(col.red()),
+        f64::from(col.green()),
+        f64::from(col.blue()),
+        0.16,
+    );
+    rounded_rect(cr, 0.0, y, w, bh, r);
+    let _ = cr.fill();
+
+    // Proportional fill (minimum visible tick for instant/premove plays)
+    let fill_w = (w * frac).max(if frac > 0.0 { 2.5 } else { 1.8 }).min(w);
+    cr.set_source_rgba(
+        f64::from(col.red()),
+        f64::from(col.green()),
+        f64::from(col.blue()),
+        0.72,
+    );
+    rounded_rect(cr, 0.0, y, fill_w, bh, r);
+    let _ = cr.fill();
+}
+
+fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w * 0.5).min(h * 0.5);
+    let pi = std::f64::consts::PI;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -pi * 0.5, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, pi * 0.5);
+    cr.arc(x + r, y + h - r, r, pi * 0.5, pi);
+    cr.arc(x + r, y + r, r, pi, pi * 1.5);
+    cr.close_path();
 }

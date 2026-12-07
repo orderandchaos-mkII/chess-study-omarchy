@@ -275,11 +275,69 @@ impl BoardGeometry {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Standard 4-color PGN board annotation palette (`[%csl ...]` / `[%cal ...]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AnnotationColor {
+    #[default]
+    Green,
+    Red,
+    Yellow,
+    Blue,
+}
+
+impl AnnotationColor {
+    pub const ALL: [Self; 4] = [Self::Green, Self::Red, Self::Yellow, Self::Blue];
+
+    pub fn code(self) -> char {
+        match self {
+            Self::Green => 'G',
+            Self::Red => 'R',
+            Self::Yellow => 'Y',
+            Self::Blue => 'B',
+        }
+    }
+
+    pub fn from_code(ch: char) -> Option<Self> {
+        match ch.to_ascii_uppercase() {
+            'G' => Some(Self::Green),
+            'R' => Some(Self::Red),
+            'Y' => Some(Self::Yellow),
+            'B' => Some(Self::Blue),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Green => "Green",
+            Self::Red => "Red",
+            Self::Yellow => "Yellow",
+            Self::Blue => "Blue",
+        }
+    }
+
+    /// Crisp translucent RGBA base triple `(r, g, b)` harmonized across dark & light themes.
+    pub fn rgb(self) -> (f64, f64, f64) {
+        match self {
+            Self::Green => (0.31, 0.72, 0.42),
+            Self::Red => (0.86, 0.31, 0.30),
+            Self::Yellow => (0.90, 0.67, 0.21),
+            Self::Blue => (0.28, 0.56, 0.87),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Highlight {
+    pub square: Square,
+    pub color: AnnotationColor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Arrow {
     pub from: Square,
     pub to: Square,
-    pub secondary: bool,
+    pub color: AnnotationColor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -307,8 +365,11 @@ pub struct BoardInteraction {
     pub dragging: Option<DragState>,
     pub pending_promotion: Option<(Square, Square)>,
     pub last_move: Option<(Square, Square)>,
-    pub highlights: Vec<Square>,
+    pub highlights: Vec<Highlight>,
     pub arrows: Vec<Arrow>,
+    /// When `true`, left-clicking/moving pieces does NOT wipe `highlights` & `arrows`
+    /// (used in `Study`, where annotations persist per move in `[%csl]` / `[%cal]`).
+    pub preserve_annotations: bool,
     pub right_drag_start: Option<Square>,
 }
 
@@ -323,6 +384,7 @@ impl Default for BoardInteraction {
             last_move: None,
             highlights: Vec::new(),
             arrows: Vec::new(),
+            preserve_annotations: false,
             right_drag_start: None,
         }
     }
@@ -371,8 +433,10 @@ impl BoardInteraction {
 
     /// Handles a left click (or keyboard activation) on `sq`.
     pub fn select_or_move(&mut self, sq: Square, legal_moves: &[LegalMove]) -> BoardAction {
-        self.highlights.clear();
-        self.arrows.clear();
+        if !self.preserve_annotations {
+            self.highlights.clear();
+            self.arrows.clear();
+        }
         self.pending_promotion = None;
         self.cursor = sq;
 
@@ -428,8 +492,10 @@ impl BoardInteraction {
         if !drag.moved {
             return self.select_or_move(drag.from, legal_moves);
         }
-        self.highlights.clear();
-        self.arrows.clear();
+        if !self.preserve_annotations {
+            self.highlights.clear();
+            self.arrows.clear();
+        }
         self.pending_promotion = None;
         let Some(to) = target else {
             self.selected = None;
@@ -471,32 +537,52 @@ impl BoardInteraction {
         ))
     }
 
-    pub fn finish_right_drag(&mut self, end: Square, secondary: bool) {
-        let Some(start) = self.right_drag_start.take() else {
-            return;
-        };
+    /// Toggles (or recolors) a square highlight or arrow between `start` and `end`.
+    /// Returns `true` if `highlights` or `arrows` changed.
+    pub fn toggle_annotation(
+        &mut self,
+        start: Square,
+        end: Square,
+        color: AnnotationColor,
+    ) -> bool {
         if start == end {
-            if let Some(pos) = self.highlights.iter().position(|&s| s == start) {
-                self.highlights.remove(pos);
+            if let Some(pos) = self.highlights.iter().position(|h| h.square == start) {
+                if self.highlights[pos].color == color {
+                    self.highlights.remove(pos);
+                } else {
+                    self.highlights[pos].color = color;
+                }
             } else {
-                self.highlights.push(start);
+                self.highlights.push(Highlight {
+                    square: start,
+                    color,
+                });
             }
-        } else {
-            let arrow = Arrow {
-                from: start,
-                to: end,
-                secondary,
-            };
-            if let Some(pos) = self
-                .arrows
-                .iter()
-                .position(|a| a.from == start && a.to == end)
-            {
+        } else if let Some(pos) = self
+            .arrows
+            .iter()
+            .position(|a| a.from == start && a.to == end)
+        {
+            if self.arrows[pos].color == color {
                 self.arrows.remove(pos);
             } else {
-                self.arrows.push(arrow);
+                self.arrows[pos].color = color;
             }
+        } else {
+            self.arrows.push(Arrow {
+                from: start,
+                to: end,
+                color,
+            });
         }
+        true
+    }
+
+    pub fn finish_right_drag(&mut self, end: Square, color: AnnotationColor) -> bool {
+        let Some(start) = self.right_drag_start.take() else {
+            return false;
+        };
+        self.toggle_annotation(start, end, color)
     }
 
     /// Moves the single-Tab-stop roving keyboard focus by visual `(dcol, drow)`.
@@ -520,7 +606,7 @@ impl BoardInteraction {
         if self.selected.take().is_some() {
             return true;
         }
-        if !self.highlights.is_empty() || !self.arrows.is_empty() {
+        if !self.preserve_annotations && (!self.highlights.is_empty() || !self.arrows.is_empty()) {
             self.highlights.clear();
             self.arrows.clear();
             return true;
@@ -596,18 +682,28 @@ mod tests {
         let e4 = Square::from_algebraic("e4").unwrap();
         let d5 = Square::from_algebraic("d5").unwrap();
         bi.right_drag_start = Some(e4);
-        bi.finish_right_drag(e4, false);
-        assert_eq!(bi.highlights, vec![e4]);
+        assert!(bi.finish_right_drag(e4, AnnotationColor::Green));
+        assert_eq!(
+            bi.highlights,
+            vec![Highlight {
+                square: e4,
+                color: AnnotationColor::Green
+            }]
+        );
+        // Re-marking with a different color recolors; same color removes.
         bi.right_drag_start = Some(e4);
-        bi.finish_right_drag(e4, false);
+        bi.finish_right_drag(e4, AnnotationColor::Red);
+        assert_eq!(bi.highlights[0].color, AnnotationColor::Red);
+        bi.right_drag_start = Some(e4);
+        bi.finish_right_drag(e4, AnnotationColor::Red);
         assert!(bi.highlights.is_empty());
 
         bi.right_drag_start = Some(e4);
-        bi.finish_right_drag(d5, true);
+        bi.finish_right_drag(d5, AnnotationColor::Blue);
         assert_eq!(bi.arrows.len(), 1);
-        assert!(bi.arrows[0].secondary);
+        assert_eq!(bi.arrows[0].color, AnnotationColor::Blue);
         bi.right_drag_start = Some(e4);
-        bi.finish_right_drag(d5, false);
+        bi.finish_right_drag(d5, AnnotationColor::Blue);
         assert!(bi.arrows.is_empty());
     }
 

@@ -283,6 +283,143 @@ fn apply_to_gtk(provider: &gtk::CssProvider, palette: &OmarchyPalette) {
   background-color: {accent_soft_ref};
   color: {accent_ref};
 }}
+.chess-clock {{
+  border-radius: 7px;
+  padding: 3px 10px;
+  min-width: 78px;
+  min-height: 28px;
+  border: 1px solid {border_ref};
+  background-color: {s2_ref};
+  color: {muted_ref};
+  font-family: monospace;
+  font-size: 0.98em;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}}
+.chess-clock.inactive {{
+  opacity: 0.76;
+}}
+.chess-clock.white.active {{
+  background-color: #f0eee9;
+  color: #18191e;
+  border-color: rgba(20, 20, 24, 0.28);
+  opacity: 1.0;
+}}
+.chess-clock.black.active {{
+  background-color: #1c1d22;
+  color: #f2f1ec;
+  border-color: rgba(240, 240, 245, 0.28);
+  opacity: 1.0;
+}}
+.chess-clock.low {{
+  border-color: rgba(217, 146, 38, 0.72);
+}}
+.chess-clock.low.active {{
+  border-color: #d99226;
+}}
+.chess-clock.critical {{
+  border-color: rgba(196, 62, 62, 0.70);
+  color: #d95a5a;
+}}
+.chess-clock.critical.active {{
+  background-color: #b53434;
+  color: #fff6f6;
+  border-color: #d95a5a;
+  opacity: 1.0;
+}}
+.chess-clock-icon {{
+  opacity: 0.86;
+}}
+.chess-clock.inactive .chess-clock-icon {{
+  opacity: 0.35;
+}}
+.chess-move-time {{
+  font-size: 0.75em;
+  font-variant-numeric: tabular-nums;
+  color: {muted_ref};
+  opacity: 0.80;
+  min-width: 30px;
+}}
+.chess-move-time.critical {{
+  color: #d95a5a;
+  opacity: 0.95;
+}}
+.chess-time-bar {{
+  color: {muted_ref};
+}}
+.chess-time-bar.long {{
+  color: #d99226;
+}}
+.chess-time-bar.critical {{
+  color: #d95a5a;
+}}
+.chess-note-card {{
+  background-color: {s2_ref};
+  border: 1px solid {border_ref};
+  border-radius: 9px;
+  padding: 6px 8px;
+}}
+.chess-note-scroll {{
+  background-color: {s3_ref};
+  border: 1px solid {border_ref};
+  border-radius: 7px;
+  min-height: 76px;
+}}
+.chess-note-scroll:focus-within {{
+  border-color: {accent_ref};
+}}
+.chess-note-view {{
+  background-color: transparent;
+  font-size: 0.92em;
+}}
+.chess-note-view text {{
+  background-color: transparent;
+}}
+.chess-nag-btn {{
+  min-width: 24px;
+  min-height: 22px;
+  padding: 0 5px;
+  border-radius: 5px;
+  font-size: 0.78em;
+  font-weight: 700;
+  color: {muted_ref};
+}}
+.chess-nag-btn:checked {{
+  background-color: {accent_soft_ref};
+  color: {accent_ref};
+}}
+.chess-swatch {{
+  min-width: 16px;
+  min-height: 16px;
+  padding: 0;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  opacity: 0.62;
+}}
+.chess-swatch:hover {{
+  opacity: 0.92;
+}}
+.chess-swatch:checked {{
+  opacity: 1.0;
+  border-color: {accent_ref};
+}}
+.chess-swatch.green {{ background-color: #4fb86b; }}
+.chess-swatch.red {{ background-color: #db4f4d; }}
+.chess-swatch.yellow {{ background-color: #e6ab36; }}
+.chess-swatch.blue {{ background-color: #478fde; }}
+.chess-draw-btn {{
+  min-height: 24px;
+  padding: 1px 8px;
+  border-radius: 6px;
+  font-size: 0.80em;
+  font-weight: 600;
+}}
+.chess-draw-btn:checked {{
+  background-color: {accent_soft_ref};
+  color: {accent_ref};
+}}
 "#
     ));
     provider.load_from_string(&css);

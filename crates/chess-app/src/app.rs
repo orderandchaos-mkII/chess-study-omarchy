@@ -208,6 +208,7 @@ struct AppRuntime {
     pending_explorer_at: Option<Instant>,
     pending_games_search_at: Option<Instant>,
     pending_config_save_at: Option<Instant>,
+    pending_game_save_at: Option<Instant>,
     last_master_tick: Instant,
 
     // UI handles
@@ -238,9 +239,25 @@ impl AppRuntime {
         self.pending_config_save_at = Some(Instant::now() + Duration::from_millis(300));
     }
 
+    fn flush_game_save(&mut self) {
+        self.pending_game_save_at = None;
+        if let Some(gid) = self.study.game_id {
+            let _ = store::update_game_pgn(&self.paths.database, gid, &self.study.game);
+        }
+    }
+
+    fn schedule_game_save(&mut self) {
+        if self.study.game_id.is_some() {
+            self.pending_game_save_at = Some(Instant::now() + Duration::from_millis(350));
+        }
+    }
+
     fn shutdown(&mut self) {
         if self.pending_config_save_at.is_some() {
             self.save_config_now();
+        }
+        if self.pending_game_save_at.is_some() {
+            self.flush_game_save();
         }
         self.pending_rail_at = None;
         self.pending_explorer_at = None;
@@ -645,12 +662,17 @@ impl AppRuntime {
 
     fn sync_games(&self, flags: GamesSyncFlags) {
         self.refresh_banner();
+        let scout_progress = match self.job {
+            DatabaseJob::Scouting { done, total } => Some((done as u64, total as u64)),
+            _ => None,
+        };
         if let (Some(view), Some(theme)) = (&self.games_view, &self.theme) {
             view.sync(
                 &self.games,
                 theme.palette(),
                 self.effective_engine().is_some(),
                 self.job.is_active(),
+                scout_progress,
                 flags,
             );
         }
@@ -1099,6 +1121,9 @@ impl AppRuntime {
                     label: "Back to Games".into(),
                     hub: Hub::Games,
                 });
+                if self.pending_game_save_at.is_some() {
+                    self.flush_game_save();
+                }
                 self.study
                     .load_game(Some(game_id), col, game, node, saved_review, back_link);
                 self.study.orientation = if played_black {
@@ -1850,7 +1875,10 @@ impl AppRuntime {
                     && matches!(self.job, DatabaseJob::Scouting { .. })
                 {
                     self.job = DatabaseJob::Scouting { done, total };
-                    self.refresh_banner();
+                    self.sync_games(GamesSyncFlags {
+                        scout: true,
+                        ..GamesSyncFlags::CHROME_ONLY
+                    });
                 }
             }
             AppEvent::ScoutAnalyzeDone {
@@ -2143,6 +2171,7 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         pending_explorer_at: None,
         pending_games_search_at: None,
         pending_config_save_at: None,
+        pending_game_save_at: None,
         last_master_tick: Instant::now(),
         window: window.clone(),
         toast_overlay,
@@ -2507,6 +2536,10 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
 
             match key {
                 gdk::Key::Escape => {
+                    if rt.borrow().study.draw_mode {
+                        handle_study_action(&rt, StudyAction::ToggleDrawMode(false));
+                        return glib::Propagation::Stop;
+                    }
                     let consumed = rt
                         .borrow()
                         .study_view
@@ -2712,6 +2745,11 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
                 && now >= deadline
             {
                 r.save_config_now();
+            }
+            if let Some(deadline) = r.pending_game_save_at
+                && now >= deadline
+            {
+                r.flush_game_save();
             }
             let mut drained = Vec::new();
             while let Ok(ev) = rx.try_recv() {
@@ -3055,6 +3093,9 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
         }
         StudyAction::NewBoard => {
             let mut r = rt.borrow_mut();
+            if r.pending_game_save_at.is_some() {
+                r.flush_game_save();
+            }
             r.study.new_board();
             r.on_position_changed(true, false);
         }
@@ -3073,12 +3114,67 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             let was_empty = r.study.current_comment().trim().is_empty();
             let now_empty = text.trim().is_empty();
             r.study.set_current_comment(text);
+            r.schedule_game_save();
             if was_empty != now_empty {
                 r.sync_study(SyncFlags {
                     rebuild_moves: true,
                     ..SyncFlags::BOARD_ONLY
                 });
             }
+        }
+        StudyAction::ClearComment => {
+            let mut r = rt.borrow_mut();
+            let changed = r.study.clear_current_comment();
+            // Unfocus TextView so sync_study clears any buffer contents immediately.
+            gtk::prelude::GtkWindowExt::set_focus(&r.window, gtk::Widget::NONE);
+            if changed {
+                r.schedule_game_save();
+            }
+            r.sync_study(SyncFlags {
+                rebuild_moves: changed,
+                ..SyncFlags::BOARD_ONLY
+            });
+        }
+        StudyAction::ToggleMoveNag(nag) => {
+            let mut r = rt.borrow_mut();
+            if r.study.toggle_move_nag(nag) {
+                r.schedule_game_save();
+                r.sync_study(SyncFlags {
+                    rebuild_moves: true,
+                    ..SyncFlags::BOARD_ONLY
+                });
+            }
+        }
+        StudyAction::BoardAnnotationsChanged(highlights, arrows) => {
+            let mut r = rt.borrow_mut();
+            let had_marks = r.study.current_board_mark_count() > 0;
+            let has_marks = !highlights.is_empty() || !arrows.is_empty();
+            r.study.set_current_board_annotations(highlights, arrows);
+            r.schedule_game_save();
+            r.sync_study(SyncFlags {
+                rebuild_moves: had_marks != has_marks,
+                ..SyncFlags::BOARD_ONLY
+            });
+        }
+        StudyAction::ClearBoardAnnotations => {
+            let mut r = rt.borrow_mut();
+            if r.study.clear_current_board_annotations() {
+                r.schedule_game_save();
+                r.sync_study(SyncFlags {
+                    rebuild_moves: true,
+                    ..SyncFlags::BOARD_ONLY
+                });
+            }
+        }
+        StudyAction::SetAnnotationColor(color) => {
+            let mut r = rt.borrow_mut();
+            r.study.annotation_color = color;
+            r.sync_study(SyncFlags::BOARD_ONLY);
+        }
+        StudyAction::ToggleDrawMode(active) => {
+            let mut r = rt.borrow_mut();
+            r.study.draw_mode = active;
+            r.sync_study(SyncFlags::BOARD_ONLY);
         }
         StudyAction::ExplorerSelectDb(name) => {
             let mut r = rt.borrow_mut();
@@ -3119,6 +3215,9 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
                 Ok(game) => {
                     let saved_review = personal_analysis::load(&db_path, game_id).ok().flatten();
                     let col = r.study.explorer_db.clone();
+                    if r.pending_game_save_at.is_some() {
+                        r.flush_game_save();
+                    }
                     r.study
                         .load_game(Some(game_id), col, game, target_node, saved_review, None);
                     if r.study.active_tab == StudyTab::Explorer || r.study.review_summary.is_none()
@@ -3587,6 +3686,31 @@ fn handle_games_action(rt: &Rc<RefCell<AppRuntime>>, action: GamesAction) {
                 open_accounts_dialog(rt);
             }
         }
+        GamesAction::SetDateRangePreset(preset) => {
+            let mut r = rt.borrow_mut();
+            let (df, dt) = preset.range_utc(chesscom::now());
+            r.games.filters.date_from = df;
+            r.games.filters.date_to = dt;
+            r.games.reset_page_and_selection();
+            r.invalidate_games_caches();
+            r.sync_games(GamesSyncFlags {
+                filters: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            r.refresh_active_games_tab();
+        }
+        GamesAction::SetDateRange { date_from, date_to } => {
+            let mut r = rt.borrow_mut();
+            r.games.filters.date_from = date_from.trim().to_string();
+            r.games.filters.date_to = date_to.trim().to_string();
+            r.games.reset_page_and_selection();
+            r.invalidate_games_caches();
+            r.sync_games(GamesSyncFlags {
+                filters: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            r.refresh_active_games_tab();
+        }
         GamesAction::SetChartMode(mode) => {
             let mut r = rt.borrow_mut();
             r.games.chart_mode = mode;
@@ -3670,7 +3794,9 @@ fn handle_games_action(rt: &Rc<RefCell<AppRuntime>>, action: GamesAction) {
                     r.games.active_scout_id = id;
                     r.games.scout_report = Some(report);
                     r.trigger_scout_list();
-                    r.show_toast("Created latest-40 scout snapshot.");
+                    r.show_toast(
+                        "Snapshot created (40 games) — click Analyze with Stockfish to run review.",
+                    );
                 }
                 Err(err) => rt
                     .borrow()
@@ -3682,6 +3808,13 @@ fn handle_games_action(rt: &Rc<RefCell<AppRuntime>>, action: GamesAction) {
             if let Some(id) = rid {
                 rt.borrow_mut().start_scout_analyze(id);
             }
+        }
+        GamesAction::StopScoutAnalysis => {
+            let r = rt.borrow();
+            if let Some(ref flag) = r.job_cancel {
+                flag.store(true, Ordering::Relaxed);
+            }
+            r.show_toast("Stopping Scout analysis after current game…");
         }
     }
 }

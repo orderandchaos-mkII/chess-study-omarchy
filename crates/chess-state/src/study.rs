@@ -39,6 +39,8 @@ pub struct StudyState {
     pub active_tab: StudyTab,
     pub show_eval_bar: bool,
     pub interaction: BoardInteraction,
+    pub annotation_color: crate::board::AnnotationColor,
+    pub draw_mode: bool,
     pub back_link: Option<BackLink>,
 
     pub engine_enabled: bool,
@@ -77,7 +79,12 @@ impl Default for StudyState {
             orientation: Orientation::White,
             active_tab: StudyTab::Moves,
             show_eval_bar: true,
-            interaction: BoardInteraction::default(),
+            interaction: BoardInteraction {
+                preserve_annotations: true,
+                ..BoardInteraction::default()
+            },
+            annotation_color: crate::board::AnnotationColor::Green,
+            draw_mode: false,
             back_link: None,
             engine_enabled: false,
             multipv: 2,
@@ -110,18 +117,93 @@ impl StudyState {
             .unwrap_or(chess::START_FEN)
     }
 
-    pub fn current_comment(&self) -> &str {
+    pub fn current_comment(&self) -> String {
         self.game
             .nodes
             .get(self.current_node)
-            .map(|n| n.comment.as_str())
-            .unwrap_or("")
+            .map(|n| crate::moves::visible_comment(&n.comment))
+            .unwrap_or_default()
     }
 
     pub fn set_current_comment(&mut self, text: String) {
         if let Some(node) = self.game.nodes.get_mut(self.current_node) {
-            node.comment = text;
+            node.comment = crate::moves::merge_comment_preserving_tags(&node.comment, &text);
         }
+    }
+
+    pub fn clear_current_comment(&mut self) -> bool {
+        if self.current_comment().trim().is_empty() {
+            return false;
+        }
+        self.set_current_comment(String::new());
+        true
+    }
+
+    pub fn set_current_board_annotations(
+        &mut self,
+        highlights: Vec<crate::board::Highlight>,
+        arrows: Vec<crate::board::Arrow>,
+    ) {
+        if let Some(node) = self.game.nodes.get_mut(self.current_node) {
+            node.comment =
+                crate::moves::merge_board_annotations(&node.comment, &highlights, &arrows);
+        }
+        self.interaction.highlights = highlights;
+        self.interaction.arrows = arrows;
+    }
+
+    pub fn clear_current_board_annotations(&mut self) -> bool {
+        if self.interaction.highlights.is_empty() && self.interaction.arrows.is_empty() {
+            return false;
+        }
+        self.set_current_board_annotations(Vec::new(), Vec::new());
+        true
+    }
+
+    pub fn current_board_mark_count(&self) -> usize {
+        self.interaction.highlights.len() + self.interaction.arrows.len()
+    }
+
+    pub fn current_nags(&self) -> &[u8] {
+        self.game
+            .nodes
+            .get(self.current_node)
+            .map(|n| n.nags.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Toggles a standard move quality NAG (`1..=6`: `! ? !! ?? !? ?!`) on `current_node`.
+    /// Replaces any mutually exclusive move-quality glyph; clicking the active glyph removes it.
+    pub fn toggle_move_nag(&mut self, nag: u8) -> bool {
+        if self.current_node == 0 {
+            return false;
+        }
+        let Some(node) = self.game.nodes.get_mut(self.current_node) else {
+            return false;
+        };
+        let was_present = node.nags.contains(&nag);
+        if (1..=6).contains(&nag) {
+            node.nags.retain(|n| !(1..=6).contains(n));
+        } else {
+            node.nags.retain(|&n| n != nag);
+        }
+        if !was_present {
+            node.nags.push(nag);
+        }
+        true
+    }
+
+    /// Human label for the active node (e.g. `"7. Bb3"`, `"10… Re8"`, or `"Start"`).
+    pub fn current_move_label(&self) -> String {
+        if self.current_node == 0 {
+            return "Start".into();
+        }
+        chess_core::game_phase::move_label(&self.game, self.current_node)
+    }
+
+    /// Returns both players' clocks at `current_node` if the game carries `[%clk ...]` tags.
+    pub fn current_clocks(&self) -> Option<crate::moves::NodeClocks> {
+        crate::moves::clocks_at_node(&self.game, self.current_node)
     }
 
     /// Returns `(top, bottom)` player headers honoring the current board flip.
@@ -283,6 +365,12 @@ impl StudyState {
             .filter(|n| !n.uci.is_empty())
             .map(|n| n.uci.clone());
         self.interaction.reset_for_position(last_uci.as_deref());
+        self.interaction.preserve_annotations = true;
+        if let Some(node) = self.game.nodes.get(self.current_node) {
+            let (highlights, arrows) = crate::moves::parse_board_annotations(&node.comment);
+            self.interaction.highlights = highlights;
+            self.interaction.arrows = arrows;
+        }
         self.engine_gen.bump();
         self.eval_gen.bump();
         self.explorer_gen.bump();
