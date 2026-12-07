@@ -41,6 +41,7 @@ pub struct StudyState {
     pub interaction: BoardInteraction,
     pub annotation_color: crate::board::AnnotationColor,
     pub draw_mode: bool,
+    pub show_inline_comments: bool,
     pub back_link: Option<BackLink>,
 
     pub engine_enabled: bool,
@@ -85,6 +86,7 @@ impl Default for StudyState {
             },
             annotation_color: crate::board::AnnotationColor::Green,
             draw_mode: false,
+            show_inline_comments: true,
             back_link: None,
             engine_enabled: false,
             multipv: 2,
@@ -172,8 +174,9 @@ impl StudyState {
             .unwrap_or(&[])
     }
 
-    /// Toggles a standard move quality NAG (`1..=6`: `! ? !! ?? !? ?!`) on `current_node`.
-    /// Replaces any mutually exclusive move-quality glyph; clicking the active glyph removes it.
+    /// Toggles a move-quality NAG (`1..=6`: `! ? !! ?? !? ?!`) or positional evaluation NAG
+    /// (`10, 13..=19`: `= ∞ ⩲ ⩱ ± ∓ +− −+`) on `current_node`. Each category is mutually
+    /// exclusive with itself so a move can carry both (e.g. `7. Bb3! ⩲`).
     pub fn toggle_move_nag(&mut self, nag: u8) -> bool {
         if self.current_node == 0 {
             return false;
@@ -181,16 +184,255 @@ impl StudyState {
         let Some(node) = self.game.nodes.get_mut(self.current_node) else {
             return false;
         };
+        let is_quality = |n: u8| (1..=6).contains(&n);
+        let is_positional = |n: u8| n == 10 || (13..=19).contains(&n);
         let was_present = node.nags.contains(&nag);
-        if (1..=6).contains(&nag) {
-            node.nags.retain(|n| !(1..=6).contains(n));
+        if is_quality(nag) {
+            node.nags.retain(|&n| !is_quality(n));
+        } else if is_positional(nag) {
+            node.nags.retain(|&n| !is_positional(n));
         } else {
             node.nags.retain(|&n| n != nag);
         }
         if !was_present {
             node.nags.push(nag);
+            // Keep move quality (`!`, `?`, ...) printed before positional symbol (`±`, `∞`, ...).
+            node.nags.sort_by_key(|&n| {
+                if is_quality(n) {
+                    (0u8, n)
+                } else if is_positional(n) {
+                    (1u8, n)
+                } else {
+                    (2u8, n)
+                }
+            });
         }
         true
+    }
+
+    /// Removes the visible human comment on any specific node while preserving PGN tags.
+    pub fn clear_node_comment(&mut self, node_id: usize) -> bool {
+        let Some(node) = self.game.nodes.get_mut(node_id) else {
+            return false;
+        };
+        if crate::moves::visible_comment(&node.comment).is_empty() {
+            return false;
+        }
+        node.comment = crate::moves::merge_comment_preserving_tags(&node.comment, "");
+        true
+    }
+
+    /// Removes `[%csl]` / `[%cal]` board marks on any specific node while keeping clocks & notes.
+    pub fn clear_node_board_annotations(&mut self, node_id: usize) -> bool {
+        let Some(node) = self.game.nodes.get_mut(node_id) else {
+            return false;
+        };
+        if !crate::moves::has_board_annotations(&node.comment) {
+            return false;
+        }
+        node.comment = crate::moves::merge_board_annotations(&node.comment, &[], &[]);
+        if self.current_node == node_id {
+            self.interaction.highlights.clear();
+            self.interaction.arrows.clear();
+        }
+        true
+    }
+
+    /// Recomputes `node.mainline` flags across `self.game` after tree restructuring.
+    fn recompute_mainline_flags(&mut self) {
+        for n in &mut self.game.nodes {
+            n.mainline = false;
+        }
+        let len = self.game.nodes.len();
+        let mut cur = 0usize;
+        let mut steps = 0usize;
+        while cur < len && steps < len {
+            steps += 1;
+            self.game.nodes[cur].mainline = true;
+            match self.game.nodes[cur].children.first().copied() {
+                Some(next) if next < len && !self.game.nodes[next].mainline => cur = next,
+                _ => break,
+            }
+        }
+    }
+
+    /// Returns `true` if `node_id` lies inside a non-primary variation branch (can be promoted).
+    pub fn can_promote_variation(&self, node_id: usize) -> bool {
+        let len = self.game.nodes.len();
+        let mut cur = node_id;
+        let mut steps = 0usize;
+        while cur > 0 && cur < len && steps < len {
+            steps += 1;
+            let Some(parent) = self.game.nodes[cur].parent else {
+                break;
+            };
+            if parent >= len {
+                break;
+            }
+            if self.game.nodes[parent]
+                .children
+                .iter()
+                .position(|&c| c == cur)
+                .is_some_and(|pos| pos > 0)
+            {
+                return true;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// Moves the nearest enclosing variation branch of `node_id` up one priority slot.
+    pub fn promote_variation(&mut self, node_id: usize) -> bool {
+        let len = self.game.nodes.len();
+        let mut cur = node_id;
+        let mut steps = 0usize;
+        while cur > 0 && cur < len && steps < len {
+            steps += 1;
+            let Some(parent) = self.game.nodes[cur].parent else {
+                break;
+            };
+            if parent >= len {
+                break;
+            }
+            if let Some(pos) = self.game.nodes[parent]
+                .children
+                .iter()
+                .position(|&c| c == cur)
+                && pos > 0
+            {
+                self.game.nodes[parent].children.swap(pos, pos - 1);
+                self.recompute_mainline_flags();
+                return true;
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// Promotes every ancestor branch of `node_id` so the line becomes the game's mainline.
+    pub fn make_mainline(&mut self, node_id: usize) -> bool {
+        let len = self.game.nodes.len();
+        let mut cur = node_id;
+        let mut steps = 0usize;
+        let mut changed = false;
+        while cur > 0 && cur < len && steps < len {
+            steps += 1;
+            let Some(parent) = self.game.nodes[cur].parent else {
+                break;
+            };
+            if parent >= len {
+                break;
+            }
+            if let Some(pos) = self.game.nodes[parent]
+                .children
+                .iter()
+                .position(|&c| c == cur)
+                && pos > 0
+            {
+                let moved = self.game.nodes[parent].children.remove(pos);
+                self.game.nodes[parent].children.insert(0, moved);
+                changed = true;
+            }
+            cur = parent;
+        }
+        if changed {
+            self.recompute_mainline_flags();
+        }
+        changed
+    }
+
+    /// Detaches `node_id` and its descendants from its parent without shifting existing
+    /// node IDs (preserving review grade indexes). Moves `current_node` to `parent` if it
+    /// fell inside the removed subtree.
+    pub fn delete_from_node(&mut self, node_id: usize) -> bool {
+        let len = self.game.nodes.len();
+        if node_id == 0 || node_id >= len {
+            return false;
+        }
+        let Some(parent) = self.game.nodes[node_id].parent else {
+            return false;
+        };
+        if parent >= len {
+            return false;
+        }
+        // Check if current_node is node_id or a descendant of node_id.
+        let mut in_deleted = false;
+        let mut cur = self.current_node;
+        let mut steps = 0usize;
+        while cur < len && steps < len {
+            steps += 1;
+            if cur == node_id {
+                in_deleted = true;
+                break;
+            }
+            match self.game.nodes[cur].parent {
+                Some(p) if cur > 0 => cur = p,
+                _ => break,
+            }
+        }
+        let before = self.game.nodes[parent].children.len();
+        self.game.nodes[parent].children.retain(|&c| c != node_id);
+        if self.game.nodes[parent].children.len() == before {
+            return false;
+        }
+        self.game.nodes[node_id].parent = None;
+        self.recompute_mainline_flags();
+        if in_deleted {
+            self.current_node = parent;
+            self.refresh_board();
+        }
+        true
+    }
+
+    /// Returns the FEN string for any valid `node_id`.
+    pub fn node_fen(&self, node_id: usize) -> Option<&str> {
+        self.game.nodes.get(node_id).map(|n| n.fen.as_str())
+    }
+
+    /// `Shift+→`: enters the first side variation at `current_node`, or cycles to the next
+    /// sibling variation if already at a branch move.
+    pub fn enter_variation(&mut self) -> bool {
+        if let Some(&alt) = self
+            .game
+            .nodes
+            .get(self.current_node)
+            .and_then(|n| n.children.get(1))
+        {
+            return self.select_node(alt);
+        }
+        self.cycle_variation(1)
+    }
+
+    /// `Shift+←`: exits the nearest enclosing variation back to its branch parent.
+    pub fn exit_variation(&mut self) -> bool {
+        let len = self.game.nodes.len();
+        let mut cur = self.current_node;
+        let mut steps = 0usize;
+        while cur > 0 && cur < len && steps < len {
+            steps += 1;
+            let Some(parent) = self.game.nodes[cur].parent else {
+                break;
+            };
+            if parent >= len {
+                break;
+            }
+            if self.game.nodes[parent]
+                .children
+                .iter()
+                .position(|&c| c == cur)
+                .is_some_and(|pos| pos > 0)
+            {
+                return self.select_node(parent);
+            }
+            cur = parent;
+        }
+        false
+    }
+
+    /// Captures and classical material imbalance at `current_node`.
+    pub fn material_balance(&self) -> crate::board::MaterialBalance {
+        crate::board::MaterialBalance::from_fen(self.current_fen())
     }
 
     /// Human label for the active node (e.g. `"7. Bb3"`, `"10… Re8"`, or `"Start"`).
@@ -698,5 +940,53 @@ mod tests {
         let label = st.header_opening_label().expect("opening detected");
         assert!(label.contains("C64"), "got {label}");
         assert!(label.contains("Ruy Lopez"), "got {label}");
+    }
+
+    #[test]
+    fn variation_promote_mainline_delete_and_positional_nags() {
+        let g = chess::parse_games(&b"1. e4 e5 (1... c5 2. Nf3) (1... e6 2. d4) 2. Nf3 *"[..])
+            .unwrap()
+            .remove(0);
+        let mut st = StudyState::default();
+        st.load_game(None, None, g, 0, None, None);
+
+        // Find 1... e6 branch (index 2 in 1. e4's children) and its child 2. d4.
+        let e4_id = st.game.nodes[0].children[0];
+        let e6_id = st.game.nodes[e4_id].children[2];
+        let d4_id = st.game.nodes[e6_id].children[0];
+        assert!(st.can_promote_variation(d4_id));
+        assert!(!st.can_promote_variation(e4_id));
+
+        // Promote from deep inside (2. d4) moves 1... e6 up from slot 2 to slot 1.
+        assert!(st.promote_variation(d4_id));
+        assert_eq!(st.game.nodes[e4_id].children[1], e6_id);
+
+        // Make mainline moves 1... e6 to slot 0 and updates `mainline` flags.
+        assert!(st.make_mainline(d4_id));
+        assert_eq!(st.game.nodes[e4_id].children[0], e6_id);
+        assert!(st.game.nodes[e6_id].mainline);
+        assert!(st.game.nodes[d4_id].mainline);
+
+        // Enter / exit variation jumps cleanly via Shift+Right / Shift+Left helpers.
+        assert!(st.select_node(e4_id));
+        assert!(st.enter_variation());
+        assert_ne!(st.current_node, e6_id);
+        assert!(st.exit_variation());
+        assert_eq!(st.current_node, e4_id);
+
+        // Quality + positional NAGs coexist and stay ordered (`!⩲`).
+        assert!(st.toggle_move_nag(14)); // ⩲
+        assert!(st.toggle_move_nag(1)); // !
+        assert_eq!(st.current_nags(), &[1, 14]);
+        assert!(st.toggle_move_nag(16)); // replaces ⩲ with ±
+        assert_eq!(st.current_nags(), &[1, 16]);
+        assert!(st.toggle_move_nag(16)); // toggles ± off
+        assert_eq!(st.current_nags(), &[1]);
+
+        // Deleting an active subtree retreats current_node to parent safely.
+        assert!(st.select_node(d4_id));
+        assert!(st.delete_from_node(e6_id));
+        assert_eq!(st.current_node, e4_id);
+        assert!(!st.game.nodes[e4_id].children.contains(&e6_id));
     }
 }

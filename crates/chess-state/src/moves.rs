@@ -17,8 +17,12 @@ pub struct MoveToken {
     pub grade: Option<MoveGrade>,
     /// True only when the move has a visible human comment (ignoring `[%clk ...]` etc.).
     pub has_comment: bool,
+    /// Trimmed visible human comment text (empty when only `[%clk ...]` / `[%csl ...]` exist).
+    pub comment: String,
     /// True when the move carries saved `[%csl ...]` highlights or `[%cal ...]` arrows.
     pub has_board_marks: bool,
+    /// True when the move lies along the game's primary mainline (`children[0]` from root).
+    pub is_mainline: bool,
     /// Remaining clock after this move, in tenths of a second (`deciseconds`).
     pub clock_ds: Option<u32>,
     /// Time spent thinking on this move (accounting for increment), in deciseconds.
@@ -529,6 +533,7 @@ fn make_token(
         Some((c, s, p)) => (Some(c), s, p),
         None => (None, None, 0),
     };
+    let comment = visible_comment(&node.comment);
     MoveToken {
         node_id,
         move_number,
@@ -536,8 +541,10 @@ fn make_token(
         san: node.san.clone(),
         nags: format_nags(&node.nags),
         grade: grades.get(&node_id).copied(),
-        has_comment: !visible_comment(&node.comment).is_empty(),
+        has_comment: !comment.is_empty(),
+        comment,
         has_board_marks: has_board_annotations(&node.comment),
+        is_mainline: node.mainline,
         clock_ds,
         spent_ds,
         spent_permille,
@@ -603,6 +610,55 @@ fn compute_mainline_clock_info(game: &Game) -> HashMap<usize, (u32, Option<u32>,
             .map(|s| ((s / scale_max).clamp(0.0, 1.0).sqrt() * 1000.0).round() as u16)
             .unwrap_or(0);
         out.insert(nid, (clk_ds, spent_ds, permille));
+    }
+    out
+}
+
+/// One mainline move entry for the clickable **Time per move** chart in `Study → Review`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoveTimePoint {
+    pub node_id: usize,
+    pub move_number: u32,
+    pub is_black: bool,
+    pub san: String,
+    pub spent_secs: f64,
+    pub clock_secs: f64,
+}
+
+/// Extracts per-move mainline think times (accounting for increment) when `[%clk ...]` tags exist.
+pub fn extract_move_times(game: &Game) -> Vec<MoveTimePoint> {
+    let info = compute_mainline_clock_info(game);
+    if info.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut visited = vec![false; game.nodes.len()];
+    if !visited.is_empty() {
+        visited[0] = true;
+    }
+    let mut parent = 0usize;
+    while let Some(&child) = game.nodes.get(parent).and_then(|n| n.children.first()) {
+        if child >= game.nodes.len() || visited[child] {
+            break;
+        }
+        visited[child] = true;
+        if let Some((clk_ds, Some(spent_ds), _)) = info.get(&child).copied() {
+            let parent_fen = game
+                .nodes
+                .get(parent)
+                .map(|p| p.fen.as_str())
+                .unwrap_or(&game.nodes[child].fen);
+            let (is_black, move_number) = turn_and_number(parent_fen);
+            out.push(MoveTimePoint {
+                node_id: child,
+                move_number,
+                is_black,
+                san: game.nodes[child].san.clone(),
+                spent_secs: f64::from(spent_ds) / 10.0,
+                clock_secs: f64::from(clk_ds) / 10.0,
+            });
+        }
+        parent = child;
     }
     out
 }

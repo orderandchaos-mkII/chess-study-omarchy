@@ -81,6 +81,12 @@ pub enum GamesAction {
     SetOpeningsByFamily(bool),
     SetOpeningsMinGames(u64),
     SetOpeningsSort(OpeningSort),
+    FilterByOpening {
+        side: String,
+        eco_from: Option<String>,
+        eco_to: Option<String>,
+        name: String,
+    },
     SetInsightsByLine(bool),
     ReviewNextUnreviewed(usize),
     SelectScoutReport(i64),
@@ -807,14 +813,14 @@ impl GamesView {
         let overview_date_from = gtk::Entry::builder()
             .placeholder_text("YYYY-MM-DD")
             .tooltip_text("Start date (UTC, inclusive)")
-            .width_chars(10)
-            .max_width_chars(11)
+            .width_chars(12)
+            .max_width_chars(12)
             .build();
         let overview_date_to = gtk::Entry::builder()
             .placeholder_text("YYYY-MM-DD")
             .tooltip_text("End date (UTC, inclusive)")
-            .width_chars(10)
-            .max_width_chars(11)
+            .width_chars(12)
+            .max_width_chars(12)
             .build();
         let apply_date_btn = gtk::Button::builder()
             .label("Apply")
@@ -2327,7 +2333,35 @@ impl GamesView {
                     .css_classes(["caption", "dim-label", "tabular-nums"])
                     .build(),
             );
-            self.openings_rows_box.append(&line);
+            let tip = match (&r.eco_from, &r.eco_to) {
+                (Some(a), Some(b)) if a == b => {
+                    format!("Click to view your {} {a} games ({})", r.side, r.name)
+                }
+                (Some(a), Some(b)) => {
+                    format!("Click to view your {} {a}–{b} games ({})", r.side, r.name)
+                }
+                _ => format!("Click to filter {} games", r.side),
+            };
+            let btn = gtk::Button::builder()
+                .child(&line)
+                .can_focus(false)
+                .tooltip_text(tip)
+                .css_classes(["flat", "chess-row-btn"])
+                .build();
+            let side = r.side.clone();
+            let eco_from = r.eco_from.clone();
+            let eco_to = r.eco_to.clone();
+            let name = r.name.clone();
+            let cb = Rc::clone(&self.on_action);
+            btn.connect_clicked(move |_| {
+                cb(GamesAction::FilterByOpening {
+                    side: side.clone(),
+                    eco_from: eco_from.clone(),
+                    eco_to: eco_to.clone(),
+                    name: name.clone(),
+                });
+            });
+            self.openings_rows_box.append(&btn);
         }
     }
 

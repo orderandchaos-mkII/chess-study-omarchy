@@ -758,6 +758,8 @@ impl BreakdownRow {
 pub struct OpeningRow {
     pub side: String,
     pub name: String,
+    pub eco_from: Option<String>,
+    pub eco_to: Option<String>,
     pub games: u64,
     pub wins: u64,
     pub draws: u64,
@@ -981,12 +983,14 @@ pub fn parse_opening_rows(
     search: &str,
 ) -> Vec<OpeningRow> {
     let needle = search.trim().to_lowercase();
-    let mut merged: BTreeMap<(String, String), AccGroup> = BTreeMap::new();
+    type EcoSpan = (String, String);
+    let mut merged: BTreeMap<(String, String), (AccGroup, Option<EcoSpan>)> = BTreeMap::new();
     if let Some(sides) = stats["opening_sides"].as_object() {
         for (side, map_val) in sides {
             let Some(map) = map_val.as_object() else {
                 continue;
             };
+            let eco_map = stats["opening_ecos"][side].as_object();
             for (raw_name, val) in map {
                 let name = if group_by_family {
                     openings::family(raw_name)
@@ -996,26 +1000,64 @@ pub fn parse_opening_rows(
                     raw_name.clone()
                 };
                 let g = AccGroup::from_json(val);
-                merged.entry((side.clone(), name)).or_default().merge(&g);
+                let eco_pair = eco_map
+                    .and_then(|em| em.get(raw_name))
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        let a = arr.first()?.as_str()?.trim();
+                        let b = arr.get(1)?.as_str()?.trim();
+                        (!a.is_empty() && !b.is_empty()).then(|| (a.to_string(), b.to_string()))
+                    })
+                    .or_else(|| {
+                        let first = raw_name.split_whitespace().next()?;
+                        (first.len() == 3
+                            && first.as_bytes()[0].is_ascii_uppercase()
+                            && first.as_bytes()[1].is_ascii_digit()
+                            && first.as_bytes()[2].is_ascii_digit())
+                        .then(|| (first.to_string(), first.to_string()))
+                    });
+                let entry = merged.entry((side.clone(), name)).or_default();
+                entry.0.merge(&g);
+                if let Some((lo, hi)) = eco_pair {
+                    match &mut entry.1 {
+                        Some((cur_lo, cur_hi)) => {
+                            if lo < *cur_lo {
+                                *cur_lo = lo;
+                            }
+                            if hi > *cur_hi {
+                                *cur_hi = hi;
+                            }
+                        }
+                        None => entry.1 = Some((lo, hi)),
+                    }
+                }
             }
         }
     }
 
     let mut out: Vec<OpeningRow> = merged
         .into_iter()
-        .filter(|((_, name), g)| {
+        .filter(|((_, name), (g, _))| {
             g.games >= min_games.max(1)
                 && (needle.is_empty() || name.to_lowercase().contains(&needle))
         })
-        .map(|((side, name), g)| OpeningRow {
-            side,
-            name,
-            games: g.games,
-            wins: g.wins,
-            draws: g.draws,
-            losses: g.losses,
-            accuracy: g.avg_accuracy(),
-            score_pct: score_percent(g.wins, g.draws, g.games),
+        .map(|((side, name), (g, ecos))| {
+            let (eco_from, eco_to) = match ecos {
+                Some((a, b)) => (Some(a), Some(b)),
+                None => (None, None),
+            };
+            OpeningRow {
+                side,
+                name,
+                eco_from,
+                eco_to,
+                games: g.games,
+                wins: g.wins,
+                draws: g.draws,
+                losses: g.losses,
+                accuracy: g.avg_accuracy(),
+                score_pct: score_percent(g.wins, g.draws, g.games),
+            }
         })
         .collect();
 

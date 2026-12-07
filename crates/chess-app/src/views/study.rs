@@ -4,13 +4,13 @@ use crate::{
     assets::AssetCache,
     widgets::{
         board::{BoardRenderModel, BoardWidget},
-        charts::EvalChartWidget,
-        moves::MovesWidget,
+        charts::{EvalChartWidget, TimeChartWidget},
+        moves::{MoveContextAction, MovesWidget},
     },
 };
 use chess_state::{
-    EngineWorkerState, ExplorerScope, StudyTab,
-    board::{AnnotationColor, Arrow, Highlight, PieceColor, parse_uci_squares},
+    EngineWorkerState, ExplorerScope, PieceSet, StudyTab,
+    board::{AnnotationColor, Arrow, Highlight, Piece, PieceColor, PieceRole, parse_uci_squares},
     config::AppConfig,
     eval::{EvalScore, GradeCounts},
     study::{PlayVsEngine, StudyState},
@@ -73,11 +73,21 @@ pub enum StudyAction {
     SaveLineToRepertoire,
     CommentChanged(String),
     ClearComment,
+    ToggleInlineComments,
     ToggleMoveNag(u8),
     BoardAnnotationsChanged(Vec<Highlight>, Vec<Arrow>),
     ClearBoardAnnotations,
     SetAnnotationColor(AnnotationColor),
     ToggleDrawMode(bool),
+    PromoteVariation(usize),
+    MakeMainline(usize),
+    DeleteFromNode(usize),
+    ClearNodeComment(usize),
+    ClearNodeBoardMarks(usize),
+    CopyNodeFen(usize),
+    EnterVariation,
+    ExitVariation,
+    PlayBestEngineMove,
     ExplorerSelectDb(String),
     ExplorerSetScope(ExplorerScope),
     ExplorerToggleVariations(bool),
@@ -91,6 +101,8 @@ pub enum StudyAction {
     BackClicked,
 }
 
+type CaptureSlot = Rc<RefCell<(Vec<PieceRole>, PieceColor, PieceSet, bool)>>;
+
 pub struct StudyView {
     root: gtk::Box,
     board_col: gtk::Box,
@@ -98,13 +110,20 @@ pub struct StudyView {
     back_btn: gtk::Button,
     top_dot: gtk::Box,
     top_player: gtk::Label,
+    top_cap_area: gtk::DrawingArea,
+    top_cap_data: CaptureSlot,
+    top_mat_lbl: gtk::Label,
     top_result: gtk::Label,
     top_clock_box: gtk::Box,
     top_clock_lbl: gtk::Label,
     bottom_dot: gtk::Box,
     bottom_player: gtk::Label,
+    bottom_cap_area: gtk::DrawingArea,
+    bottom_cap_data: CaptureSlot,
+    bottom_mat_lbl: gtk::Label,
     bottom_clock_box: gtk::Box,
     bottom_clock_lbl: gtk::Label,
+    is_stacked: Cell<bool>,
     board: BoardWidget,
     nav_first: gtk::Button,
     nav_prev: gtk::Button,
@@ -116,10 +135,14 @@ pub struct StudyView {
 
     // Moves tab
     opening_label: gtk::Label,
+    inline_comments_btn: gtk::ToggleButton,
     opening_help: gtk::MenuButton,
     moves_widget: MovesWidget,
     note_header_label: gtk::Label,
     nag_buttons: [(u8, gtk::ToggleButton); 6],
+    pos_nag_menu_btn: gtk::MenuButton,
+    pos_nag_label: gtk::Label,
+    pos_nag_buttons: [(u8, &'static str, gtk::ToggleButton); 8],
     clear_comment_btn: gtk::Button,
     comment_view: gtk::TextView,
     comment_placeholder: gtk::Label,
@@ -158,6 +181,8 @@ pub struct StudyView {
     review_hint_label: gtk::Label,
     review_content_box: gtk::Box,
     eval_chart: EvalChartWidget,
+    time_chart_box: gtk::Box,
+    time_chart: TimeChartWidget,
     key_moments_box: gtk::Box,
     review_details_box: gtk::Box,
 
@@ -243,10 +268,47 @@ impl StudyView {
         let top_player = gtk::Label::builder()
             .label("Black")
             .xalign(0.0)
-            .hexpand(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["heading"])
             .build();
+        let make_captures = |init_color: PieceColor| {
+            let data = Rc::new(RefCell::new((
+                Vec::<PieceRole>::new(),
+                init_color,
+                config.piece_set,
+                palette.is_light,
+            )));
+            let area = gtk::DrawingArea::builder()
+                .content_width(0)
+                .content_height(21)
+                .valign(gtk::Align::Center)
+                .visible(false)
+                .build();
+            let d = Rc::clone(&data);
+            let ac = Rc::clone(&assets);
+            area.set_draw_func(move |a, cr, w, h| {
+                let (roles, color, set, is_light) = d.borrow().clone();
+                draw_captured_pieces(
+                    cr,
+                    &mut ac.borrow_mut(),
+                    &roles,
+                    color,
+                    set,
+                    is_light,
+                    f64::from(w),
+                    f64::from(h),
+                    a.scale_factor().max(1),
+                );
+            });
+            let adv = gtk::Label::builder()
+                .label("")
+                .valign(gtk::Align::Center)
+                .visible(false)
+                .css_classes(["chess-material-adv"])
+                .build();
+            (area, data, adv)
+        };
+        let (top_cap_area, top_cap_data, top_mat_lbl) = make_captures(PieceColor::White);
         let top_result = gtk::Label::builder()
             .label("*")
             .css_classes(["chess-pill", "tabular-nums", "dim-label"])
@@ -272,8 +334,16 @@ impl StudyView {
             (pill, lbl)
         };
         let (top_clock_box, top_clock_lbl) = make_clock_pill();
-        top_bar.append(&top_dot);
-        top_bar.append(&top_player);
+        let top_ident = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .hexpand(true)
+            .build();
+        top_ident.append(&top_dot);
+        top_ident.append(&top_player);
+        top_ident.append(&top_cap_area);
+        top_ident.append(&top_mat_lbl);
+        top_bar.append(&top_ident);
         top_bar.append(&top_result);
         top_bar.append(&top_clock_box);
         let top_clamp = wrap_clamp(top_bar.upcast_ref());
@@ -294,7 +364,7 @@ impl StudyView {
                 config.coords,
                 initial.show_eval_bar,
             ),
-            assets,
+            Rc::clone(&assets),
         );
         {
             let cb = Rc::clone(&on_action);
@@ -320,10 +390,10 @@ impl StudyView {
         let bottom_player = gtk::Label::builder()
             .label("White")
             .xalign(0.0)
-            .hexpand(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["heading"])
             .build();
+        let (bottom_cap_area, bottom_cap_data, bottom_mat_lbl) = make_captures(PieceColor::Black);
         let flip_btn = gtk::Button::builder()
             .icon_name("object-flip-vertical-symbolic")
             .tooltip_text("Flip board (F)")
@@ -335,8 +405,16 @@ impl StudyView {
             flip_btn.connect_clicked(move |_| cb(StudyAction::FlipBoard));
         }
         let (bottom_clock_box, bottom_clock_lbl) = make_clock_pill();
-        bottom_bar.append(&bottom_dot);
-        bottom_bar.append(&bottom_player);
+        let bottom_ident = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .hexpand(true)
+            .build();
+        bottom_ident.append(&bottom_dot);
+        bottom_ident.append(&bottom_player);
+        bottom_ident.append(&bottom_cap_area);
+        bottom_ident.append(&bottom_mat_lbl);
+        bottom_bar.append(&bottom_ident);
         bottom_bar.append(&flip_btn);
         bottom_bar.append(&bottom_clock_box);
         let bottom_clamp = wrap_clamp(bottom_bar.upcast_ref());
@@ -502,14 +580,50 @@ impl StudyView {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["caption", "dim-label"])
             .build();
+        let inline_comments_icon = gtk::Image::builder()
+            .icon_name("user-available-symbolic")
+            .pixel_size(13)
+            .build();
+        let inline_comments_btn = gtk::ToggleButton::builder()
+            .child(&inline_comments_icon)
+            .tooltip_text("Show inline comments inside move list (Shift+C)")
+            .active(initial.show_inline_comments)
+            .valign(gtk::Align::Center)
+            .can_focus(false)
+            .css_classes(["flat", "chess-icon-toggle"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            let guard = Rc::clone(&syncing_ui);
+            inline_comments_btn.connect_toggled(move |_| {
+                if !guard.get() {
+                    cb(StudyAction::ToggleInlineComments);
+                }
+            });
+        }
         let opening_help = help_popover_button(
-            "Opening recognition matches the deepest known position in the built-in 150-line ECO reference table, falling back to PGN headers.",
+            "Opening recognition matches the deepest known position in the built-in 150-line ECO reference table, falling back to PGN headers. Right-click any move to promote variations, set mainline, or delete lines.",
         );
         opening_row.append(&opening_label);
+        opening_row.append(&inline_comments_btn);
         opening_row.append(&opening_help);
         moves_page.append(&opening_row);
 
         let moves_widget = MovesWidget::new();
+        moves_widget.set_show_inline_comments(initial.show_inline_comments);
+        {
+            let cb = Rc::clone(&on_action);
+            moves_widget.connect_context_action(move |act| match act {
+                MoveContextAction::PromoteVariation(nid) => cb(StudyAction::PromoteVariation(nid)),
+                MoveContextAction::MakeMainline(nid) => cb(StudyAction::MakeMainline(nid)),
+                MoveContextAction::DeleteFrom(nid) => cb(StudyAction::DeleteFromNode(nid)),
+                MoveContextAction::ClearComment(nid) => cb(StudyAction::ClearNodeComment(nid)),
+                MoveContextAction::ClearBoardMarks(nid) => {
+                    cb(StudyAction::ClearNodeBoardMarks(nid))
+                }
+                MoveContextAction::CopyFen(nid) => cb(StudyAction::CopyNodeFen(nid)),
+            });
+        }
         moves_page.append(moves_widget.widget());
 
         // Multiline Note & Board Annotation card
@@ -563,6 +677,61 @@ impl StudyView {
             make_nag_btn(5, "!?", "Interesting move (!?)"),
             make_nag_btn(6, "?!", "Dubious move (?!)"),
         ];
+
+        // Positional evaluation NAG popover (= ∞ ⩲ ⩱ ± ∓ +− −+)
+        let pos_grid = gtk::Grid::builder()
+            .row_spacing(4)
+            .column_spacing(4)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .build();
+        let pos_pop = gtk::Popover::builder()
+            .has_arrow(true)
+            .autohide(true)
+            .child(&pos_grid)
+            .build();
+        let make_pos_btn = |nag: u8, glyph: &'static str, tip: &str, col: i32, row: i32| {
+            let btn = gtk::ToggleButton::builder()
+                .label(glyph)
+                .tooltip_text(tip)
+                .width_request(36)
+                .can_focus(false)
+                .css_classes(["flat", "chess-nag-btn"])
+                .build();
+            let cb = Rc::clone(&on_action);
+            let guard = Rc::clone(&syncing_ui);
+            let pop = pos_pop.clone();
+            btn.connect_toggled(move |_| {
+                if !guard.get() {
+                    pop.popdown();
+                    cb(StudyAction::ToggleMoveNag(nag));
+                }
+            });
+            pos_grid.attach(&btn, col, row, 1, 1);
+            (nag, glyph, btn)
+        };
+        let pos_nag_buttons = [
+            make_pos_btn(10, "=", "Equal position (=)", 0, 0),
+            make_pos_btn(13, "∞", "Unclear position (∞)", 1, 0),
+            make_pos_btn(14, "⩲", "Slight White advantage (⩲)", 2, 0),
+            make_pos_btn(15, "⩱", "Slight Black advantage (⩱)", 3, 0),
+            make_pos_btn(16, "±", "Clear White advantage (±)", 0, 1),
+            make_pos_btn(17, "∓", "Clear Black advantage (∓)", 1, 1),
+            make_pos_btn(18, "+−", "Winning for White (+−)", 2, 1),
+            make_pos_btn(19, "−+", "Winning for Black (−+)", 3, 1),
+        ];
+        let pos_nag_label = gtk::Label::new(Some("±"));
+        let pos_nag_menu_btn = gtk::MenuButton::builder()
+            .child(&pos_nag_label)
+            .tooltip_text("Positional evaluation glyphs (=, ∞, ⩲, ⩱, ±, ∓, +−, −+)")
+            .popover(&pos_pop)
+            .has_frame(false)
+            .can_focus(false)
+            .css_classes(["flat", "chess-nag-btn"])
+            .build();
+        nag_row.append(&pos_nag_menu_btn);
         note_hdr.append(&nag_row);
 
         let clear_comment_btn = gtk::Button::builder()
@@ -919,7 +1088,7 @@ impl StudyView {
         engine_page.append(&engine_top);
 
         let engine_status_label = gtk::Label::builder()
-            .label("Engine off · press E to start")
+            .label("Engine off · press E to analyze, Space to play best move")
             .xalign(0.0)
             .wrap(true)
             .css_classes(["caption", "dim-label", "tabular-nums"])
@@ -1130,6 +1299,32 @@ impl StudyView {
             .build();
         review_content_box.append(&review_scroller);
         review_page.append(&review_content_box);
+
+        // Clickable Time-per-move mirror bar chart (shown whenever game has `[%clk ...]`)
+        let time_chart_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .margin_top(4)
+            .visible(false)
+            .build();
+        let time_hdr = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        time_hdr.append(
+            &gtk::Label::builder()
+                .label("Time per move (White ↑ · Black ↓)")
+                .xalign(0.0)
+                .hexpand(true)
+                .css_classes(["caption", "dim-label"])
+                .build(),
+        );
+        time_chart_box.append(&time_hdr);
+        let time_chart = TimeChartWidget::new(palette.clone());
+        {
+            let cb = Rc::clone(&on_action);
+            time_chart.connect_select(move |node| cb(StudyAction::SelectNode(node)));
+        }
+        time_chart_box.append(time_chart.widget());
+        review_page.append(&time_chart_box);
+
         tab_stack.add_named(&review_page, Some(StudyTab::Review.id()));
 
         tool_col.append(&tab_stack);
@@ -1147,13 +1342,20 @@ impl StudyView {
             back_btn,
             top_dot,
             top_player,
+            top_cap_area,
+            top_cap_data,
+            top_mat_lbl,
             top_result,
             top_clock_box,
             top_clock_lbl,
             bottom_dot,
             bottom_player,
+            bottom_cap_area,
+            bottom_cap_data,
+            bottom_mat_lbl,
             bottom_clock_box,
             bottom_clock_lbl,
+            is_stacked: Cell::new(false),
             board,
             nav_first,
             nav_prev,
@@ -1168,10 +1370,14 @@ impl StudyView {
                 (StudyTab::Review, b_review),
             ],
             opening_label,
+            inline_comments_btn,
             opening_help,
             moves_widget,
             note_header_label,
             nag_buttons,
+            pos_nag_menu_btn,
+            pos_nag_label,
+            pos_nag_buttons,
             clear_comment_btn,
             comment_view,
             comment_placeholder,
@@ -1204,6 +1410,8 @@ impl StudyView {
             review_hint_label,
             review_content_box,
             eval_chart,
+            time_chart_box,
+            time_chart,
             key_moments_box,
             review_details_box,
             last_position: RefCell::new(initial_pos),
@@ -1227,6 +1435,14 @@ impl StudyView {
         self.board.escape_layer()
     }
 
+    pub fn focus_comment(&self) {
+        self.comment_view.grab_focus();
+    }
+
+    pub fn update_inline_comment(&self, node_id: usize, comment: &str) {
+        self.moves_widget.update_inline_comment(node_id, comment);
+    }
+
     pub fn disable_transitions_for_capture(&self) {
         self.tab_stack
             .set_transition_type(gtk::StackTransitionType::None);
@@ -1235,7 +1451,10 @@ impl StudyView {
     /// Switches between wide (`>= 1100px`), compact side-by-side (`760..1099px`),
     /// and vertical Hyprland narrow tile layout (`< 760px`).
     pub fn set_layout_width(&self, stacked: bool, compact_pane: bool) {
+        self.is_stacked.set(stacked);
         if stacked {
+            self.top_cap_area.set_visible(false);
+            self.bottom_cap_area.set_visible(false);
             self.root.set_orientation(gtk::Orientation::Vertical);
             self.root.set_spacing(10);
             self.root.set_margin_start(10);
@@ -1343,6 +1562,60 @@ impl StudyView {
         };
         self.top_player.set_label(&format_banner(&top));
         self.bottom_player.set_label(&format_banner(&bottom));
+
+        // Captured pieces silhouettes (SVG via AssetCache) + material imbalance (`+N`)
+        let mat = st.material_balance();
+        let stacked = self.is_stacked.get();
+        let sync_captures = |area: &gtk::DrawingArea,
+                             slot: &CaptureSlot,
+                             adv_lbl: &gtk::Label,
+                             side: PieceColor| {
+            let captured = mat.captured_for(side);
+            let piece_color = match side {
+                PieceColor::White => PieceColor::Black,
+                PieceColor::Black => PieceColor::White,
+            };
+            let show_icons = !stacked && !captured.is_empty();
+            if show_icons {
+                let target_w = captured_strip_width(captured).min(154);
+                area.set_content_width(target_w);
+                let mut cur = slot.borrow_mut();
+                if cur.0.as_slice() != captured
+                    || cur.1 != piece_color
+                    || cur.2 != config.piece_set
+                    || cur.3 != palette.is_light
+                {
+                    *cur = (
+                        captured.to_vec(),
+                        piece_color,
+                        config.piece_set,
+                        palette.is_light,
+                    );
+                    drop(cur);
+                    area.queue_draw();
+                }
+            }
+            area.set_visible(show_icons);
+            let adv = mat.advantage_for(side);
+            if adv > 0 {
+                adv_lbl.set_label(&format!("+{adv}"));
+                adv_lbl.set_visible(true);
+            } else {
+                adv_lbl.set_visible(false);
+            }
+        };
+        sync_captures(
+            &self.top_cap_area,
+            &self.top_cap_data,
+            &self.top_mat_lbl,
+            top.side,
+        );
+        sync_captures(
+            &self.bottom_cap_area,
+            &self.bottom_cap_data,
+            &self.bottom_mat_lbl,
+            bottom.side,
+        );
         let status_pill = if st.board_state.checkmate {
             if st.board_state.turn == "white" {
                 "Mate · 0-1"
@@ -1510,6 +1783,9 @@ impl StudyView {
             .header_opening_label()
             .unwrap_or_else(|| "Starting position".into());
         self.opening_label.set_label(&opening);
+        self.inline_comments_btn.set_active(st.show_inline_comments);
+        self.moves_widget
+            .set_show_inline_comments(st.show_inline_comments);
         self.opening_help.set_visible(true);
 
         let move_lbl = st.current_move_label();
@@ -1521,6 +1797,23 @@ impl StudyView {
         for (nag, btn) in &self.nag_buttons {
             btn.set_sensitive(can_nag);
             btn.set_active(can_nag && cur_nags.contains(nag));
+        }
+        let mut active_pos_glyph: Option<&'static str> = None;
+        for (nag, glyph, btn) in &self.pos_nag_buttons {
+            let active = can_nag && cur_nags.contains(nag);
+            btn.set_sensitive(can_nag);
+            btn.set_active(active);
+            if active {
+                active_pos_glyph = Some(*glyph);
+            }
+        }
+        self.pos_nag_menu_btn.set_sensitive(can_nag);
+        self.pos_nag_label
+            .set_label(active_pos_glyph.unwrap_or("±"));
+        if active_pos_glyph.is_some() {
+            self.pos_nag_menu_btn.add_css_class("active");
+        } else {
+            self.pos_nag_menu_btn.remove_css_class("active");
         }
 
         let visible_comment = st.current_comment();
@@ -1852,7 +2145,7 @@ impl StudyView {
             EngineWorkerState::Idle => {
                 if !st.engine_enabled {
                     self.engine_status_label
-                        .set_label("Engine off · toggle switch or press E");
+                        .set_label("Engine off · press E to analyze, Space to play best move");
                     return;
                 }
                 if st.board_state.checkmate {
@@ -1946,6 +2239,15 @@ impl StudyView {
     }
 
     fn render_review(&self, st: &StudyState, palette: &OmarchyPalette, review_running: bool) {
+        let time_points = chess_state::moves::extract_move_times(&st.game);
+        if time_points.is_empty() {
+            self.time_chart_box.set_visible(false);
+        } else {
+            self.time_chart
+                .update(time_points, st.current_node, palette);
+            self.time_chart_box.set_visible(true);
+        }
+
         let Some(ref summary) = st.review_summary else {
             self.review_empty_box.set_visible(true);
             self.review_content_box.set_visible(false);
@@ -1961,7 +2263,7 @@ impl StudyView {
             self.review_hint_label.set_label(if review_running {
                 "Analyzing with local Stockfish — you can keep browsing moves while it finishes."
             } else if st.game_id.is_none() {
-                "Open a saved database game from Explorer to run and store a full-game review."
+                "Open a saved database game from Games or Explorer to run and store a full-game review."
             } else if matches!(st.engine_state, EngineWorkerState::Unset) {
                 "Configure Stockfish in Preferences (Ctrl+,) to review this game."
             } else {
@@ -2266,6 +2568,85 @@ fn make_wdl_bar(white: u64, draws: u64, black: u64, palette: OmarchyPalette) -> 
         let _ = cr.stroke();
     });
     area
+}
+
+fn captured_strip_width(roles: &[PieceRole]) -> i32 {
+    if roles.is_empty() {
+        return 0;
+    }
+    let piece_sz = 17.0_f64;
+    let pad_x = 4.0_f64;
+    let mut x = 0.0_f64;
+    let mut prev: Option<PieceRole> = None;
+    for &role in roles {
+        if let Some(p) = prev {
+            x += if p == role { 8.5 } else { 13.0 };
+        }
+        prev = Some(role);
+    }
+    (x + piece_sz + pad_x * 2.0).ceil() as i32
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_captured_pieces(
+    cr: &cairo::Context,
+    assets: &mut AssetCache,
+    roles: &[PieceRole],
+    color: PieceColor,
+    set: PieceSet,
+    is_light: bool,
+    w: f64,
+    h: f64,
+    scale: i32,
+) {
+    if roles.is_empty() || w < 8.0 || h < 8.0 {
+        return;
+    }
+    // Soft mid-tone pill backdrop so black pieces remain crisp on dark Omarchy themes
+    // and white pieces remain clear on light themes.
+    let bg_alpha = if is_light { 0.09 } else { 0.24 };
+    if is_light {
+        cr.set_source_rgba(0.18, 0.20, 0.26, bg_alpha);
+    } else {
+        cr.set_source_rgba(0.76, 0.74, 0.68, bg_alpha);
+    }
+    let rad = (h * 0.42).min(8.0).min(w * 0.5);
+    let bh = (h - 1.0).max(2.0);
+    let pi = std::f64::consts::PI;
+    cr.new_sub_path();
+    cr.arc(w - rad, 0.5 + rad, rad, -pi * 0.5, 0.0);
+    cr.arc(w - rad, 0.5 + bh - rad, rad, 0.0, pi * 0.5);
+    cr.arc(rad, 0.5 + bh - rad, rad, pi * 0.5, pi);
+    cr.arc(rad, 0.5 + rad, rad, pi, pi * 1.5);
+    cr.close_path();
+    let _ = cr.fill();
+
+    let pad_x = 4.0_f64;
+    let piece_sz = 17.0_f64.min(h - 2.0).max(10.0);
+    let y = (h - piece_sz) * 0.5;
+    let phys = (piece_sz * f64::from(scale.max(1))).round().max(16.0) as u32;
+    let mut x = pad_x;
+    let mut prev: Option<PieceRole> = None;
+    for &role in roles {
+        if let Some(p) = prev {
+            x += if p == role { 8.5 } else { 13.0 };
+        }
+        if x + piece_sz > w - pad_x + 2.0 {
+            break;
+        }
+        let piece = Piece { color, role };
+        if let Some(surf) = assets.piece_surface(set, piece, phys) {
+            let sw = f64::from(surf.width()).max(1.0);
+            let sh = f64::from(surf.height()).max(1.0);
+            let _ = cr.save();
+            cr.translate(x, y);
+            cr.scale(piece_sz / sw, piece_sz / sh);
+            let _ = cr.set_source_surface(surf, 0.0, 0.0);
+            let _ = cr.paint_with_alpha(0.96);
+            let _ = cr.restore();
+        }
+        prev = Some(role);
+    }
 }
 
 fn clear_box(container: &gtk::Box) {

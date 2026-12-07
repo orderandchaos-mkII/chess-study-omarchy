@@ -283,19 +283,27 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
             "Board & Study",
             &[
                 ("← / → or h / l", "Previous / next move"),
+                ("Shift+← / Shift+→", "Exit / enter side variation"),
                 (
                     "↑ / ↓ or Home / End",
                     "First / last move (or cycle variation)",
                 ),
                 ("f", "Flip board orientation"),
                 ("e", "Toggle live Stockfish evaluation"),
+                ("Space", "Play Stockfish best move (when engine is on)"),
+                ("c / Shift+C", "Focus note editor / toggle inline comments"),
+                ("d", "Toggle Draw mode (left-click/drag marks)"),
                 (
                     "Tab → Arrows → Space",
                     "Keyboard roving cursor & move entry",
                 ),
                 (
-                    "Right-click / drag",
-                    "Toggle square highlight or draw arrow",
+                    "Right-click / drag board",
+                    "Highlight square or draw arrow (Shift/Ctrl/Alt colors)",
+                ),
+                (
+                    "Right-click move",
+                    "Promote variation, make mainline, delete, copy FEN",
                 ),
                 ("/", "Focus search box in Games hub"),
             ],

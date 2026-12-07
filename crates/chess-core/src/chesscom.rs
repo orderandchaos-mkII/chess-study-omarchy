@@ -892,6 +892,7 @@ pub fn statistics(path: &Path, f: &StatsFilter) -> Result<Value> {
     let mut total = Group::default();
     let mut groups: BTreeMap<String, BTreeMap<String, Group>> = BTreeMap::new();
     let mut opening_sides: BTreeMap<String, BTreeMap<String, Group>> = BTreeMap::new();
+    let mut opening_ecos: BTreeMap<String, BTreeMap<String, (String, String)>> = BTreeMap::new();
     let (mut streak, mut best_streak, mut opponent_sum, mut opponent_n, mut moves_sum) =
         (0, 0, 0i64, 0u64, 0u64);
     let mut detail = crate::analytics::empty();
@@ -927,6 +928,24 @@ pub fn statistics(path: &Path, f: &StatsFilter) -> Result<Value> {
             .entry(row["opening"].as_str().unwrap().into())
             .or_default()
             .add(outcome, accuracy, None);
+        let eco = row["eco"].as_str().unwrap_or("").trim();
+        if eco.len() == 3 && eco.as_bytes()[0].is_ascii_uppercase() {
+            let side_k = row["side"].as_str().unwrap().to_string();
+            let open_k = row["opening"].as_str().unwrap().to_string();
+            opening_ecos
+                .entry(side_k)
+                .or_default()
+                .entry(open_k)
+                .and_modify(|(lo, hi)| {
+                    if eco < lo.as_str() {
+                        *lo = eco.to_string();
+                    }
+                    if eco > hi.as_str() {
+                        *hi = eco.to_string();
+                    }
+                })
+                .or_insert_with(|| (eco.to_string(), eco.to_string()));
+        }
         let period = format!(
             "{} · {}",
             row["month"].as_str().unwrap(),
@@ -1020,7 +1039,7 @@ pub fn statistics(path: &Path, f: &StatsFilter) -> Result<Value> {
         })
         .collect::<Vec<_>>();
     Ok(
-        json!({"training":crate::analytics::training_statistics(path)?,"detail":detail,"detail_months":detail_months,"total":total,"groups":groups,"opening_sides":opening_sides,"games":recent,"offset":f.offset,"longest_win_streak":best_streak,"average_opponent":if opponent_n>0{Some(opponent_sum as f64/opponent_n as f64)}else{None},"average_moves":if !rows.is_empty(){Some(moves_sum as f64/rows.len() as f64)}else{None},"analyzed_games":analyzed,"mean_cp_loss":if cp_moves>0{Some(cp_sum/cp_moves as f64)}else{None},"compared_moves":cp_moves,"large_losses":blunders,"time_zone":"UTC"}),
+        json!({"training":crate::analytics::training_statistics(path)?,"detail":detail,"detail_months":detail_months,"total":total,"groups":groups,"opening_sides":opening_sides,"opening_ecos":opening_ecos,"games":recent,"offset":f.offset,"longest_win_streak":best_streak,"average_opponent":if opponent_n>0{Some(opponent_sum as f64/opponent_n as f64)}else{None},"average_moves":if !rows.is_empty(){Some(moves_sum as f64/rows.len() as f64)}else{None},"analyzed_games":analyzed,"mean_cp_loss":if cp_moves>0{Some(cp_sum/cp_moves as f64)}else{None},"compared_moves":cp_moves,"large_losses":blunders,"time_zone":"UTC"}),
     )
 }
 

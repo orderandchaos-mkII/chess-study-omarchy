@@ -386,7 +386,20 @@ fn apply_to_gtk(provider: &gtk::CssProvider, palette: &OmarchyPalette) {
   font-weight: 700;
   color: {muted_ref};
 }}
-.chess-nag-btn:checked {{
+.chess-nag-btn:checked,
+.chess-nag-btn.active,
+.chess-nag-btn.active > button {{
+  background-color: {accent_soft_ref};
+  color: {accent_ref};
+}}
+.chess-icon-toggle {{
+  min-width: 24px;
+  min-height: 24px;
+  padding: 2px 5px;
+  border-radius: 6px;
+  color: {muted_ref};
+}}
+.chess-icon-toggle:checked {{
   background-color: {accent_soft_ref};
   color: {accent_ref};
 }}
@@ -419,6 +432,30 @@ fn apply_to_gtk(provider: &gtk::CssProvider, palette: &OmarchyPalette) {
 .chess-draw-btn:checked {{
   background-color: {accent_soft_ref};
   color: {accent_ref};
+}}
+.chess-inline-comment {{
+  padding: 3px 8px;
+  border-radius: 5px;
+  border-left: 2px solid {accent_soft_ref};
+  background-color: {s2_ref};
+  font-style: italic;
+  min-height: 0;
+}}
+.chess-inline-comment:hover {{
+  background-color: {s3_ref};
+  border-left-color: {accent_ref};
+}}
+.chess-menu-item {{
+  padding: 4px 10px;
+  min-height: 26px;
+  border-radius: 6px;
+  font-size: 0.90em;
+}}
+.chess-material-adv {{
+  font-size: 0.78em;
+  font-weight: 700;
+  color: {muted_ref};
+  font-variant-numeric: tabular-nums;
 }}
 "#
     ));

@@ -2549,6 +2549,31 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
                         return glib::Propagation::Stop;
                     }
                 }
+                gdk::Key::c if !ctrl && !other_mod => {
+                    let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                    if shift {
+                        handle_study_action(&rt, StudyAction::ToggleInlineComments);
+                    } else {
+                        handle_study_action(&rt, StudyAction::SwitchTab(StudyTab::Moves));
+                        if let Some(ref sv) = rt.borrow().study_view {
+                            sv.focus_comment();
+                        }
+                    }
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::C if !ctrl && !other_mod => {
+                    handle_study_action(&rt, StudyAction::ToggleInlineComments);
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::d | gdk::Key::D if !ctrl && !other_mod => {
+                    let next = !rt.borrow().study.draw_mode;
+                    handle_study_action(&rt, StudyAction::ToggleDrawMode(next));
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::space if !board_focused && !ctrl && !other_mod => {
+                    handle_study_action(&rt, StudyAction::PlayBestEngineMove);
+                    return glib::Propagation::Stop;
+                }
                 gdk::Key::f | gdk::Key::F => {
                     handle_study_action(&rt, StudyAction::FlipBoard);
                     return glib::Propagation::Stop;
@@ -2567,11 +2592,19 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
                     return glib::Propagation::Stop;
                 }
                 gdk::Key::Left if !board_focused => {
-                    handle_study_action(&rt, StudyAction::StepPrev);
+                    if mods.contains(gdk::ModifierType::SHIFT_MASK) {
+                        handle_study_action(&rt, StudyAction::ExitVariation);
+                    } else {
+                        handle_study_action(&rt, StudyAction::StepPrev);
+                    }
                     return glib::Propagation::Stop;
                 }
                 gdk::Key::Right if !board_focused => {
-                    handle_study_action(&rt, StudyAction::StepNext);
+                    if mods.contains(gdk::ModifierType::SHIFT_MASK) {
+                        handle_study_action(&rt, StudyAction::EnterVariation);
+                    } else {
+                        handle_study_action(&rt, StudyAction::StepNext);
+                    }
                     return glib::Propagation::Stop;
                 }
                 gdk::Key::Home => {
@@ -3113,6 +3146,8 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             let mut r = rt.borrow_mut();
             let was_empty = r.study.current_comment().trim().is_empty();
             let now_empty = text.trim().is_empty();
+            let show_inline = r.study.show_inline_comments;
+            let nid = r.study.current_node;
             r.study.set_current_comment(text);
             r.schedule_game_save();
             if was_empty != now_empty {
@@ -3120,6 +3155,11 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
                     rebuild_moves: true,
                     ..SyncFlags::BOARD_ONLY
                 });
+            } else if show_inline && !now_empty {
+                let updated = r.study.current_comment();
+                if let Some(ref sv) = r.study_view {
+                    sv.update_inline_comment(nid, &updated);
+                }
             }
         }
         StudyAction::ClearComment => {
@@ -3132,6 +3172,14 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             }
             r.sync_study(SyncFlags {
                 rebuild_moves: changed,
+                ..SyncFlags::BOARD_ONLY
+            });
+        }
+        StudyAction::ToggleInlineComments => {
+            let mut r = rt.borrow_mut();
+            r.study.show_inline_comments = !r.study.show_inline_comments;
+            r.sync_study(SyncFlags {
+                rebuild_moves: true,
                 ..SyncFlags::BOARD_ONLY
             });
         }
@@ -3175,6 +3223,99 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             let mut r = rt.borrow_mut();
             r.study.draw_mode = active;
             r.sync_study(SyncFlags::BOARD_ONLY);
+        }
+        StudyAction::PromoteVariation(node_id) => {
+            let mut r = rt.borrow_mut();
+            if r.study.promote_variation(node_id) {
+                r.schedule_game_save();
+                r.sync_study(SyncFlags {
+                    rebuild_moves: true,
+                    ..SyncFlags::BOARD_ONLY
+                });
+            }
+        }
+        StudyAction::MakeMainline(node_id) => {
+            let mut r = rt.borrow_mut();
+            if r.study.make_mainline(node_id) {
+                r.schedule_game_save();
+                r.sync_study(SyncFlags {
+                    rebuild_moves: true,
+                    ..SyncFlags::BOARD_ONLY
+                });
+                r.show_toast("Variation promoted to mainline.");
+            }
+        }
+        StudyAction::DeleteFromNode(node_id) => {
+            let mut r = rt.borrow_mut();
+            let prev = r.study.current_node;
+            if r.study.delete_from_node(node_id) {
+                r.schedule_game_save();
+                if r.study.current_node != prev {
+                    r.on_position_changed(true, false);
+                } else {
+                    r.sync_study(SyncFlags {
+                        rebuild_moves: true,
+                        ..SyncFlags::BOARD_ONLY
+                    });
+                }
+            }
+        }
+        StudyAction::ClearNodeComment(node_id) => {
+            let mut r = rt.borrow_mut();
+            if r.study.clear_node_comment(node_id) {
+                if r.study.current_node == node_id {
+                    gtk::prelude::GtkWindowExt::set_focus(&r.window, gtk::Widget::NONE);
+                }
+                r.schedule_game_save();
+                r.sync_study(SyncFlags {
+                    rebuild_moves: true,
+                    ..SyncFlags::BOARD_ONLY
+                });
+            }
+        }
+        StudyAction::ClearNodeBoardMarks(node_id) => {
+            let mut r = rt.borrow_mut();
+            if r.study.clear_node_board_annotations(node_id) {
+                r.schedule_game_save();
+                r.sync_study(SyncFlags {
+                    rebuild_moves: true,
+                    ..SyncFlags::BOARD_ONLY
+                });
+            }
+        }
+        StudyAction::CopyNodeFen(node_id) => {
+            let r = rt.borrow();
+            if let Some(fen) = r.study.node_fen(node_id) {
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(fen);
+                }
+                r.show_toast("Copied FEN to clipboard.");
+            }
+        }
+        StudyAction::EnterVariation => {
+            let mut r = rt.borrow_mut();
+            if r.study.enter_variation() {
+                r.on_position_changed(false, false);
+            }
+        }
+        StudyAction::ExitVariation => {
+            let mut r = rt.borrow_mut();
+            if r.study.exit_variation() {
+                r.on_position_changed(false, false);
+            }
+        }
+        StudyAction::PlayBestEngineMove => {
+            let best = {
+                let r = rt.borrow();
+                r.study
+                    .engine_enabled
+                    .then(|| r.study.engine_result.as_ref().map(|e| e.best_move.clone()))
+                    .flatten()
+                    .filter(|m| !m.is_empty())
+            };
+            if let Some(uci) = best {
+                handle_study_action(rt, StudyAction::PlayUci(uci));
+            }
         }
         StudyAction::ExplorerSelectDb(name) => {
             let mut r = rt.borrow_mut();
@@ -3404,6 +3545,22 @@ fn open_palette(rt: &Rc<RefCell<AppRuntime>>) {
             handle_study_action(&rt_cb, StudyAction::EngineToggle(next));
         }
         CommandId::ToggleEvalBar => handle_study_action(&rt_cb, StudyAction::ToggleEvalBar),
+        CommandId::ToggleDrawMode => {
+            rt_cb.borrow().switch_hub(Hub::Study);
+            let next = !rt_cb.borrow().study.draw_mode;
+            handle_study_action(&rt_cb, StudyAction::ToggleDrawMode(next));
+        }
+        CommandId::ToggleInlineComments => {
+            rt_cb.borrow().switch_hub(Hub::Study);
+            handle_study_action(&rt_cb, StudyAction::ToggleInlineComments);
+        }
+        CommandId::FocusComment => {
+            rt_cb.borrow().switch_hub(Hub::Study);
+            handle_study_action(&rt_cb, StudyAction::SwitchTab(StudyTab::Moves));
+            if let Some(ref sv) = rt_cb.borrow().study_view {
+                sv.focus_comment();
+            }
+        }
         CommandId::FlipBoard => handle_study_action(&rt_cb, StudyAction::FlipBoard),
         CommandId::NewBoard => {
             rt_cb.borrow().switch_hub(Hub::Study);
@@ -3755,6 +3912,27 @@ fn handle_games_action(rt: &Rc<RefCell<AppRuntime>>, action: GamesAction) {
             let mut r = rt.borrow_mut();
             r.games.insights_by_line = by_line;
             r.trigger_games_insights();
+        }
+        GamesAction::FilterByOpening {
+            side,
+            eco_from,
+            eco_to,
+            name,
+        } => {
+            let mut r = rt.borrow_mut();
+            r.games.filters.side = Some(side);
+            r.games.filters.eco_from = eco_from.unwrap_or_default();
+            r.games.filters.eco_to = eco_to.unwrap_or_default();
+            r.games.active_tab = GamesTab::Games;
+            r.games.reset_page_and_selection();
+            r.invalidate_games_caches();
+            r.sync_games(GamesSyncFlags {
+                filters: true,
+                list: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            r.trigger_games_list();
+            r.show_toast(&format!("Filtered games: {name}"));
         }
         GamesAction::ReviewNextUnreviewed(limit) => {
             let (db, filter) = {

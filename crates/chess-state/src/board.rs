@@ -185,6 +185,83 @@ pub fn king_square(pieces: &[Option<Piece>; 64], color: PieceColor) -> Option<Sq
     })
 }
 
+/// Captured pieces (derived from standard starting material) and true net classical
+/// imbalance computed from live board pieces (`Q=9, R=5, B=3, N=3, P=1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MaterialBalance {
+    /// Black pieces captured by White, ordered `[Q, R, B, N, P]`.
+    pub white_captured: Vec<PieceRole>,
+    /// White pieces captured by Black, ordered `[Q, R, B, N, P]`.
+    pub black_captured: Vec<PieceRole>,
+    /// Positive when White leads in material; negative when Black leads.
+    pub white_advantage: i32,
+}
+
+impl MaterialBalance {
+    pub fn from_fen(fen: &str) -> Self {
+        let pieces = parse_fen_pieces(fen);
+        let mut w = [0u8; 5]; // Q, R, B, N, P
+        let mut b = [0u8; 5];
+        for p in pieces.into_iter().flatten() {
+            let idx = match p.role {
+                PieceRole::Queen => 0,
+                PieceRole::Rook => 1,
+                PieceRole::Bishop => 2,
+                PieceRole::Knight => 3,
+                PieceRole::Pawn => 4,
+                PieceRole::King => continue,
+            };
+            match p.color {
+                PieceColor::White => w[idx] = w[idx].saturating_add(1),
+                PieceColor::Black => b[idx] = b[idx].saturating_add(1),
+            }
+        }
+        const START: [u8; 5] = [1, 2, 2, 2, 8];
+        const ROLES: [PieceRole; 5] = [
+            PieceRole::Queen,
+            PieceRole::Rook,
+            PieceRole::Bishop,
+            PieceRole::Knight,
+            PieceRole::Pawn,
+        ];
+        const VALUES: [i32; 5] = [9, 5, 3, 3, 1];
+
+        let mut white_captured = Vec::new();
+        let mut black_captured = Vec::new();
+        let mut w_score = 0i32;
+        let mut b_score = 0i32;
+        for i in 0..5 {
+            w_score += i32::from(w[i]) * VALUES[i];
+            b_score += i32::from(b[i]) * VALUES[i];
+            for _ in 0..START[i].saturating_sub(b[i]) {
+                white_captured.push(ROLES[i]);
+            }
+            for _ in 0..START[i].saturating_sub(w[i]) {
+                black_captured.push(ROLES[i]);
+            }
+        }
+        Self {
+            white_captured,
+            black_captured,
+            white_advantage: w_score - b_score,
+        }
+    }
+
+    pub fn captured_for(&self, side: PieceColor) -> &[PieceRole] {
+        match side {
+            PieceColor::White => &self.white_captured,
+            PieceColor::Black => &self.black_captured,
+        }
+    }
+
+    pub fn advantage_for(&self, side: PieceColor) -> i32 {
+        match side {
+            PieceColor::White => self.white_advantage.max(0),
+            PieceColor::Black => (-self.white_advantage).max(0),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Orientation {
     #[default]
@@ -705,6 +782,16 @@ mod tests {
         bi.right_drag_start = Some(e4);
         bi.finish_right_drag(d5, AnnotationColor::Blue);
         assert!(bi.arrows.is_empty());
+
+        let start = MaterialBalance::from_fen(chess::START_FEN);
+        assert!(start.white_captured.is_empty());
+        assert!(start.black_captured.is_empty());
+        assert_eq!(start.white_advantage, 0);
+
+        let promo = MaterialBalance::from_fen("4k3/8/8/8/8/8/8/QQ2K3 w - - 0 1");
+        assert_eq!(promo.advantage_for(PieceColor::White), 18);
+        assert_eq!(promo.advantage_for(PieceColor::Black), 0);
+        assert_eq!(promo.white_captured.len(), 15);
     }
 
     #[test]

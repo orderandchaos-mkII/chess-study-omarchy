@@ -3,6 +3,7 @@
 use chess_state::{
     eval::{EvalPoint, MoveGrade},
     games::{ChartSeriesPoint, OverviewChartMode},
+    moves::{MoveTimePoint, format_clock_exact, format_think_time},
 };
 use chess_theme::OmarchyPalette;
 use gtk4::{self as gtk, cairo, prelude::*};
@@ -619,6 +620,207 @@ pub fn wdl_bar_widget(
         let _ = cr.stroke();
     });
     area
+}
+
+struct TimeChartState {
+    points: Vec<MoveTimePoint>,
+    current_node: usize,
+    palette: OmarchyPalette,
+}
+
+/// Clickable mirror bar chart of think time per move (`White` up / `Black` down).
+pub struct TimeChartWidget {
+    area: gtk::DrawingArea,
+    state: Rc<RefCell<TimeChartState>>,
+    on_select: SelectCallback,
+}
+
+impl TimeChartWidget {
+    pub fn new(palette: OmarchyPalette) -> Self {
+        let area = gtk::DrawingArea::builder()
+            .hexpand(true)
+            .content_height(88)
+            .height_request(88)
+            .tooltip_text("Click any bar to jump to that move (White up · Black down)")
+            .build();
+        area.set_cursor_from_name(Some("pointer"));
+        let state = Rc::new(RefCell::new(TimeChartState {
+            points: Vec::new(),
+            current_node: 0,
+            palette,
+        }));
+        let on_select: SelectCallback = Rc::new(RefCell::new(None));
+
+        {
+            let state = Rc::clone(&state);
+            area.set_draw_func(move |_, cr, w, h| {
+                let st = state.borrow();
+                draw_time_chart(cr, f64::from(w), f64::from(h), &st);
+            });
+        }
+        {
+            let area_c = area.clone();
+            let state = Rc::clone(&state);
+            let on_select = Rc::clone(&on_select);
+            let click = gtk::GestureClick::builder().button(1).build();
+            click.connect_pressed(move |_, _, x, _| {
+                let w = f64::from(area_c.width());
+                let picked = {
+                    let st = state.borrow();
+                    time_chart_hit(&st.points, w, x).map(|p| p.node_id)
+                };
+                if let Some(nid) = picked
+                    && let Some(cb) = on_select.borrow().as_ref().cloned()
+                {
+                    cb(nid);
+                }
+            });
+            area.add_controller(click);
+        }
+        {
+            let area_c = area.clone();
+            let state = Rc::clone(&state);
+            let motion = gtk::EventControllerMotion::new();
+            motion.connect_motion(move |_, x, _| {
+                let w = f64::from(area_c.width());
+                let tip = {
+                    let st = state.borrow();
+                    time_chart_hit(&st.points, w, x).map(|p| {
+                        let pfx = if p.is_black {
+                            format!("{}… {}", p.move_number, p.san)
+                        } else {
+                            format!("{}. {}", p.move_number, p.san)
+                        };
+                        format!(
+                            "{pfx} · Spent {} ({} left)",
+                            format_think_time(p.spent_secs),
+                            format_clock_exact(p.clock_secs)
+                        )
+                    })
+                };
+                area_c.set_tooltip_text(tip.as_deref());
+            });
+            area.add_controller(motion);
+        }
+
+        Self {
+            area,
+            state,
+            on_select,
+        }
+    }
+
+    pub fn widget(&self) -> &gtk::DrawingArea {
+        &self.area
+    }
+
+    pub fn connect_select<F>(&self, callback: F)
+    where
+        F: Fn(usize) + 'static,
+    {
+        *self.on_select.borrow_mut() = Some(Rc::new(callback));
+    }
+
+    pub fn update(
+        &self,
+        points: Vec<MoveTimePoint>,
+        current_node: usize,
+        palette: &OmarchyPalette,
+    ) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.points = points;
+            st.current_node = current_node;
+            st.palette = palette.clone();
+        }
+        self.area.queue_draw();
+    }
+}
+
+fn time_chart_hit(points: &[MoveTimePoint], w: f64, x: f64) -> Option<&MoveTimePoint> {
+    if points.is_empty() || w < 24.0 {
+        return None;
+    }
+    let pad_x = 10.0;
+    let inner_w = (w - pad_x * 2.0).max(1.0);
+    let idx = (((x - pad_x) / inner_w) * points.len() as f64).floor() as isize;
+    points.get(idx.clamp(0, points.len() as isize - 1) as usize)
+}
+
+fn draw_time_chart(cr: &cairo::Context, w: f64, h: f64, st: &TimeChartState) {
+    if w < 16.0 || h < 16.0 {
+        return;
+    }
+    let tokens = st.palette.semantic();
+    let (sr, sg, sb) = tokens.surface_raised.to_floats();
+    rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, 8.0);
+    cr.set_source_rgb(sr, sg, sb);
+    let _ = cr.fill_preserve();
+    let (fr, fg, fb) = st.palette.foreground.to_floats();
+    cr.set_source_rgba(fr, fg, fb, 0.14);
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    if st.points.is_empty() {
+        return;
+    }
+    let pad_x = 10.0;
+    let pad_y = 8.0;
+    let inner_w = (w - pad_x * 2.0).max(1.0);
+    let mid_y = h * 0.5;
+    let half_h = (mid_y - pad_y).max(4.0);
+
+    // Center baseline separating White (above) and Black (below)
+    cr.set_source_rgba(fr, fg, fb, 0.20);
+    cr.set_line_width(1.0);
+    cr.move_to(pad_x, mid_y);
+    cr.line_to(w - pad_x, mid_y);
+    let _ = cr.stroke();
+
+    let max_spent = st
+        .points
+        .iter()
+        .map(|p| p.spent_secs)
+        .fold(10.0_f64, f64::max);
+    let step = inner_w / st.points.len() as f64;
+    let bar_w = (step * 0.78).clamp(1.6, 12.0);
+    let (ar, ag, ab) = tokens.accent.to_floats();
+
+    for (i, p) in st.points.iter().enumerate() {
+        let cx = pad_x + (i as f64 + 0.5) * step;
+        let frac = (p.spent_secs / max_spent).clamp(0.0, 1.0).sqrt();
+        let bh = (half_h * frac).max(1.5);
+        let is_cur = p.node_id == st.current_node;
+        let is_crit = p.clock_secs < 20.0;
+        let is_long = p.spent_secs >= 30.0 && frac >= 0.65;
+
+        if is_cur {
+            cr.set_source_rgba(ar, ag, ab, 0.45);
+            cr.set_line_width(1.5);
+            cr.move_to(cx, pad_y * 0.6);
+            cr.line_to(cx, h - pad_y * 0.6);
+            let _ = cr.stroke();
+        }
+        if is_cur {
+            cr.set_source_rgba(ar, ag, ab, 0.96);
+        } else if is_crit {
+            cr.set_source_rgba(0.85, 0.35, 0.35, 0.88);
+        } else if is_long {
+            cr.set_source_rgba(0.85, 0.57, 0.15, 0.85);
+        } else if p.is_black {
+            cr.set_source_rgba(fr, fg, fb, 0.42);
+        } else {
+            cr.set_source_rgba(fr, fg, fb, 0.72);
+        }
+        let x = cx - bar_w * 0.5;
+        let y = if p.is_black {
+            mid_y + 0.5
+        } else {
+            mid_y - bh - 0.5
+        };
+        cr.rectangle(x, y, bar_w, bh);
+        let _ = cr.fill();
+    }
 }
 
 fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {

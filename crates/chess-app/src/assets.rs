@@ -6,7 +6,7 @@ use chess_theme::BoardPreset;
 use gtk4::{cairo, gdk, glib};
 use std::collections::HashMap;
 
-const MAX_PIECE_CACHE: usize = 96;
+const MAX_PIECE_CACHE: usize = 128;
 
 pub struct AssetCache {
     paths: AppPaths,

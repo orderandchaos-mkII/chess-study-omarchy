@@ -8,12 +8,29 @@ use std::{
     rc::Rc,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveContextAction {
+    PromoteVariation(usize),
+    MakeMainline(usize),
+    DeleteFrom(usize),
+    ClearComment(usize),
+    ClearBoardMarks(usize),
+    CopyFen(usize),
+}
+
+type ContextCallback = Rc<RefCell<Option<Rc<dyn Fn(MoveContextAction)>>>>;
+type InlineLabelMap = Rc<RefCell<HashMap<usize, (Option<String>, gtk::Label)>>>;
+
 pub struct MovesWidget {
     scroller: gtk::ScrolledWindow,
     rows_box: gtk::Box,
     buttons: Rc<RefCell<HashMap<usize, gtk::Button>>>,
+    inline_labels: InlineLabelMap,
     active_node: Rc<RefCell<Option<usize>>>,
+    active_popover: Rc<RefCell<Option<gtk::Popover>>>,
+    on_context: ContextCallback,
     show_clocks: Cell<bool>,
+    show_inline_comments: Cell<bool>,
 }
 
 impl Default for MovesWidget {
@@ -42,13 +59,39 @@ impl MovesWidget {
             scroller,
             rows_box,
             buttons: Rc::new(RefCell::new(HashMap::new())),
+            inline_labels: Rc::new(RefCell::new(HashMap::new())),
             active_node: Rc::new(RefCell::new(None)),
+            active_popover: Rc::new(RefCell::new(None)),
+            on_context: Rc::new(RefCell::new(None)),
             show_clocks: Cell::new(true),
+            show_inline_comments: Cell::new(false),
         }
     }
 
     pub fn set_show_clocks(&self, show: bool) {
         self.show_clocks.set(show);
+    }
+
+    pub fn set_show_inline_comments(&self, show: bool) {
+        self.show_inline_comments.set(show);
+    }
+
+    /// Updates an existing inline comment label in place without rebuilding the move list.
+    pub fn update_inline_comment(&self, node_id: usize, comment: &str) {
+        if let Some((prefix, lbl)) = self.inline_labels.borrow().get(&node_id) {
+            let text = match prefix {
+                Some(pfx) => format!("{pfx} — {comment}"),
+                None => comment.to_string(),
+            };
+            lbl.set_label(&text);
+        }
+    }
+
+    pub fn connect_context_action<F>(&self, callback: F)
+    where
+        F: Fn(MoveContextAction) + 'static,
+    {
+        *self.on_context.borrow_mut() = Some(Rc::new(callback));
     }
 
     pub fn widget(&self) -> &gtk::ScrolledWindow {
@@ -82,11 +125,17 @@ impl MovesWidget {
     where
         F: Fn(usize) + 'static,
     {
+        if let Some(pop) = self.active_popover.borrow_mut().take() {
+            pop.popdown();
+            pop.unparent();
+        }
         while let Some(child) = self.rows_box.first_child() {
             self.rows_box.remove(&child);
         }
         let mut btn_map = self.buttons.borrow_mut();
         btn_map.clear();
+        let mut inline_map = self.inline_labels.borrow_mut();
+        inline_map.clear();
         *self.active_node.borrow_mut() = Some(current_node);
 
         if rows.is_empty() {
@@ -118,6 +167,8 @@ impl MovesWidget {
         }
 
         let mut active_btn: Option<gtk::Button> = None;
+        let show_inline = self.show_inline_comments.get();
+        let on_ctx = self.on_context.borrow().as_ref().cloned();
         let show_clocks = self.show_clocks.get()
             && rows.iter().any(|r| match r {
                 MoveRow::MainlinePair { white, black, .. } => {
@@ -161,6 +212,14 @@ impl MovesWidget {
                             show_clocks,
                             Rc::clone(&on_select),
                         );
+                        if let Some(ref ctx_cb) = on_ctx {
+                            attach_context_menu(
+                                &btn,
+                                tok,
+                                Rc::clone(&self.active_popover),
+                                Rc::clone(ctx_cb),
+                            );
+                        }
                         if tok.node_id == current_node {
                             active_btn = Some(btn.clone());
                         }
@@ -185,6 +244,14 @@ impl MovesWidget {
                             show_clocks,
                             Rc::clone(&on_select),
                         );
+                        if let Some(ref ctx_cb) = on_ctx {
+                            attach_context_menu(
+                                &btn,
+                                tok,
+                                Rc::clone(&self.active_popover),
+                                Rc::clone(ctx_cb),
+                            );
+                        }
                         if tok.node_id == current_node {
                             active_btn = Some(btn.clone());
                         }
@@ -197,6 +264,41 @@ impl MovesWidget {
 
                     line.append(&pair_cols);
                     self.rows_box.append(&line);
+
+                    if show_inline {
+                        let both = white.as_ref().is_some_and(|t| t.has_comment)
+                            && black.as_ref().is_some_and(|t| t.has_comment);
+                        if let Some(tok) = white.as_ref().filter(|t| t.has_comment) {
+                            let prefix = if both || black.is_some() {
+                                Some(format!("{}. {}", tok.move_number, tok.san))
+                            } else {
+                                None
+                            };
+                            let (row_w, lbl) = make_inline_comment_row(
+                                tok.node_id,
+                                prefix.as_deref(),
+                                &tok.comment,
+                                Rc::clone(&on_select),
+                            );
+                            inline_map.insert(tok.node_id, (prefix, lbl));
+                            self.rows_box.append(&row_w);
+                        }
+                        if let Some(tok) = black.as_ref().filter(|t| t.has_comment) {
+                            let prefix = if both || white.is_some() {
+                                Some(format!("{}… {}", tok.move_number, tok.san))
+                            } else {
+                                None
+                            };
+                            let (row_w, lbl) = make_inline_comment_row(
+                                tok.node_id,
+                                prefix.as_deref(),
+                                &tok.comment,
+                                Rc::clone(&on_select),
+                            );
+                            inline_map.insert(tok.node_id, (prefix, lbl));
+                            self.rows_box.append(&row_w);
+                        }
+                    }
                 }
                 MoveRow::VariationLine { depth, tokens } => {
                     let flow = gtk::FlowBox::builder()
@@ -240,10 +342,36 @@ impl MovesWidget {
                         let node_id = tok.node_id;
                         let cb = Rc::clone(&on_select);
                         btn.connect_clicked(move |_| cb(node_id));
+                        if let Some(ref ctx_cb) = on_ctx {
+                            attach_context_menu(
+                                &btn,
+                                tok,
+                                Rc::clone(&self.active_popover),
+                                Rc::clone(ctx_cb),
+                            );
+                        }
                         btn_map.insert(tok.node_id, btn.clone());
                         flow.insert(&btn, -1);
                     }
                     self.rows_box.append(&flow);
+                    if show_inline {
+                        for tok in tokens.iter().filter(|t| t.has_comment) {
+                            let prefix = if tok.is_black {
+                                format!("{}… {}", tok.move_number, tok.san)
+                            } else {
+                                format!("{}. {}", tok.move_number, tok.san)
+                            };
+                            let (row_w, lbl) = make_inline_comment_row(
+                                tok.node_id,
+                                Some(&prefix),
+                                &tok.comment,
+                                Rc::clone(&on_select),
+                            );
+                            inline_map.insert(tok.node_id, (Some(prefix), lbl));
+                            row_w.set_margin_start(30 + (*depth as i32).min(4) * 14);
+                            self.rows_box.append(&row_w);
+                        }
+                    }
                 }
             }
         }
@@ -256,6 +384,39 @@ impl MovesWidget {
     }
 }
 
+fn try_scroll_into_view(
+    scroller: &gtk::ScrolledWindow,
+    container: &gtk::Box,
+    target: &gtk::Button,
+) -> bool {
+    let Some(bounds) = target.compute_bounds(container) else {
+        return false;
+    };
+    let vadj = scroller.vadjustment();
+    let page = vadj.page_size();
+    let upper = vadj.upper();
+    if page <= 0.0 || upper <= 0.0 {
+        return false;
+    }
+    let top = f64::from(bounds.y());
+    let bottom = top + f64::from(bounds.height());
+    if bottom <= 0.0 {
+        return false;
+    }
+    let view_top = vadj.value();
+    let margin = 20.0;
+    if top < view_top + margin {
+        vadj.set_value((top - margin).max(0.0));
+    } else if bottom > view_top + page - margin {
+        let max_val = (upper - page).max(0.0);
+        if max_val <= 0.0 && bottom > page {
+            return false;
+        }
+        vadj.set_value((bottom - page + margin).clamp(0.0, max_val));
+    }
+    true
+}
+
 fn scroll_widget_into_view(
     scroller: &gtk::ScrolledWindow,
     container: &gtk::Box,
@@ -265,23 +426,13 @@ fn scroll_widget_into_view(
     let container = container.clone();
     let target = target.clone();
     glib::idle_add_local_once(move || {
-        let Some(bounds) = target.compute_bounds(&container) else {
-            return;
-        };
-        let vadj = scroller.vadjustment();
-        let top = f64::from(bounds.y());
-        let bottom = top + f64::from(bounds.height());
-        let view_top = vadj.value();
-        let page = vadj.page_size();
-        if page <= 0.0 {
-            return;
-        }
-        let margin = 20.0;
-        if top < view_top + margin {
-            vadj.set_value((top - margin).max(0.0));
-        } else if bottom > view_top + page - margin {
-            let max_val = (vadj.upper() - page).max(0.0);
-            vadj.set_value((bottom - page + margin).clamp(0.0, max_val));
+        if !try_scroll_into_view(&scroller, &container, &target) {
+            let s2 = scroller.clone();
+            let c2 = container.clone();
+            let t2 = target.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
+                let _ = try_scroll_into_view(&s2, &c2, &t2);
+            });
         }
     });
 }
@@ -434,6 +585,167 @@ fn draw_think_bar(area: &gtk::DrawingArea, cr: &cairo::Context, w: f64, h: f64, 
     );
     rounded_rect(cr, 0.0, y, fill_w, bh, r);
     let _ = cr.fill();
+}
+
+fn make_inline_comment_row<F>(
+    node_id: usize,
+    move_prefix: Option<&str>,
+    comment: &str,
+    on_select: Rc<F>,
+) -> (gtk::Button, gtk::Label)
+where
+    F: Fn(usize) + 'static,
+{
+    let text = match move_prefix {
+        Some(pfx) => format!("{pfx} — {comment}"),
+        None => comment.to_string(),
+    };
+    let lbl = gtk::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .css_classes(["caption", "dim-label"])
+        .build();
+    let btn = gtk::Button::builder()
+        .child(&lbl)
+        .can_focus(false)
+        .margin_start(36)
+        .margin_end(4)
+        .margin_top(1)
+        .margin_bottom(3)
+        .css_classes(["flat", "chess-inline-comment"])
+        .build();
+    btn.connect_clicked(move |_| on_select(node_id));
+    (btn, lbl)
+}
+
+fn attach_context_menu(
+    btn: &gtk::Button,
+    tok: &MoveToken,
+    active_popover: Rc<RefCell<Option<gtk::Popover>>>,
+    on_context: Rc<dyn Fn(MoveContextAction)>,
+) {
+    let gesture = gtk::GestureClick::builder().button(3).build();
+    let node_id = tok.node_id;
+    let is_mainline = tok.is_mainline;
+    let has_comment = tok.has_comment;
+    let has_marks = tok.has_board_marks;
+    let header_title = if tok.is_black {
+        format!("{}… {}", tok.move_number, tok.san)
+    } else {
+        format!("{}. {}", tok.move_number, tok.san)
+    };
+    let parent_btn = btn.clone();
+    gesture.connect_released(move |g, _, _, _| {
+        g.set_state(gtk::EventSequenceState::Claimed);
+        if let Some(prev) = active_popover.borrow_mut().take() {
+            prev.popdown();
+            prev.unparent();
+        }
+        let menu_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .margin_start(4)
+            .margin_end(4)
+            .margin_top(4)
+            .margin_bottom(4)
+            .build();
+        menu_box.append(
+            &gtk::Label::builder()
+                .label(&header_title)
+                .xalign(0.0)
+                .margin_start(8)
+                .margin_end(8)
+                .margin_top(2)
+                .margin_bottom(2)
+                .css_classes(["chess-section-label"])
+                .build(),
+        );
+        let pop = gtk::Popover::builder()
+            .has_arrow(true)
+            .autohide(true)
+            .child(&menu_box)
+            .build();
+
+        let add_item = |label: &str, destructive: bool, action: MoveContextAction| {
+            let mut cls = vec!["flat", "chess-menu-item"];
+            if destructive {
+                cls.push("destructive-action");
+            }
+            let lbl = gtk::Label::builder().label(label).xalign(0.0).build();
+            let item = gtk::Button::builder()
+                .child(&lbl)
+                .can_focus(false)
+                .css_classes(cls)
+                .build();
+            let p_ref = pop.clone();
+            let cb = Rc::clone(&on_context);
+            item.connect_clicked(move |_| {
+                p_ref.popdown();
+                cb(action);
+            });
+            menu_box.append(&item);
+        };
+
+        if !is_mainline {
+            add_item(
+                "Promote variation",
+                false,
+                MoveContextAction::PromoteVariation(node_id),
+            );
+            add_item(
+                "Make mainline",
+                false,
+                MoveContextAction::MakeMainline(node_id),
+            );
+            menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        }
+        add_item("Copy FEN", false, MoveContextAction::CopyFen(node_id));
+        if has_comment {
+            add_item(
+                "Remove comment",
+                false,
+                MoveContextAction::ClearComment(node_id),
+            );
+        }
+        if has_marks {
+            add_item(
+                "Remove board marks",
+                false,
+                MoveContextAction::ClearBoardMarks(node_id),
+            );
+        }
+        menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        add_item(
+            "Delete from here",
+            true,
+            MoveContextAction::DeleteFrom(node_id),
+        );
+
+        let slot = Rc::clone(&active_popover);
+        pop.connect_closed(move |p| {
+            let p_clone = p.clone();
+            let slot_clone = Rc::clone(&slot);
+            glib::idle_add_local_once(move || {
+                if slot_clone
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|cur| cur == &p_clone)
+                {
+                    slot_clone.borrow_mut().take();
+                }
+                if p_clone.parent().is_some() {
+                    p_clone.unparent();
+                }
+            });
+        });
+
+        pop.set_parent(&parent_btn);
+        *active_popover.borrow_mut() = Some(pop.clone());
+        pop.popup();
+    });
+    btn.add_controller(gesture);
 }
 
 fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
