@@ -236,6 +236,53 @@ fn apply_to_gtk(provider: &gtk::CssProvider, palette: &OmarchyPalette) {
   font-weight: 700;
   letter-spacing: 0.04em;
 }}
+.chess-kpi-card {{
+  background-color: {s2_ref};
+  border: 1px solid {border_ref};
+  border-radius: 10px;
+  padding: 12px 14px;
+}}
+.chess-kpi-value {{
+  font-size: 1.65em;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}}
+.chess-chip {{
+  background-color: {accent_soft_ref};
+  color: {accent_ref};
+  border: 1px solid {border_ref};
+  border-radius: 999px;
+  padding: 1px 9px;
+  min-height: 24px;
+  font-size: 0.80em;
+  font-weight: 600;
+}}
+.chess-games-row {{
+  border-radius: 8px;
+  padding: 4px 6px;
+}}
+.chess-games-row:hover {{
+  background-color: {s2_ref};
+}}
+.chess-stat-card {{
+  background-color: {s2_ref};
+  border: 1px solid {border_ref};
+  border-radius: 10px;
+  padding: 12px 14px;
+}}
+.chess-example-pill {{
+  background-color: {s3_ref};
+  border: 1px solid {border_ref};
+  border-radius: 7px;
+  padding: 3px 9px;
+  min-height: 26px;
+  font-size: 0.82em;
+}}
+.chess-example-pill:hover {{
+  background-color: {accent_soft_ref};
+  color: {accent_ref};
+}}
 "#
     ));
     provider.load_from_string(&css);

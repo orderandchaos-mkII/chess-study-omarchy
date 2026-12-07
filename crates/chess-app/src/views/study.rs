@@ -983,7 +983,7 @@ impl StudyView {
             self.root.set_margin_end(10);
             self.tool_col.set_width_request(-1);
             self.tool_col.set_hexpand(true);
-            self.tool_col.set_height_request(280);
+            self.tool_col.set_height_request(140);
             self.board_col.set_vexpand(true);
         } else {
             self.root.set_orientation(gtk::Orientation::Horizontal);

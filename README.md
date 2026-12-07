@@ -16,7 +16,7 @@ See [docs/SPEC.md](docs/SPEC.md) for the full architecture spec, wireframes, and
 | `crates/chess-state` | Toolkit-independent UI state machines, XDG paths & atomic `config.toml`, board geometry/interaction (click, drag, roving keyboard focus, arrows, promotion), move-list row builder, eval/Key Moments summary, `Ctrl+K` fuzzy command palette, and isolated warm-UCI background channels |
 | `crates/chess-app` | Native GTK 4 + Libadwaita desktop binary (`chess-study`) with top `AdwViewSwitcher`, responsive Hyprland breakpoints (`960px` / `760px`), `Ctrl+K` command palette, `resvg` HiDPI chessboard, vertical eval bar, Cairo eval chart, full **Study** hub (`Moves` · `Explorer` · `Engine` · `Review`), and `AdwPreferencesDialog` |
 
-*(Milestones 3 & 4 fill in the full **Games**, **Train**, and **Repertoire** hub views and live `cpal` capture backend.)*
+*(Milestone 4 fills in the full **Train** and **Repertoire** hub views and live `cpal` capture/playback backend.)*
 
 ## Build & Test
 

@@ -297,6 +297,7 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
                     "Right-click / drag",
                     "Toggle square highlight or draw arrow",
                 ),
+                ("/", "Focus search box in Games hub"),
             ],
         ),
     ];

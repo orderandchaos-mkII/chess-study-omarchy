@@ -1707,6 +1707,18 @@ pub fn create_database(path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Removes a single game and cascades to its occurrences, analyses, and linked
+/// metadata inside an `IMMEDIATE` transaction. Returns `true` if a row existed.
+pub fn delete_game(path: &Path, id: i64) -> Result<bool> {
+    let mut db = pooled(path)?;
+    let tx = write_transaction(&mut db)?;
+    let changed = tx
+        .execute("DELETE FROM games WHERE id=?", [id])
+        .map_err(err)?;
+    tx.commit().map_err(err)?;
+    Ok(changed > 0)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedChapter {
     pub id: i64,
@@ -2090,4 +2102,38 @@ pub fn chapter_progress(
         }
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+
+    #[test]
+    fn delete_game_removes_row_and_decrements_collection_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "chess-core-del-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("study.sqlite");
+        initialize(&db).unwrap();
+        create_database(&db, "Test").unwrap();
+        let g = crate::chess::parse_games(&b"1. e4 e5 2. Nf3 Nc6 *"[..])
+            .unwrap()
+            .remove(0);
+        let mut conn = open(&db).unwrap();
+        let id = insert_online_game(&mut conn, "Test", &g).unwrap();
+        drop(conn);
+
+        assert_eq!(collections(&db).unwrap(), vec![("Test".into(), 1)]);
+        assert!(delete_game(&db, id).unwrap());
+        assert!(!delete_game(&db, id).unwrap());
+        assert_eq!(collections(&db).unwrap(), vec![("Test".into(), 0)]);
+        assert!(load_game(&db, id).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

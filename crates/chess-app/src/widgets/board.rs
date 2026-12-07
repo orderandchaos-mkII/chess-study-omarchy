@@ -132,8 +132,8 @@ impl BoardWidget {
             .hexpand(true)
             .vexpand(true)
             .focusable(true)
-            .content_width(240)
-            .content_height(240)
+            .content_width(140)
+            .content_height(140)
             .build();
 
         let model = Rc::new(RefCell::new(initial));

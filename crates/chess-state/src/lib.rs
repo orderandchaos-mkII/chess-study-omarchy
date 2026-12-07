@@ -8,6 +8,7 @@
 pub mod board;
 pub mod config;
 pub mod eval;
+pub mod games;
 pub mod moves;
 pub mod palette;
 pub mod study;

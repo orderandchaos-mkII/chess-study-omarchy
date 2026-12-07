@@ -21,15 +21,17 @@ const PRESETS: &[(BoardPreset, &str)] = &[
     (BoardPreset::Parchment, "Parchment"),
 ];
 
-pub fn show_preferences<F, G>(
+pub fn show_preferences<F, G, H>(
     parent: &adw::ApplicationWindow,
     paths: &AppPaths,
     config: Rc<RefCell<AppConfig>>,
     on_config_changed: F,
     on_import_pgn: G,
+    on_manage_accounts: H,
 ) where
     F: Fn() + 'static,
     G: Fn() + 'static,
+    H: Fn() + 'static,
 {
     let dialog = adw::PreferencesDialog::builder()
         .title("Preferences")
@@ -37,6 +39,7 @@ pub fn show_preferences<F, G>(
         .content_height(560)
         .build();
     let on_changed = Rc::new(on_config_changed);
+    let on_manage_accounts = Rc::new(on_manage_accounts);
 
     // ── Page 1: Appearance ───────────────────────────────────────────────────
     let app_page = adw::PreferencesPage::builder()
@@ -367,13 +370,55 @@ pub fn show_preferences<F, G>(
     db_path_row.add_suffix(&import_btn);
     db_group.add(&db_path_row);
 
+    let accounts = chess_core::chesscom::accounts(&paths.database)
+        .map(|rows| chess_state::games::parse_accounts(&rows))
+        .unwrap_or_default();
+    let acct_group = adw::PreferencesGroup::builder()
+        .title("Chess.com Profiles")
+        .description("Public read-only sync with rename alias support.")
+        .build();
+    let acct_summary = if accounts.is_empty() {
+        "No accounts linked".into()
+    } else {
+        accounts
+            .iter()
+            .map(|a| {
+                if a.connected {
+                    format!("{} ({} games)", a.username, a.games)
+                } else {
+                    format!("{} (disconnected)", a.username)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let acct_row = adw::ActionRow::builder()
+        .title("Linked accounts")
+        .subtitle(acct_summary)
+        .use_markup(false)
+        .build();
+    let manage_btn = gtk::Button::builder()
+        .label("Manage…")
+        .valign(gtk::Align::Center)
+        .build();
+    {
+        let dialog_ref = dialog.clone();
+        manage_btn.connect_clicked(move |_| {
+            dialog_ref.close();
+            on_manage_accounts();
+        });
+    }
+    acct_row.add_suffix(&manage_btn);
+    acct_group.add(&acct_row);
+    data_page.add(&acct_group);
+
     let collections = chess_core::store::collections(&paths.database).unwrap_or_default();
     let list_group = adw::PreferencesGroup::builder().title("Databases").build();
     if collections.is_empty() {
         list_group.add(
             &adw::ActionRow::builder()
                 .title("No databases yet")
-                .subtitle("Import a PGN file or connect a Chess.com account in Milestone 3")
+                .subtitle("Import a PGN file or connect a public Chess.com profile above")
                 .build(),
         );
     } else {

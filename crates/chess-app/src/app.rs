@@ -6,6 +6,9 @@ use crate::{
     assets::AssetCache,
     theme::ThemeController,
     views::{
+        games::{
+            AccountDialogAction, GamesAction, GamesSyncFlags, GamesView, show_accounts_dialog,
+        },
         settings, stubs,
         study::{StudyAction, StudyView, SyncFlags},
     },
@@ -14,14 +17,20 @@ use crate::{
 use adw::prelude::*;
 use chess_core::{
     chess, chesscom,
-    engine::EngineRequest,
-    personal_analysis,
+    engine::{EngineRequest, EngineSession},
+    insights::{self, Insights},
+    personal_analysis, scouting,
     store::{self, Filters, SearchResult},
 };
 use chess_state::{
-    DatabaseJob, EngineWorkerState, ExplorerScope, GenCounter, Hub, StudyTab,
+    BackLink, DatabaseJob, EngineWorkerState, ExplorerScope, GenCounter, Hub, StudyTab,
+    board::Orientation,
     config::{AppConfig, AppPaths},
     eval::EvalScore,
+    games::{
+        GAMES_PAGE_SIZE, GamesState, GamesTab, MAX_BATCH_SELECT, ScoutListItem, parse_accounts,
+        parse_scout_list,
+    },
     palette::CommandId,
     study::StudyState,
     worker::{EngineEvent, EngineService},
@@ -74,6 +83,65 @@ enum AppEvent {
         game_id: i64,
         result: Result<Json, String>,
     },
+    GamesListDone {
+        generation: u64,
+        result: Result<SearchResult, String>,
+    },
+    GamesStatsDone {
+        generation: u64,
+        result: Result<Json, String>,
+    },
+    GamesInsightsDone {
+        generation: u64,
+        result: Result<Insights, String>,
+    },
+    ScoutListDone {
+        generation: u64,
+        result: Result<Vec<ScoutListItem>, String>,
+    },
+    ScoutLoadDone {
+        generation: u64,
+        report_id: i64,
+        result: Result<Json, String>,
+    },
+    ChesscomConnectDone {
+        generation: u64,
+        username: String,
+        result: Result<(i64, String, u64), String>,
+    },
+    ChesscomSyncProgress {
+        generation: u64,
+        account: String,
+        done: usize,
+        total: usize,
+    },
+    ChesscomSyncDone {
+        generation: u64,
+        account: String,
+        result: Result<chesscom::SyncProgress, String>,
+    },
+    BatchReviewProgress {
+        generation: u64,
+        done: usize,
+        total: usize,
+    },
+    BatchReviewDone {
+        generation: u64,
+        reviewed: usize,
+        total: usize,
+        failed: usize,
+        cancelled: bool,
+    },
+    ScoutAnalyzeProgress {
+        generation: u64,
+        done: usize,
+        total: usize,
+    },
+    ScoutAnalyzeDone {
+        generation: u64,
+        report_id: i64,
+        result: Result<Json, String>,
+    },
 }
 
 struct AppRuntime {
@@ -81,15 +149,19 @@ struct AppRuntime {
     config: Rc<RefCell<AppConfig>>,
     theme: Option<ThemeController>,
     study: StudyState,
+    games: GamesState,
+    games_loaded: bool,
     job: DatabaseJob,
     job_gen: GenCounter,
     job_cancel: Option<Arc<AtomicBool>>,
     record_gen: GenCounter,
     explorer_cancel: Arc<AtomicBool>,
+    games_list_cancel: Arc<AtomicBool>,
     engine_svc: Option<EngineService>,
     tx: Sender<AppEvent>,
     pending_rail_at: Option<Instant>,
     pending_explorer_at: Option<Instant>,
+    pending_games_search_at: Option<Instant>,
     pending_config_save_at: Option<Instant>,
 
     // UI handles
@@ -100,6 +172,7 @@ struct AppRuntime {
     banner_box: gtk::Box,
     banner_label: gtk::Label,
     study_view: Option<Rc<StudyView>>,
+    games_view: Option<Rc<GamesView>>,
 }
 
 impl AppRuntime {
@@ -123,7 +196,9 @@ impl AppRuntime {
         }
         self.pending_rail_at = None;
         self.pending_explorer_at = None;
+        self.pending_games_search_at = None;
         self.explorer_cancel.store(true, Ordering::Relaxed);
+        self.games_list_cancel.store(true, Ordering::Relaxed);
         if let Some(flag) = self.job_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
@@ -131,8 +206,9 @@ impl AppRuntime {
         if let Some(ref svc) = self.engine_svc {
             svc.cancel_all();
         }
-        // Break Rc cycle (rt -> study_view -> on_action -> rt) and join worker threads cleanly.
+        // Break Rc cycles (rt -> views -> on_action -> rt) and join worker threads cleanly.
         self.study_view = None;
+        self.games_view = None;
         drop(self.engine_svc.take());
         drop(self.theme.take());
     }
@@ -203,20 +279,478 @@ impl AppRuntime {
         }
     }
 
+    fn sync_games(&self, flags: GamesSyncFlags) {
+        self.refresh_banner();
+        if let (Some(view), Some(theme)) = (&self.games_view, &self.theme) {
+            view.sync(
+                &self.games,
+                theme.palette(),
+                self.effective_engine().is_some(),
+                self.job.is_active(),
+                flags,
+            );
+        }
+    }
+
     fn refresh_databases(&mut self) {
         let dbs = store::collections(&self.paths.database).unwrap_or_default();
+        let accts = chesscom::accounts(&self.paths.database)
+            .map(|rows| parse_accounts(&rows))
+            .unwrap_or_default();
+        let preferred = self.config.borrow().default_database.clone();
         if self.study.explorer_db.is_none()
             || !dbs
                 .iter()
                 .any(|(n, _)| Some(n.as_str()) == self.study.explorer_db.as_deref())
         {
-            let preferred = self.config.borrow().default_database.clone();
             self.study.explorer_db = preferred
+                .clone()
                 .filter(|p| dbs.iter().any(|(n, _)| n == p))
                 .or_else(|| dbs.first().map(|(n, _)| n.clone()));
         }
         if let Some(ref view) = self.study_view {
             view.set_databases(&dbs, self.study.explorer_db.as_deref());
+        }
+        self.games.sync_databases(dbs, accts, preferred.as_deref());
+        self.sync_games(GamesSyncFlags {
+            filters: true,
+            ..GamesSyncFlags::CHROME_ONLY
+        });
+    }
+
+    fn trigger_games_list(&mut self) {
+        self.pending_games_search_at = None;
+        self.games_list_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.games_list_cancel = Arc::clone(&cancel);
+        let generation = self.games.list_gen.bump();
+        let acct_id = self.games.active_account().map(|a| a.id);
+        let Some(filters) = self
+            .games
+            .filters
+            .to_store_filters(acct_id, self.games.page_offset)
+        else {
+            self.games.search_result = None;
+            self.games.search_error = None;
+            self.sync_games(GamesSyncFlags {
+                list: true,
+                overview: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            return;
+        };
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = store::search(&db_path, &filters, cancel);
+            let _ = tx.send(AppEvent::GamesListDone {
+                generation,
+                result: res,
+            });
+        });
+    }
+
+    fn trigger_games_stats(&mut self) {
+        let generation = self.games.stats_gen.bump();
+        let Some(acct) = self.games.active_account() else {
+            self.games.stats_json = None;
+            self.games.stats_error = None;
+            self.sync_games(GamesSyncFlags {
+                overview: true,
+                openings: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            return;
+        };
+        let filter = self.games.filters.to_stats_filter(acct.id);
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = chesscom::statistics(&db_path, &filter);
+            let _ = tx.send(AppEvent::GamesStatsDone {
+                generation,
+                result: res,
+            });
+        });
+    }
+
+    fn trigger_games_insights(&mut self) {
+        let generation = self.games.insights_gen.bump();
+        let Some(acct) = self.games.active_account() else {
+            self.games.insights = None;
+            self.games.insights_error = None;
+            self.sync_games(GamesSyncFlags {
+                insights: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            return;
+        };
+        let filter = self.games.filters.to_stats_filter(acct.id);
+        let by_line = self.games.insights_by_line;
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = insights::compute(&db_path, &filter, by_line);
+            let _ = tx.send(AppEvent::GamesInsightsDone {
+                generation,
+                result: res,
+            });
+        });
+    }
+
+    fn trigger_scout_list(&mut self) {
+        let generation = self.games.scout_gen.bump();
+        let Some(acct) = self.games.active_account() else {
+            self.games.scout_reports.clear();
+            self.games.active_scout_id = None;
+            self.games.scout_report = None;
+            self.games.scout_error = None;
+            self.sync_games(GamesSyncFlags {
+                scout: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            return;
+        };
+        let aid = acct.id;
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = scouting::list(&db_path, aid, 0).map(|v| parse_scout_list(&v));
+            let _ = tx.send(AppEvent::ScoutListDone {
+                generation,
+                result: res,
+            });
+        });
+    }
+
+    fn trigger_scout_load(&mut self, report_id: i64) {
+        let generation = self.games.scout_gen.bump();
+        self.games.active_scout_id = Some(report_id);
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = scouting::load(&db_path, report_id);
+            let _ = tx.send(AppEvent::ScoutLoadDone {
+                generation,
+                report_id,
+                result: res,
+            });
+        });
+    }
+
+    fn refresh_active_games_tab(&mut self) {
+        self.games_loaded = true;
+        match self.games.active_tab {
+            GamesTab::Games => self.trigger_games_list(),
+            GamesTab::Overview | GamesTab::Openings => {
+                if self.games.active_account().is_some() {
+                    self.trigger_games_stats();
+                } else {
+                    self.trigger_games_list();
+                }
+            }
+            GamesTab::Insights => self.trigger_games_insights(),
+            GamesTab::Scout => self.trigger_scout_list(),
+        }
+    }
+
+    fn invalidate_games_caches(&mut self) {
+        self.games.stats_json = None;
+        self.games.stats_error = None;
+        self.games.insights = None;
+        self.games.insights_error = None;
+    }
+
+    fn start_review_game_id(&mut self, game_id: i64) {
+        if self.job.is_active() {
+            self.show_toast("Another background job is already running.");
+            return;
+        }
+        let Some(exe) = self.effective_engine() else {
+            self.show_toast("Stockfish not found — configure it in Preferences (Ctrl+,).");
+            return;
+        };
+        let generation = self.job_gen.bump();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job_cancel = Some(Arc::clone(&cancel));
+        self.job = DatabaseJob::ReviewingGame {
+            game_id,
+            done: 0,
+            total: 0,
+        };
+        self.sync_study(SyncFlags {
+            review: true,
+            ..SyncFlags::BOARD_ONLY
+        });
+        self.sync_games(GamesSyncFlags {
+            list: true,
+            ..GamesSyncFlags::CHROME_ONLY
+        });
+
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let res =
+                personal_analysis::analyze_game(&db_path, game_id, &exe, &cancel, |done, total| {
+                    let _ = tx_prog.send(AppEvent::ReviewProgress {
+                        generation,
+                        game_id,
+                        done,
+                        total,
+                    });
+                });
+            let _ = tx.send(AppEvent::ReviewDone {
+                generation,
+                game_id,
+                result: res,
+            });
+        });
+    }
+
+    fn start_batch_review(&mut self, ids: Vec<i64>) {
+        if self.job.is_active() {
+            self.show_toast("Another background job is already running.");
+            return;
+        }
+        if ids.is_empty() {
+            self.show_toast("No unreviewed games to analyze.");
+            return;
+        }
+        let Some(exe) = self.effective_engine() else {
+            self.show_toast("Stockfish not found — configure it in Preferences (Ctrl+,).");
+            return;
+        };
+        let total = ids.len();
+        let generation = self.job_gen.bump();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job_cancel = Some(Arc::clone(&cancel));
+        self.job = DatabaseJob::ReviewingBatch { done: 0, total };
+        self.sync_games(GamesSyncFlags::ALL);
+
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut session: Option<EngineSession> = None;
+            let mut reviewed = 0usize;
+            let mut failed = 0usize;
+            for (idx, gid) in ids.iter().copied().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = tx.send(AppEvent::BatchReviewProgress {
+                    generation,
+                    done: idx,
+                    total,
+                });
+                match personal_analysis::analyze_game_with_session(
+                    &db_path,
+                    gid,
+                    &exe,
+                    &mut session,
+                    &cancel,
+                    |_, _| {},
+                ) {
+                    Ok(_) => reviewed += 1,
+                    Err(_) if cancel.load(Ordering::Relaxed) => break,
+                    Err(_) => failed += 1,
+                }
+            }
+            drop(session);
+            let _ = tx.send(AppEvent::BatchReviewDone {
+                generation,
+                reviewed,
+                total,
+                failed,
+                cancelled: cancel.load(Ordering::Relaxed),
+            });
+        });
+    }
+
+    fn start_chesscom_connect(&mut self, username: String) {
+        if self.job.is_active() {
+            self.show_toast("Another background job is already running.");
+            return;
+        }
+        let generation = self.job_gen.bump();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job_cancel = Some(Arc::clone(&cancel));
+        self.job = DatabaseJob::Syncing {
+            account: username.clone(),
+            done: 0,
+            total: 0,
+        };
+        self.sync_games(GamesSyncFlags::CHROME_ONLY);
+
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut api = chesscom::CurlApi;
+            let res = chesscom::connect(&db_path, &username, &mut api, &cancel).and_then(|acct| {
+                let id = acct["id"]
+                    .as_i64()
+                    .ok_or_else(|| "Missing account id from connect".to_string())?;
+                let col = acct["collection"].as_str().unwrap_or(&username).to_string();
+                let u_prog = acct["username"].as_str().unwrap_or(&username).to_string();
+                let tx_prog = tx.clone();
+                let sync_res = chesscom::sync(&db_path, id, false, &mut api, &cancel, |p| {
+                    let _ = tx_prog.send(AppEvent::ChesscomSyncProgress {
+                        generation,
+                        account: u_prog.clone(),
+                        done: p.months,
+                        total: p.total_months,
+                    });
+                })?;
+                Ok((id, col, sync_res.imported))
+            });
+            let _ = tx.send(AppEvent::ChesscomConnectDone {
+                generation,
+                username,
+                result: res,
+            });
+        });
+    }
+
+    fn start_chesscom_sync(&mut self, account_id: i64, full: bool) {
+        if self.job.is_active() {
+            self.show_toast("Another background job is already running.");
+            return;
+        }
+        let label = self
+            .games
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.username.clone())
+            .unwrap_or_else(|| format!("#{account_id}"));
+        let generation = self.job_gen.bump();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job_cancel = Some(Arc::clone(&cancel));
+        self.job = DatabaseJob::Syncing {
+            account: label.clone(),
+            done: 0,
+            total: 0,
+        };
+        self.sync_games(GamesSyncFlags::CHROME_ONLY);
+
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut api = chesscom::CurlApi;
+            let acct_prog = label.clone();
+            let tx_prog = tx.clone();
+            let res = chesscom::sync(&db_path, account_id, full, &mut api, &cancel, |p| {
+                let _ = tx_prog.send(AppEvent::ChesscomSyncProgress {
+                    generation,
+                    account: acct_prog.clone(),
+                    done: p.months,
+                    total: p.total_months,
+                });
+            });
+            let _ = tx.send(AppEvent::ChesscomSyncDone {
+                generation,
+                account: label,
+                result: res,
+            });
+        });
+    }
+
+    fn start_scout_analyze(&mut self, report_id: i64) {
+        if self.job.is_active() {
+            self.show_toast("Another background job is already running.");
+            return;
+        }
+        let Some(exe) = self.effective_engine() else {
+            self.show_toast("Stockfish not found — configure it in Preferences (Ctrl+,).");
+            return;
+        };
+        let generation = self.job_gen.bump();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job_cancel = Some(Arc::clone(&cancel));
+        self.job = DatabaseJob::Scouting { done: 0, total: 0 };
+        self.sync_games(GamesSyncFlags {
+            scout: true,
+            ..GamesSyncFlags::CHROME_ONLY
+        });
+
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let res =
+                scouting::analyze(&db_path, report_id, &exe, &cancel, |g_idx, g_tot, _, _| {
+                    let _ = tx_prog.send(AppEvent::ScoutAnalyzeProgress {
+                        generation,
+                        done: g_idx + 1,
+                        total: g_tot,
+                    });
+                });
+            let _ = tx.send(AppEvent::ScoutAnalyzeDone {
+                generation,
+                report_id,
+                result: res,
+            });
+        });
+    }
+
+    fn open_game_in_study(
+        &mut self,
+        game_id: i64,
+        target_node: Option<usize>,
+        ply_jump: Option<(usize, bool)>,
+        open_review: bool,
+        back_to_games: bool,
+    ) {
+        let db_path = self.paths.database.clone();
+        match store::load_game(&db_path, game_id) {
+            Ok(game) => {
+                let node = if let Some(n) = target_node {
+                    n.min(game.nodes.len().saturating_sub(1))
+                } else if let Some((ply, before)) = ply_jump {
+                    let main = game.mainline();
+                    let idx = if before { ply.saturating_sub(1) } else { ply };
+                    main.get(idx).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let saved_review = personal_analysis::load(&db_path, game_id).ok().flatten();
+                let col = self
+                    .games
+                    .filters
+                    .database
+                    .clone()
+                    .or_else(|| self.study.explorer_db.clone());
+                let active_user = self.games.active_account().map(|a| {
+                    let mut names = vec![a.username.clone()];
+                    names.extend(a.aliases.iter().cloned());
+                    names
+                });
+                let played_black = active_user.as_ref().is_some_and(|names| {
+                    let black = game.headers.get("Black").map(String::as_str).unwrap_or("");
+                    let white = game.headers.get("White").map(String::as_str).unwrap_or("");
+                    names.iter().any(|n| n.eq_ignore_ascii_case(black))
+                        && !names.iter().any(|n| n.eq_ignore_ascii_case(white))
+                });
+                let back_link = back_to_games.then(|| BackLink {
+                    label: "Back to Games".into(),
+                    hub: Hub::Games,
+                });
+                self.study
+                    .load_game(Some(game_id), col, game, node, saved_review, back_link);
+                self.study.orientation = if played_black {
+                    Orientation::Black
+                } else {
+                    Orientation::White
+                };
+                self.study.active_tab = if open_review && self.study.review_summary.is_some() {
+                    StudyTab::Review
+                } else {
+                    StudyTab::Moves
+                };
+                self.switch_hub(Hub::Study);
+                self.on_position_changed(true, false);
+            }
+            Err(err) => self.show_toast(&format!("Could not load game: {err}")),
         }
     }
 
@@ -464,50 +998,11 @@ impl AppRuntime {
     }
 
     fn start_game_review(&mut self) {
-        if self.job.is_active() {
-            self.show_toast("Another background job is already running.");
-            return;
-        }
         let Some(game_id) = self.study.game_id else {
             self.show_toast("Open a saved database game first to run a review.");
             return;
         };
-        let Some(exe) = self.effective_engine() else {
-            self.show_toast("Stockfish not found — configure it in Preferences (Ctrl+,).");
-            return;
-        };
-        let generation = self.job_gen.bump();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.job_cancel = Some(Arc::clone(&cancel));
-        self.job = DatabaseJob::ReviewingGame {
-            game_id,
-            done: 0,
-            total: 0,
-        };
-        self.sync_study(SyncFlags {
-            review: true,
-            ..SyncFlags::BOARD_ONLY
-        });
-
-        let db_path = self.paths.database.clone();
-        let tx = self.tx.clone();
-        thread::spawn(move || {
-            let tx_prog = tx.clone();
-            let res =
-                personal_analysis::analyze_game(&db_path, game_id, &exe, &cancel, |done, total| {
-                    let _ = tx_prog.send(AppEvent::ReviewProgress {
-                        generation,
-                        game_id,
-                        done,
-                        total,
-                    });
-                });
-            let _ = tx.send(AppEvent::ReviewDone {
-                generation,
-                game_id,
-                result: res,
-            });
-        });
+        self.start_review_game_id(game_id);
     }
 
     fn stop_active_job(&mut self) {
@@ -525,6 +1020,7 @@ impl AppRuntime {
         } else {
             self.refresh_banner();
         }
+        self.sync_games(GamesSyncFlags::ALL);
         self.show_toast("Stopped background task.");
     }
 
@@ -650,12 +1146,18 @@ impl AppRuntime {
                             return;
                         }
                         self.study.explorer_db = Some(collection.clone());
+                        self.games.filters.database = Some(collection.clone());
+                        self.games.reset_page_and_selection();
+                        self.invalidate_games_caches();
                         self.config.borrow_mut().default_database = Some(collection.clone());
                         self.save_config_now();
                         self.refresh_databases();
                         self.show_toast(&format!("Imported {count} games into {collection}."));
                         if self.study.active_tab == StudyTab::Explorer {
                             self.trigger_explorer();
+                        }
+                        if self.games_loaded || self.current_hub() == Hub::Games {
+                            self.refresh_active_games_tab();
                         }
                         self.sync_study(SyncFlags {
                             explorer: true,
@@ -711,6 +1213,10 @@ impl AppRuntime {
                                 ..SyncFlags::BOARD_ONLY
                             });
                         }
+                        self.invalidate_games_caches();
+                        if self.games_loaded {
+                            self.refresh_active_games_tab();
+                        }
                         self.show_toast("Game review complete.");
                     }
                     Err(err) => {
@@ -719,7 +1225,297 @@ impl AppRuntime {
                                 review: true,
                                 ..SyncFlags::BOARD_ONLY
                             });
+                            self.sync_games(GamesSyncFlags {
+                                list: true,
+                                ..GamesSyncFlags::CHROME_ONLY
+                            });
                             self.show_toast(&format!("Review error: {err}"));
+                        }
+                    }
+                }
+            }
+            AppEvent::GamesListDone { generation, result } => {
+                if !self.games.list_gen.is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(res) => {
+                        self.games.search_result = Some(res);
+                        self.games.search_error = None;
+                    }
+                    Err(err) => {
+                        if err.to_lowercase().contains("cancel") {
+                            return;
+                        }
+                        self.games.search_result = None;
+                        self.games.search_error = Some(err);
+                    }
+                }
+                self.sync_games(GamesSyncFlags {
+                    list: true,
+                    overview: self.games.active_account().is_none(),
+                    ..GamesSyncFlags::CHROME_ONLY
+                });
+            }
+            AppEvent::GamesStatsDone { generation, result } => {
+                if !self.games.stats_gen.is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(val) => {
+                        self.games.stats_json = Some(val);
+                        self.games.stats_error = None;
+                    }
+                    Err(err) => {
+                        self.games.stats_json = None;
+                        self.games.stats_error = Some(err);
+                    }
+                }
+                self.sync_games(GamesSyncFlags {
+                    overview: true,
+                    openings: true,
+                    ..GamesSyncFlags::CHROME_ONLY
+                });
+            }
+            AppEvent::GamesInsightsDone { generation, result } => {
+                if !self.games.insights_gen.is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(ins) => {
+                        self.games.insights = Some(ins);
+                        self.games.insights_error = None;
+                    }
+                    Err(err) => {
+                        self.games.insights = None;
+                        self.games.insights_error = Some(err);
+                    }
+                }
+                self.sync_games(GamesSyncFlags {
+                    insights: true,
+                    ..GamesSyncFlags::CHROME_ONLY
+                });
+            }
+            AppEvent::ScoutListDone { generation, result } => {
+                if !self.games.scout_gen.is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(items) => {
+                        self.games.scout_error = None;
+                        let target = self
+                            .games
+                            .active_scout_id
+                            .filter(|id| items.iter().any(|r| r.id == *id))
+                            .or_else(|| items.first().map(|r| r.id));
+                        self.games.scout_reports = items;
+                        if let Some(id) = target {
+                            self.trigger_scout_load(id);
+                        } else {
+                            self.games.active_scout_id = None;
+                            self.games.scout_report = None;
+                            self.sync_games(GamesSyncFlags {
+                                scout: true,
+                                ..GamesSyncFlags::CHROME_ONLY
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        self.games.scout_reports.clear();
+                        self.games.scout_report = None;
+                        self.games.scout_error = Some(err);
+                        self.sync_games(GamesSyncFlags {
+                            scout: true,
+                            ..GamesSyncFlags::CHROME_ONLY
+                        });
+                    }
+                }
+            }
+            AppEvent::ScoutLoadDone {
+                generation,
+                report_id,
+                result,
+            } => {
+                if !self.games.scout_gen.is_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(val) => {
+                        self.games.active_scout_id = Some(report_id);
+                        self.games.scout_report = Some(val);
+                        self.games.scout_error = None;
+                    }
+                    Err(err) => {
+                        self.games.scout_report = None;
+                        self.games.scout_error = Some(err);
+                    }
+                }
+                self.sync_games(GamesSyncFlags {
+                    scout: true,
+                    ..GamesSyncFlags::CHROME_ONLY
+                });
+            }
+            AppEvent::ChesscomSyncProgress {
+                generation,
+                account,
+                done,
+                total,
+            } => {
+                if self.job_gen.is_current(generation)
+                    && matches!(self.job, DatabaseJob::Syncing { .. })
+                {
+                    self.job = DatabaseJob::Syncing {
+                        account,
+                        done,
+                        total,
+                    };
+                    self.refresh_banner();
+                }
+            }
+            AppEvent::ChesscomConnectDone {
+                generation,
+                username,
+                result,
+            } => {
+                let is_current = self.job_gen.is_current(generation);
+                if is_current {
+                    self.job = DatabaseJob::Idle;
+                    self.job_cancel = None;
+                }
+                match result {
+                    Ok((_, collection, imported)) => {
+                        self.games.filters.database = Some(collection.clone());
+                        self.games.reset_page_and_selection();
+                        self.invalidate_games_caches();
+                        self.config.borrow_mut().default_database = Some(collection.clone());
+                        self.save_config_now();
+                        self.refresh_databases();
+                        self.refresh_active_games_tab();
+                        if is_current {
+                            self.show_toast(&format!(
+                                "Connected {username} · imported {imported} games."
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        self.refresh_databases();
+                        if is_current {
+                            self.show_toast(&format!("Chess.com connect failed: {err}"));
+                        }
+                    }
+                }
+            }
+            AppEvent::ChesscomSyncDone {
+                generation,
+                account,
+                result,
+            } => {
+                let is_current = self.job_gen.is_current(generation);
+                if is_current {
+                    self.job = DatabaseJob::Idle;
+                    self.job_cancel = None;
+                }
+                self.invalidate_games_caches();
+                self.refresh_databases();
+                if self.games_loaded {
+                    self.refresh_active_games_tab();
+                }
+                match result {
+                    Ok(p) if is_current => {
+                        self.show_toast(&format!(
+                            "Synced {account}: {} imported, {} existing.",
+                            p.imported, p.existing
+                        ));
+                    }
+                    Err(err) if is_current => {
+                        self.show_toast(&format!("Sync failed for {account}: {err}"));
+                    }
+                    _ => {}
+                }
+            }
+            AppEvent::BatchReviewProgress {
+                generation,
+                done,
+                total,
+            } => {
+                if self.job_gen.is_current(generation)
+                    && matches!(self.job, DatabaseJob::ReviewingBatch { .. })
+                {
+                    self.job = DatabaseJob::ReviewingBatch { done, total };
+                    self.refresh_banner();
+                }
+            }
+            AppEvent::BatchReviewDone {
+                generation,
+                reviewed,
+                total,
+                failed,
+                cancelled,
+            } => {
+                let is_current = self.job_gen.is_current(generation);
+                if is_current {
+                    self.job = DatabaseJob::Idle;
+                    self.job_cancel = None;
+                }
+                self.games.selected_ids.clear();
+                self.invalidate_games_caches();
+                if self.games_loaded {
+                    self.refresh_active_games_tab();
+                }
+                self.sync_games(GamesSyncFlags::ALL);
+                if is_current {
+                    if cancelled {
+                        self.show_toast(&format!(
+                            "Batch review stopped ({reviewed}/{total} games saved)."
+                        ));
+                    } else if failed > 0 {
+                        self.show_toast(&format!(
+                            "Reviewed {reviewed}/{total} games ({failed} failed)."
+                        ));
+                    } else {
+                        self.show_toast(&format!("Reviewed {reviewed} games with Stockfish."));
+                    }
+                }
+            }
+            AppEvent::ScoutAnalyzeProgress {
+                generation,
+                done,
+                total,
+            } => {
+                if self.job_gen.is_current(generation)
+                    && matches!(self.job, DatabaseJob::Scouting { .. })
+                {
+                    self.job = DatabaseJob::Scouting { done, total };
+                    self.refresh_banner();
+                }
+            }
+            AppEvent::ScoutAnalyzeDone {
+                generation,
+                report_id,
+                result,
+            } => {
+                let is_current = self.job_gen.is_current(generation);
+                if is_current {
+                    self.job = DatabaseJob::Idle;
+                    self.job_cancel = None;
+                }
+                match result {
+                    Ok(report) => {
+                        self.games.active_scout_id = Some(report_id);
+                        self.games.scout_report = Some(report);
+                        self.invalidate_games_caches();
+                        self.trigger_scout_list();
+                        if is_current {
+                            self.show_toast("Scout report analysis updated.");
+                        }
+                    }
+                    Err(err) => {
+                        self.sync_games(GamesSyncFlags {
+                            scout: true,
+                            ..GamesSyncFlags::CHROME_ONLY
+                        });
+                        if is_current {
+                            self.show_toast(&format!("Scout analysis error: {err}"));
                         }
                     }
                 }
@@ -845,15 +1641,19 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         config: Rc::clone(&config),
         theme: Some(theme),
         study,
+        games: GamesState::default(),
+        games_loaded: false,
         job: DatabaseJob::Idle,
         job_gen: GenCounter::default(),
         job_cancel: None,
         record_gen: GenCounter::default(),
         explorer_cancel: Arc::new(AtomicBool::new(false)),
+        games_list_cancel: Arc::new(AtomicBool::new(false)),
         engine_svc: Some(engine_svc),
         tx,
         pending_rail_at: None,
         pending_explorer_at: None,
+        pending_games_search_at: None,
         pending_config_save_at: None,
         window: window.clone(),
         toast_overlay,
@@ -862,6 +1662,7 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         banner_box,
         banner_label,
         study_view: None,
+        games_view: None,
     }));
 
     // Study hub
@@ -884,21 +1685,55 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
     };
     rt.borrow_mut().study_view = Some(Rc::clone(&study_view));
 
+    let games_view = {
+        let rt_ref = rt.borrow();
+        let palette = rt_ref
+            .theme
+            .as_ref()
+            .expect("theme installed")
+            .palette()
+            .clone();
+        let rt_cb = Rc::clone(&rt);
+        Rc::new(GamesView::new(&rt_ref.games, &palette, move |action| {
+            handle_games_action(&rt_cb, action);
+        }))
+    };
+    rt.borrow_mut().games_view = Some(Rc::clone(&games_view));
+
     view_stack.add_titled_with_icon(
         study_view.widget(),
         Some(Hub::Study.id()),
         Hub::Study.title(),
         Hub::Study.icon_name(),
     );
+    view_stack.add_titled_with_icon(
+        games_view.widget(),
+        Some(Hub::Games.id()),
+        Hub::Games.title(),
+        Hub::Games.icon_name(),
+    );
+    // Lazily load the Games hub query the first time the user visits it.
+    // Dispatched via idle callback so programmatic `rt.borrow().switch_hub(...)` never re-enters `rt`.
     {
-        let rt_imp = Rc::clone(&rt);
-        let games_page = stubs::build_games_stub(move || prompt_import_pgn(&rt_imp));
-        view_stack.add_titled_with_icon(
-            &games_page,
-            Some(Hub::Games.id()),
-            Hub::Games.title(),
-            Hub::Games.icon_name(),
-        );
+        let rt_hub = Rc::clone(&rt);
+        view_stack.connect_visible_child_name_notify(move |stack| {
+            if stack.visible_child_name().as_deref() == Some(Hub::Games.id()) {
+                let rt_idle = Rc::clone(&rt_hub);
+                glib::idle_add_local_once(move || {
+                    let Ok(mut r) = rt_idle.try_borrow_mut() else {
+                        return;
+                    };
+                    if r.games_view.is_none() {
+                        return;
+                    }
+                    if !r.games_loaded {
+                        r.refresh_active_games_tab();
+                    } else {
+                        r.sync_games(GamesSyncFlags::CHROME_ONLY);
+                    }
+                });
+            }
+        });
     }
     view_stack.add_titled_with_icon(
         &stubs::build_train_stub(),
@@ -971,18 +1806,22 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
     ));
     {
         let sv = Rc::clone(&study_view);
+        let gv = Rc::clone(&games_view);
         let compact = Rc::clone(&is_compact_pane);
         let stacked = Rc::clone(&is_stacked);
         bp_narrow.connect_apply(move |_| {
             stacked.set(true);
             sv.set_layout_width(true, compact.get());
+            gv.set_narrow(true);
         });
         let sv = Rc::clone(&study_view);
+        let gv = Rc::clone(&games_view);
         let compact = Rc::clone(&is_compact_pane);
         let stacked = Rc::clone(&is_stacked);
         bp_narrow.connect_unapply(move |_| {
             stacked.set(false);
             sv.set_layout_width(false, compact.get());
+            gv.set_narrow(false);
         });
     }
     window.add_breakpoint(bp_narrow);
@@ -1067,8 +1906,14 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
                 return glib::Propagation::Stop;
             }
 
-            let in_study = rt.borrow().current_hub() == Hub::Study;
-            if !in_study {
+            let hub = rt.borrow().current_hub();
+            if hub == Hub::Games && key == gdk::Key::slash {
+                if let Some(ref gv) = rt.borrow().games_view {
+                    gv.focus_search();
+                }
+                return glib::Propagation::Stop;
+            }
+            if hub != Hub::Study {
                 return glib::Propagation::Proceed;
             }
 
@@ -1224,6 +2069,7 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
             let theme_changed = r.theme.as_mut().is_some_and(ThemeController::poll_update);
             if theme_changed {
                 r.sync_study(SyncFlags::THEME);
+                r.sync_games(GamesSyncFlags::ALL);
             }
             let now = Instant::now();
             if let Some(deadline) = r.pending_rail_at
@@ -1235,6 +2081,20 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
                 && now >= deadline
             {
                 r.trigger_explorer();
+            }
+            if let Some(deadline) = r.pending_games_search_at
+                && now >= deadline
+            {
+                r.pending_games_search_at = None;
+                match r.games.active_tab {
+                    GamesTab::Games => r.trigger_games_list(),
+                    GamesTab::Openings => r.sync_games(GamesSyncFlags {
+                        openings: true,
+                        filters: true,
+                        ..GamesSyncFlags::CHROME_ONLY
+                    }),
+                    _ => {}
+                }
             }
             if let Some(deadline) = r.pending_config_save_at
                 && now >= deadline
@@ -1260,7 +2120,14 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         rt.borrow().show_toast(&warning);
     }
 
-    maybe_schedule_look_screenshot(&rt, &window, &switcher, &brand_label, &study_view);
+    maybe_schedule_look_screenshot(
+        &rt,
+        &window,
+        &switcher,
+        &brand_label,
+        &study_view,
+        &games_view,
+    );
 }
 
 /// Supports Omarchy's `omarchy agent look app` offscreen screenshot protocol
@@ -1271,6 +2138,7 @@ fn maybe_schedule_look_screenshot(
     switcher: &adw::ViewSwitcher,
     brand_label: &gtk::Label,
     study_view: &Rc<StudyView>,
+    games_view: &Rc<GamesView>,
 ) {
     let Some(out_path) = std::env::var_os("OMARCHY_LOOK_SCREENSHOT").map(PathBuf::from) else {
         return;
@@ -1299,6 +2167,8 @@ fn maybe_schedule_look_screenshot(
     }
     study_view.disable_transitions_for_capture();
     study_view.set_layout_width(w <= 760, w <= 1100);
+    games_view.disable_transitions_for_capture();
+    games_view.set_narrow(w <= 760);
 
     // Apply optional scripted actions early so async engine/explorer jobs can settle before capture.
     if !keys.trim().is_empty() {
@@ -1383,6 +2253,30 @@ fn apply_look_actions(rt: &Rc<RefCell<AppRuntime>>, win: &adw::ApplicationWindow
             "tab:explorer" => handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Explorer)),
             "tab:engine" => handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Engine)),
             "tab:review" => handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Review)),
+            "games:games" => {
+                rt.borrow().switch_hub(Hub::Games);
+                handle_games_action(rt, GamesAction::SwitchTab(GamesTab::Games));
+            }
+            "games:overview" => {
+                rt.borrow().switch_hub(Hub::Games);
+                handle_games_action(rt, GamesAction::SwitchTab(GamesTab::Overview));
+            }
+            "games:openings" => {
+                rt.borrow().switch_hub(Hub::Games);
+                handle_games_action(rt, GamesAction::SwitchTab(GamesTab::Openings));
+            }
+            "games:insights" => {
+                rt.borrow().switch_hub(Hub::Games);
+                handle_games_action(rt, GamesAction::SwitchTab(GamesTab::Insights));
+            }
+            "games:scout" => {
+                rt.borrow().switch_hub(Hub::Games);
+                handle_games_action(rt, GamesAction::SwitchTab(GamesTab::Scout));
+            }
+            "games:accounts" => {
+                rt.borrow().switch_hub(Hub::Games);
+                open_accounts_dialog(rt);
+            }
             "review:run" => handle_study_action(rt, StudyAction::StartGameReview),
             _ if tok.starts_with("open:") => {
                 let rest = &tok[5..];
@@ -1679,6 +2573,37 @@ fn open_palette(rt: &Rc<RefCell<AppRuntime>>) {
             rt_cb.borrow().switch_hub(Hub::Study);
             handle_study_action(&rt_cb, StudyAction::SwitchTab(StudyTab::Review));
         }
+        CommandId::GamesTabOverview => {
+            rt_cb.borrow().switch_hub(Hub::Games);
+            handle_games_action(&rt_cb, GamesAction::SwitchTab(GamesTab::Overview));
+        }
+        CommandId::GamesTabOpenings => {
+            rt_cb.borrow().switch_hub(Hub::Games);
+            handle_games_action(&rt_cb, GamesAction::SwitchTab(GamesTab::Openings));
+        }
+        CommandId::GamesTabInsights => {
+            rt_cb.borrow().switch_hub(Hub::Games);
+            handle_games_action(&rt_cb, GamesAction::SwitchTab(GamesTab::Insights));
+        }
+        CommandId::GamesTabScout => {
+            rt_cb.borrow().switch_hub(Hub::Games);
+            handle_games_action(&rt_cb, GamesAction::SwitchTab(GamesTab::Scout));
+        }
+        CommandId::ConnectChesscom => open_accounts_dialog(&rt_cb),
+        CommandId::SyncChesscom => {
+            let aid = {
+                let r = rt_cb.borrow();
+                r.games
+                    .active_account()
+                    .or_else(|| r.games.preferred_account())
+                    .map(|a| a.id)
+            };
+            if let Some(id) = aid {
+                rt_cb.borrow_mut().start_chesscom_sync(id, false);
+            } else {
+                open_accounts_dialog(&rt_cb);
+            }
+        }
         CommandId::ToggleEngine => {
             let next = !rt_cb.borrow().study.engine_enabled;
             handle_study_action(&rt_cb, StudyAction::EngineToggle(next));
@@ -1713,6 +2638,7 @@ fn open_settings(rt: &Rc<RefCell<AppRuntime>>) {
     }
     let rt_change = Rc::clone(rt);
     let rt_imp = Rc::clone(rt);
+    let rt_acct = Rc::clone(rt);
     settings::show_preferences(
         &parent,
         &paths,
@@ -1742,9 +2668,412 @@ fn open_settings(rt: &Rc<RefCell<AppRuntime>>) {
                 engine: true,
                 review: theme_changed,
             });
+            r.sync_games(if theme_changed {
+                GamesSyncFlags::ALL
+            } else {
+                GamesSyncFlags::CHROME_ONLY
+            });
         },
         move || prompt_import_pgn(&rt_imp),
+        move || open_accounts_dialog(&rt_acct),
     );
+}
+
+fn handle_games_action(rt: &Rc<RefCell<AppRuntime>>, action: GamesAction) {
+    match action {
+        GamesAction::SwitchTab(tab) => {
+            let mut r = rt.borrow_mut();
+            r.games.active_tab = tab;
+            r.games_loaded = true;
+            match tab {
+                GamesTab::Games => {
+                    if r.games.search_result.is_none() && r.games.search_error.is_none() {
+                        r.trigger_games_list();
+                    }
+                }
+                GamesTab::Overview | GamesTab::Openings => {
+                    if r.games.active_account().is_some() {
+                        if r.games.stats_json.is_none() && r.games.stats_error.is_none() {
+                            r.trigger_games_stats();
+                        }
+                    } else if r.games.search_result.is_none() {
+                        r.trigger_games_list();
+                    }
+                }
+                GamesTab::Insights => {
+                    if r.games.insights.is_none() && r.games.insights_error.is_none() {
+                        r.trigger_games_insights();
+                    }
+                }
+                GamesTab::Scout => {
+                    if r.games.scout_reports.is_empty() && r.games.scout_error.is_none() {
+                        r.trigger_scout_list();
+                    }
+                }
+            }
+            r.sync_games(GamesSyncFlags::CHROME_ONLY);
+        }
+        GamesAction::SelectDatabase(name) => {
+            let mut r = rt.borrow_mut();
+            r.games.filters.database = Some(name.clone());
+            r.games.reset_page_and_selection();
+            r.games.scout_reports.clear();
+            r.games.active_scout_id = None;
+            r.games.scout_report = None;
+            r.invalidate_games_caches();
+            r.config.borrow_mut().default_database = Some(name);
+            r.schedule_config_save();
+            r.sync_games(GamesSyncFlags {
+                filters: true,
+                ..GamesSyncFlags::ALL
+            });
+            r.refresh_active_games_tab();
+        }
+        GamesAction::SetSpeed(speed) => {
+            let mut r = rt.borrow_mut();
+            r.games.filters.time_category = speed;
+            r.games.reset_page_and_selection();
+            r.invalidate_games_caches();
+            r.sync_games(GamesSyncFlags {
+                filters: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            r.refresh_active_games_tab();
+        }
+        GamesAction::SetSide(side) => {
+            let mut r = rt.borrow_mut();
+            r.games.filters.side = side;
+            r.games.reset_page_and_selection();
+            r.invalidate_games_caches();
+            r.sync_games(GamesSyncFlags {
+                filters: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            r.refresh_active_games_tab();
+        }
+        GamesAction::SearchChanged(q) => {
+            let mut r = rt.borrow_mut();
+            r.games.filters.search_query = q;
+            r.games.reset_page_and_selection();
+            r.pending_games_search_at = Some(Instant::now() + Duration::from_millis(160));
+        }
+        GamesAction::ApplyAdvanced(input) => {
+            let mut r = rt.borrow_mut();
+            r.games.filters.result = input.result;
+            r.games.filters.rated = input.rated;
+            r.games.filters.eco_from = input.eco_from;
+            r.games.filters.eco_to = input.eco_to;
+            r.games.filters.date_from = input.date_from;
+            r.games.filters.date_to = input.date_to;
+            r.games.filters.min_elo = input.min_elo;
+            r.games.filters.max_elo = input.max_elo;
+            r.games.filters.min_moves = input.min_moves;
+            r.games.filters.max_moves = input.max_moves;
+            r.games.filters.event = input.event;
+            r.games.filters.variations = input.variations;
+            r.games.reset_page_and_selection();
+            r.invalidate_games_caches();
+            r.sync_games(GamesSyncFlags {
+                filters: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            r.refresh_active_games_tab();
+        }
+        GamesAction::RemoveChip(key) => {
+            let mut r = rt.borrow_mut();
+            r.games.filters.remove_chip(key);
+            r.games.reset_page_and_selection();
+            r.invalidate_games_caches();
+            r.sync_games(GamesSyncFlags {
+                filters: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            r.refresh_active_games_tab();
+        }
+        GamesAction::ClearAllFilters => {
+            let mut r = rt.borrow_mut();
+            r.games.filters.clear_all();
+            r.games.reset_page_and_selection();
+            r.invalidate_games_caches();
+            r.sync_games(GamesSyncFlags {
+                filters: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            r.refresh_active_games_tab();
+        }
+        GamesAction::PrevPage => {
+            let mut r = rt.borrow_mut();
+            r.games.page_offset = (r.games.page_offset - GAMES_PAGE_SIZE).max(0);
+            r.trigger_games_list();
+        }
+        GamesAction::NextPage => {
+            let mut r = rt.borrow_mut();
+            let total = r
+                .games
+                .search_result
+                .as_ref()
+                .map(|s| s.total as i64)
+                .unwrap_or(0);
+            if r.games.page_offset + GAMES_PAGE_SIZE < total {
+                r.games.page_offset += GAMES_PAGE_SIZE;
+                r.trigger_games_list();
+            }
+        }
+        GamesAction::ToggleSelect(id) => {
+            let mut r = rt.borrow_mut();
+            if !r.games.toggle_selected(id) {
+                r.show_toast(&format!(
+                    "Select up to {MAX_BATCH_SELECT} games per batch review."
+                ));
+            }
+            r.sync_games(GamesSyncFlags {
+                list: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+        }
+        GamesAction::ClearSelection => {
+            let mut r = rt.borrow_mut();
+            r.games.selected_ids.clear();
+            r.sync_games(GamesSyncFlags {
+                list: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+        }
+        GamesAction::OpenGame {
+            game_id,
+            node,
+            open_review,
+        } => {
+            rt.borrow_mut()
+                .open_game_in_study(game_id, Some(node), None, open_review, true);
+        }
+        GamesAction::OpenGameAtPly {
+            game_id,
+            ply,
+            before,
+        } => {
+            rt.borrow_mut()
+                .open_game_in_study(game_id, None, Some((ply, before)), true, true);
+        }
+        GamesAction::ReviewGame(id) => rt.borrow_mut().start_review_game_id(id),
+        GamesAction::ReviewSelected => {
+            let ids: Vec<i64> = rt.borrow().games.selected_ids.iter().copied().collect();
+            rt.borrow_mut().start_batch_review(ids);
+        }
+        GamesAction::CopyGamePgn(id) => {
+            let db = rt.borrow().paths.database.clone();
+            match store::load_game(&db, id) {
+                Ok(game) => {
+                    if let Some(display) = gdk::Display::default() {
+                        display.clipboard().set_text(&game.to_pgn());
+                        rt.borrow().show_toast("Copied game PGN to clipboard.");
+                    }
+                }
+                Err(err) => rt
+                    .borrow()
+                    .show_toast(&format!("Could not copy PGN: {err}")),
+            }
+        }
+        GamesAction::DeleteGame(id) => confirm_delete_game(rt, id),
+        GamesAction::ImportPgn => prompt_import_pgn(rt),
+        GamesAction::OpenAccountsDialog => open_accounts_dialog(rt),
+        GamesAction::SyncActiveAccount { full } => {
+            let aid = rt.borrow().games.active_account().map(|a| a.id);
+            if let Some(id) = aid {
+                rt.borrow_mut().start_chesscom_sync(id, full);
+            } else {
+                open_accounts_dialog(rt);
+            }
+        }
+        GamesAction::SetChartMode(mode) => {
+            let mut r = rt.borrow_mut();
+            r.games.chart_mode = mode;
+            r.sync_games(GamesSyncFlags {
+                overview: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+        }
+        GamesAction::SetBreakdown(kind) => {
+            let mut r = rt.borrow_mut();
+            r.games.breakdown = kind;
+            r.sync_games(GamesSyncFlags {
+                overview: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+        }
+        GamesAction::SetOpeningsByFamily(by_family) => {
+            let mut r = rt.borrow_mut();
+            r.games.openings_by_family = by_family;
+            r.sync_games(GamesSyncFlags {
+                openings: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+        }
+        GamesAction::SetOpeningsMinGames(min_g) => {
+            let mut r = rt.borrow_mut();
+            r.games.openings_min_games = min_g.max(1);
+            r.sync_games(GamesSyncFlags {
+                openings: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+        }
+        GamesAction::SetOpeningsSort(key) => {
+            let mut r = rt.borrow_mut();
+            r.games.set_opening_sort(key);
+            r.sync_games(GamesSyncFlags {
+                openings: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+        }
+        GamesAction::SetInsightsByLine(by_line) => {
+            let mut r = rt.borrow_mut();
+            r.games.insights_by_line = by_line;
+            r.trigger_games_insights();
+        }
+        GamesAction::ReviewNextUnreviewed(limit) => {
+            let (db, filter) = {
+                let r = rt.borrow();
+                let Some(acct) = r.games.active_account() else {
+                    return;
+                };
+                (
+                    r.paths.database.clone(),
+                    r.games.filters.to_stats_filter(acct.id),
+                )
+            };
+            match insights::unreviewed_ids(&db, &filter, limit) {
+                Ok(ids) => rt.borrow_mut().start_batch_review(ids),
+                Err(err) => rt
+                    .borrow()
+                    .show_toast(&format!("Could not queue reviews: {err}")),
+            }
+        }
+        GamesAction::SelectScoutReport(id) => rt.borrow_mut().trigger_scout_load(id),
+        GamesAction::CreateScoutReport => {
+            let (db, filter) = {
+                let r = rt.borrow();
+                let Some(acct) = r.games.active_account() else {
+                    r.show_toast("Select a Chess.com database first.");
+                    return;
+                };
+                (
+                    r.paths.database.clone(),
+                    r.games.filters.to_stats_filter(acct.id),
+                )
+            };
+            match scouting::create(&db, &filter) {
+                Ok(report) => {
+                    let id = report["id"].as_i64();
+                    let mut r = rt.borrow_mut();
+                    r.games.active_scout_id = id;
+                    r.games.scout_report = Some(report);
+                    r.trigger_scout_list();
+                    r.show_toast("Created latest-40 scout snapshot.");
+                }
+                Err(err) => rt
+                    .borrow()
+                    .show_toast(&format!("Could not create scout report: {err}")),
+            }
+        }
+        GamesAction::AnalyzeActiveScout => {
+            let rid = rt.borrow().games.active_scout_id;
+            if let Some(id) = rid {
+                rt.borrow_mut().start_scout_analyze(id);
+            }
+        }
+    }
+}
+
+fn confirm_delete_game(rt: &Rc<RefCell<AppRuntime>>, game_id: i64) {
+    let parent = rt.borrow().window.clone();
+    let alert = adw::AlertDialog::builder()
+        .heading("Delete game?")
+        .body("This permanently removes the game and any saved engine review from study.sqlite.")
+        .build();
+    alert.add_response("cancel", "Cancel");
+    alert.add_response("delete", "Delete");
+    alert.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+    alert.set_default_response(Some("cancel"));
+    alert.set_close_response("cancel");
+    let rt_cb = Rc::clone(rt);
+    alert.connect_response(None, move |_, resp| {
+        if resp == "delete" {
+            let db = rt_cb.borrow().paths.database.clone();
+            match store::delete_game(&db, game_id) {
+                Ok(true) => {
+                    let mut r = rt_cb.borrow_mut();
+                    r.games.selected_ids.remove(&game_id);
+                    if r.study.game_id == Some(game_id) {
+                        r.study.game_id = None;
+                    }
+                    r.invalidate_games_caches();
+                    r.refresh_databases();
+                    r.refresh_active_games_tab();
+                    if r.study.active_tab == StudyTab::Explorer {
+                        r.trigger_explorer();
+                    }
+                    r.show_toast("Deleted game.");
+                }
+                Ok(false) => rt_cb.borrow().show_toast("Game was already removed."),
+                Err(err) => rt_cb
+                    .borrow()
+                    .show_toast(&format!("Could not delete game: {err}")),
+            }
+        }
+    });
+    alert.present(Some(&parent));
+}
+
+fn open_accounts_dialog(rt: &Rc<RefCell<AppRuntime>>) {
+    let (parent, accounts, busy) = {
+        let mut r = rt.borrow_mut();
+        r.refresh_databases();
+        (
+            r.window.clone(),
+            r.games.accounts.clone(),
+            r.job.is_active(),
+        )
+    };
+    if parent.visible_dialog().is_some() {
+        return;
+    }
+    let rt_cb = Rc::clone(rt);
+    show_accounts_dialog(&parent, &accounts, busy, move |act| match act {
+        AccountDialogAction::Connect(username) => {
+            rt_cb.borrow_mut().start_chesscom_connect(username);
+        }
+        AccountDialogAction::Sync { id, full } => {
+            rt_cb.borrow_mut().start_chesscom_sync(id, full);
+        }
+        AccountDialogAction::SaveAliases { id, aliases } => {
+            let db = rt_cb.borrow().paths.database.clone();
+            match chesscom::set_aliases(&db, id, &aliases) {
+                Ok(saved) => {
+                    rt_cb.borrow_mut().refresh_databases();
+                    rt_cb.borrow().show_toast(&if saved.is_empty() {
+                        "Cleared account aliases.".into()
+                    } else {
+                        format!("Saved aliases: {}", saved.join(", "))
+                    });
+                }
+                Err(err) => rt_cb.borrow().show_toast(&format!("Invalid alias: {err}")),
+            }
+        }
+        AccountDialogAction::Disconnect(id) => {
+            let db = rt_cb.borrow().paths.database.clone();
+            match chesscom::disconnect(&db, id) {
+                Ok(()) => {
+                    rt_cb.borrow_mut().refresh_databases();
+                    rt_cb
+                        .borrow()
+                        .show_toast("Disconnected account (local games kept).");
+                }
+                Err(err) => rt_cb
+                    .borrow()
+                    .show_toast(&format!("Could not disconnect: {err}")),
+            }
+        }
+    });
 }
 
 fn prompt_set_fen(rt: &Rc<RefCell<AppRuntime>>) {

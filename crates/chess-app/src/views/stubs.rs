@@ -1,29 +1,9 @@
-//! Calm placeholder pages for hubs implemented in Milestones 3 & 4 (`Games`,
-//! `Train`, `Repertoire`), keeping the 4-hub navigation rail functional now.
+//! Calm placeholder pages for hubs implemented in Milestone 4 (`Train`,
+//! `Repertoire`), keeping the 4-hub navigation rail functional now.
 
 use adw::prelude::*;
 use gtk4 as gtk;
 use libadwaita as adw;
-
-pub fn build_games_stub<F>(on_import: F) -> gtk::Widget
-where
-    F: Fn() + 'static,
-{
-    let btn = gtk::Button::builder()
-        .label("Import PGN file…")
-        .css_classes(["pill", "suggested-action"])
-        .halign(gtk::Align::Center)
-        .build();
-    btn.connect_clicked(move |_| on_import());
-
-    adw::StatusPage::builder()
-        .icon_name("view-list-symbolic")
-        .title("Games & Analytics")
-        .description("Full Games table, 4-KPI Overview, Openings, Repertoire Insights, and Scout arrive in Milestone 3. You can already import PGNs and browse them in Study → Explorer.")
-        .child(&btn)
-        .build()
-        .upcast()
-}
 
 pub fn build_train_stub() -> gtk::Widget {
     adw::StatusPage::builder()

@@ -1,6 +1,6 @@
 # Omarchy Machine Handoff Notes
 
-This repository implements **Milestones 1 and 2** of [`docs/SPEC.md`](docs/SPEC.md) and has been built, audited, hardened, and visually verified natively on Arch/Omarchy (GTK 4.24, Libadwaita 1.10, Rust 1.100, Stockfish 19). All 5 crates compile cleanly with `rustfmt` and `clippy --all-targets -- -D warnings`, with zero GTK/GLib/Pango/Adwaita runtime warnings.
+This repository implements **Milestones 1, 2, and 3** of [`docs/SPEC.md`](docs/SPEC.md) and has been built, audited, hardened, and visually verified natively on Arch/Omarchy (GTK 4.24, Libadwaita 1.10, Rust 1.100, Stockfish 19). All 5 crates compile cleanly with `rustfmt` and `clippy --all-targets -- -D warnings`, with zero GTK/GLib/Pango/Adwaita runtime warnings.
 
 ---
 
@@ -10,7 +10,7 @@ This repository implements **Milestones 1 and 2** of [`docs/SPEC.md`](docs/SPEC.
 | --- | --- | --- |
 | **M1** — Repo scaffold, `chess-core` (v16 + Insights + openings), `chess-theme`, `chess-audio` | **Done & verified** | Schema upgrades `v1..v15` → `v16` atomically (`master_sessions`, `repertoire_progress`, `chesscom_accounts.aliases`). |
 | **M2** — `chess-state` + GTK 4 / Libadwaita `chess-app` shell + board + `Study` hub | **Done & verified** | Compiled, clippy-clean, tested with Stockfish 19, and visually verified across dark/light Omarchy themes and Hyprland tiling widths (`1280×800`, `860×860`, `560×920`). |
-| **M3** — `Games` hub (`Games` / `Overview` / `Openings` / `Insights` / `Scout`) | **Pending** | Placeholder stub in `crates/chess-app/src/views/stubs.rs`. Backend queries already exist in `chess-core` (`store`, `chesscom`, `analytics`, `insights`, `scouting`). |
+| **M3** — `Games` hub (`Games` / `Overview` / `Openings` / `Insights` / `Scout`) | **Done & verified** | Full `chess_state::games` + `crates/chess-app/src/views/games.rs`: 50-row paged Games table, single-click open in Study (`← Back to Games`, auto-flip when playing Black), `[•••]` menu, batch Stockfish review (up to 10 / 40), 4-KPI Overview + Cairo trend/bar chart + breakdown switcher, family-grouped sortable Openings, Wilson 95% LB Insights + transposition mistake jumps, latest-40 Scout reports, and Chess.com connect/sync/rename-alias manager. |
 | **M4** — `Train` hub (`Gym` / `Guess the Move` / `History`), `Repertoire` hub, live `cpal` audio | **Pending** | Placeholder stubs in `stubs.rs`. `chess-audio` exposes `CaptureBackend` trait ready for `cpal` PipeWire/ALSA wiring; `store` already has v16 persistence for `master_sessions` and `repertoire_progress`. |
 | **M5** — Arch packaging & Omarchy live verification | **Files ready** | `packaging/arch/{PKGBUILD,dev.orderandchaos.ChessStudy.desktop,omarchy-theme-set.hook,hyprland.conf.example}` + `.github/workflows/ci.yml`. |
 
