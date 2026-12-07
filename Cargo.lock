@@ -87,6 +87,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "chess-state"
+version = "0.1.0"
+dependencies = [
+ "chess-audio",
+ "chess-core",
+ "chess-theme",
+ "dirs",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "chess-theme"
 version = "0.1.0"
 dependencies = [

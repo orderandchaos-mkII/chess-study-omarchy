@@ -9,7 +9,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
+  core:
+    name: Core crates (fmt, clippy, test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,3 +26,27 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --workspace
+
+  gui-linux:
+    name: GTK 4 / Libadwaita app (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK 4 and Libadwaita dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev pkg-config
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/chess-app -> target
+      - name: Check formatting
+        run: cargo fmt --manifest-path crates/chess-app/Cargo.toml -- --check
+      - name: Clippy chess-app
+        run: cargo clippy --manifest-path crates/chess-app/Cargo.toml --all-targets -- -D warnings
+      - name: Build chess-study binary
+        run: cargo build --manifest-path crates/chess-app/Cargo.toml --release

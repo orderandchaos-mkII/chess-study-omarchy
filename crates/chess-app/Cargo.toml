@@ -1,0 +1,31 @@
+[package]
+name = "chess-app"
+version = "0.1.0"
+edition = "2024"
+publish = false
+authors = ["Sean Cooper"]
+license = "MIT"
+description = "Native GTK 4 / Libadwaita chess study workspace for Omarchy"
+
+[[bin]]
+name = "chess-study"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+chess-core = { path = "../chess-core" }
+chess-theme = { path = "../chess-theme" }
+chess-audio = { path = "../chess-audio" }
+chess-state = { path = "../chess-state" }
+gtk4 = { version = "0.9", features = ["v4_14"] }
+libadwaita = { version = "0.7", features = ["v1_5"] }
+resvg = "0.45"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

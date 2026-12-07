@@ -1,0 +1,406 @@
+//! Evaluation bar normalization, move grades, Cairo eval chart projection, and
+//! Key Moments extraction from saved `game_analyses` JSON.
+
+use chess_core::{chess::Game, game_phase};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MoveGrade {
+    Brilliant,
+    Great,
+    Best,
+    Excellent,
+    Good,
+    Inaccuracy,
+    Mistake,
+    Blunder,
+}
+
+impl MoveGrade {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "Brilliant" => Some(Self::Brilliant),
+            "Great" => Some(Self::Great),
+            "Best" => Some(Self::Best),
+            "Excellent" => Some(Self::Excellent),
+            "Good" => Some(Self::Good),
+            "Inaccuracy" => Some(Self::Inaccuracy),
+            "Mistake" => Some(Self::Mistake),
+            "Blunder" => Some(Self::Blunder),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Brilliant => "Brilliant",
+            Self::Great => "Great",
+            Self::Best => "Best",
+            Self::Excellent => "Excellent",
+            Self::Good => "Good",
+            Self::Inaccuracy => "Inaccuracy",
+            Self::Mistake => "Mistake",
+            Self::Blunder => "Blunder",
+        }
+    }
+
+    pub fn css_class(self) -> &'static str {
+        match self {
+            Self::Brilliant => "grade-brilliant",
+            Self::Great => "grade-great",
+            Self::Best => "grade-best",
+            Self::Excellent => "grade-excellent",
+            Self::Good => "grade-good",
+            Self::Inaccuracy => "grade-inaccuracy",
+            Self::Mistake => "grade-mistake",
+            Self::Blunder => "grade-blunder",
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Brilliant => "!!",
+            Self::Great => "!",
+            Self::Best => "★",
+            Self::Excellent => "✓",
+            Self::Good => "•",
+            Self::Inaccuracy => "?!",
+            Self::Mistake => "?",
+            Self::Blunder => "??",
+        }
+    }
+}
+
+/// Evaluation always stored from White's perspective.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvalScore {
+    pub cp_white: Option<i32>,
+    pub mate_white: Option<i32>,
+}
+
+impl EvalScore {
+    /// Converts a side-to-move engine score into White's perspective.
+    pub fn from_turn_score(cp: Option<i32>, mate: Option<i32>, turn: &str) -> Self {
+        let sign = if turn == "black" { -1 } else { 1 };
+        Self {
+            cp_white: cp.map(|v| v.saturating_mul(sign)),
+            mate_white: mate.map(|v| v.saturating_mul(sign)),
+        }
+    }
+
+    /// Clamped score in pawns (`-6.0..=+6.0`) for vertical bar and eval chart.
+    pub fn clamped_pawns(self) -> f64 {
+        if let Some(m) = self.mate_white {
+            return if m >= 0 { 6.0 } else { -6.0 };
+        }
+        self.cp_white
+            .map(|cp| (f64::from(cp) / 100.0).clamp(-6.0, 6.0))
+            .unwrap_or(0.0)
+    }
+
+    /// Fraction of the vertical eval bar filled with White (`0.02..=0.98`).
+    pub fn white_share(self) -> f64 {
+        if let Some(m) = self.mate_white {
+            return if m >= 0 { 0.98 } else { 0.02 };
+        }
+        let pawns = self.clamped_pawns();
+        // Gentle non-linear compression so +/-1..3 pawn edges read vividly while
+        // saturating cleanly at +/-6 pawns.
+        let shaped = (pawns / 3.2).tanh();
+        (0.5 + shaped * 0.46).clamp(0.04, 0.96)
+    }
+
+    pub fn format_label(self) -> String {
+        if let Some(m) = self.mate_white {
+            if m == 0 {
+                return "M".into();
+            }
+            return format!("{}M{}", if m > 0 { "+" } else { "−" }, m.abs());
+        }
+        match self.cp_white {
+            Some(0) => "0.0".into(),
+            Some(cp) => {
+                let pawns = f64::from(cp) / 100.0;
+                if pawns > 0.0 {
+                    format!("+{pawns:.1}")
+                } else {
+                    format!("−{:.1}", pawns.abs())
+                }
+            }
+            None => "—".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GradeCounts {
+    pub brilliant: usize,
+    pub great: usize,
+    pub best: usize,
+    pub excellent: usize,
+    pub good: usize,
+    pub inaccuracy: usize,
+    pub mistake: usize,
+    pub blunder: usize,
+}
+
+impl GradeCounts {
+    pub fn add(&mut self, grade: MoveGrade) {
+        match grade {
+            MoveGrade::Brilliant => self.brilliant += 1,
+            MoveGrade::Great => self.great += 1,
+            MoveGrade::Best => self.best += 1,
+            MoveGrade::Excellent => self.excellent += 1,
+            MoveGrade::Good => self.good += 1,
+            MoveGrade::Inaccuracy => self.inaccuracy += 1,
+            MoveGrade::Mistake => self.mistake += 1,
+            MoveGrade::Blunder => self.blunder += 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EvalPoint {
+    pub ply: usize,
+    pub node: usize,
+    pub clamped_pawns: f64,
+    pub label: String,
+    pub grade: Option<MoveGrade>,
+    pub is_key_moment: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyMoment {
+    pub ply: usize,
+    pub node: usize,
+    pub pre_node: usize,
+    pub move_label: String,
+    pub side: String,
+    pub grade: MoveGrade,
+    pub swing_score: f64,
+    pub best_san: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReviewSummary {
+    pub points: Vec<EvalPoint>,
+    pub key_moments: Vec<KeyMoment>,
+    pub grades_by_node: HashMap<usize, MoveGrade>,
+    pub evals_by_node: HashMap<usize, EvalScore>,
+    pub white_grades: GradeCounts,
+    pub black_grades: GradeCounts,
+    pub white_avg_cp_loss: Option<f64>,
+    pub black_avg_cp_loss: Option<f64>,
+}
+
+fn parse_eval(v: &Json) -> EvalScore {
+    EvalScore {
+        cp_white: v["cp_white"].as_i64().map(|n| n as i32),
+        mate_white: v["mate_white"].as_i64().map(|n| n as i32),
+    }
+}
+
+fn avg_cp_loss(summary: &Json, side: &str) -> Option<f64> {
+    let s = &summary[side];
+    let compared = s["compared_moves"].as_u64()?;
+    if compared == 0 {
+        return None;
+    }
+    let sum = s["cp_loss_sum"].as_i64()?;
+    Some(sum as f64 / compared as f64)
+}
+
+/// Builds a calm, digest-ready `ReviewSummary` (eval curve + top 5 key moments
+/// + optional collapsed details) from a saved `game_analyses` JSON document.
+pub fn summarize_review(game: &Game, review: &Json) -> ReviewSummary {
+    let mut out = ReviewSummary {
+        white_avg_cp_loss: avg_cp_loss(&review["summary"], "white"),
+        black_avg_cp_loss: avg_cp_loss(&review["summary"], "black"),
+        ..Default::default()
+    };
+    let Some(moves) = review["moves"].as_array() else {
+        return out;
+    };
+
+    if let Some(first) = moves.first() {
+        let start_eval = parse_eval(&first["before"]);
+        out.evals_by_node.insert(0, start_eval);
+        out.points.push(EvalPoint {
+            ply: 0,
+            node: 0,
+            clamped_pawns: start_eval.clamped_pawns(),
+            label: start_eval.format_label(),
+            grade: None,
+            is_key_moment: false,
+        });
+    }
+
+    let mut candidates = Vec::new();
+    for (idx, m) in moves.iter().enumerate() {
+        let pre_node = m["node"].as_u64().unwrap_or(0) as usize;
+        let child = m["child"].as_u64().unwrap_or(0) as usize;
+        let side = m["side"].as_str().unwrap_or("white").to_string();
+        let after = parse_eval(&m["after"]);
+        let before = parse_eval(&m["before"]);
+        let grade = m["classification"]["name"]
+            .as_str()
+            .and_then(MoveGrade::from_name);
+
+        out.evals_by_node.entry(pre_node).or_insert(before);
+        out.evals_by_node.insert(child, after);
+
+        if let Some(g) = grade {
+            out.grades_by_node.insert(child, g);
+            if side == "white" {
+                out.white_grades.add(g);
+            } else {
+                out.black_grades.add(g);
+            }
+
+            let win_drop = m["classification"]["win_loss"]
+                .as_f64()
+                .or_else(|| m["loss_cp"].as_f64().map(|cp| (cp / 12.0).min(100.0)))
+                .unwrap_or(0.0)
+                .abs();
+            let priority_bonus = match g {
+                MoveGrade::Brilliant => 45.0,
+                MoveGrade::Blunder => 30.0,
+                MoveGrade::Mistake => 16.0,
+                MoveGrade::Great => 22.0,
+                _ => 0.0,
+            };
+            let is_notable = matches!(
+                g,
+                MoveGrade::Brilliant | MoveGrade::Great | MoveGrade::Mistake | MoveGrade::Blunder
+            );
+            if is_notable && child < game.nodes.len() {
+                let best_san = m["best"].as_str().unwrap_or("").to_string();
+                let detail = match g {
+                    MoveGrade::Brilliant => "Sacrifice finding a strong tactical idea".into(),
+                    MoveGrade::Great => "Only critical move keeping the advantage".into(),
+                    _ => {
+                        let loss = m["loss_cp"]
+                            .as_i64()
+                            .map(|cp| format!("−{:.1} pawns", cp as f64 / 100.0))
+                            .unwrap_or_else(|| {
+                                m["label"].as_str().unwrap_or("Eval swing").to_string()
+                            });
+                        if !best_san.is_empty() {
+                            format!("{loss} · best was {best_san}")
+                        } else {
+                            loss
+                        }
+                    }
+                };
+                candidates.push(KeyMoment {
+                    ply: idx + 1,
+                    node: child,
+                    pre_node,
+                    move_label: game_phase::move_label(game, child),
+                    side,
+                    grade: g,
+                    swing_score: win_drop + priority_bonus,
+                    best_san,
+                    detail,
+                });
+            }
+        }
+
+        out.points.push(EvalPoint {
+            ply: idx + 1,
+            node: child,
+            clamped_pawns: after.clamped_pawns(),
+            label: after.format_label(),
+            grade,
+            is_key_moment: false,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        b.swing_score
+            .total_cmp(&a.swing_score)
+            .then(a.ply.cmp(&b.ply))
+    });
+    candidates.truncate(5);
+    candidates.sort_by_key(|m| m.ply);
+    for moment in &candidates {
+        if let Some(pt) = out.points.get_mut(moment.ply) {
+            pt.is_key_moment = true;
+        }
+    }
+    out.key_moments = candidates;
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chess_core::chess;
+    use serde_json::json;
+
+    #[test]
+    fn eval_score_normalizes_and_formats_cleanly() {
+        let eq = EvalScore {
+            cp_white: Some(0),
+            mate_white: None,
+        };
+        assert_eq!(eq.format_label(), "0.0");
+        assert!((eq.white_share() - 0.5).abs() < 1e-6);
+
+        let black_edge = EvalScore::from_turn_score(Some(150), None, "black");
+        assert_eq!(black_edge.cp_white, Some(-150));
+        assert_eq!(black_edge.format_label(), "−1.5");
+        assert!(black_edge.white_share() < 0.35);
+
+        let mate = EvalScore {
+            cp_white: None,
+            mate_white: Some(3),
+        };
+        assert_eq!(mate.format_label(), "+M3");
+        assert_eq!(mate.white_share(), 0.98);
+    }
+
+    #[test]
+    fn summarize_review_caps_key_moments_at_five_in_chronological_order() {
+        let g = chess::parse_games(&b"1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 *"[..])
+            .unwrap()
+            .remove(0);
+        let line = g.mainline();
+        let moves: Vec<Json> = line
+            .windows(2)
+            .enumerate()
+            .map(|(i, pair)| {
+                let name = if i % 2 == 0 { "Blunder" } else { "Brilliant" };
+                json!({
+                    "node": pair[0],
+                    "child": pair[1],
+                    "side": if i % 2 == 0 { "white" } else { "black" },
+                    "played": g.nodes[pair[1]].san,
+                    "best": "d4",
+                    "loss_cp": 250 + (i as i64) * 30,
+                    "before": {"cp_white": 20, "mate_white": null},
+                    "after": {"cp_white": -200, "mate_white": null},
+                    "classification": {"name": name, "win_loss": 20.0 + i as f64}
+                })
+            })
+            .collect();
+        let review = json!({
+            "moves": moves,
+            "summary": {
+                "white": {"compared_moves": 4, "cp_loss_sum": 400},
+                "black": {"compared_moves": 4, "cp_loss_sum": 120}
+            }
+        });
+        let summary = summarize_review(&g, &review);
+        assert_eq!(summary.points.len(), 9);
+        assert_eq!(summary.key_moments.len(), 5);
+        assert!(summary.key_moments.windows(2).all(|w| w[0].ply < w[1].ply));
+        assert_eq!(summary.white_avg_cp_loss, Some(100.0));
+        assert_eq!(summary.black_avg_cp_loss, Some(30.0));
+        assert_eq!(summary.white_grades.blunder, 4);
+        assert_eq!(summary.black_grades.brilliant, 4);
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "chess-state"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Toolkit-independent UI state machines, config, XDG paths, board interaction, move layout, command palette, and isolated warm UCI worker"
+
+[dependencies]
+chess-core = { path = "../chess-core" }
+chess-theme = { path = "../chess-theme" }
+chess-audio = { path = "../chess-audio" }
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

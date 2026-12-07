@@ -4,7 +4,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="Native GTK 4 / Libadwaita chess study workspace for Omarchy"
 arch=('x86_64' 'aarch64')
-url="https://github.com/OrderAndCh4oS/chess-study-omarchy"
+url="https://github.com/orderandchaos-mkII/chess-study-omarchy"
 license=('MIT')
 depends=('gtk4' 'libadwaita' 'curl')
 makedepends=('cargo' 'pkgconf')
@@ -19,6 +19,7 @@ build() {
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --release --locked --workspace
+  cargo build --release --manifest-path crates/chess-app/Cargo.toml
 }
 
 check() {
@@ -31,9 +32,7 @@ check() {
 package() {
   cd "${startdir}/../.."
   install -Dm755 target/release/chess-study-cli "${pkgdir}/usr/bin/chess-study-cli"
-  if [[ -f target/release/chess-study ]]; then
-    install -Dm755 target/release/chess-study "${pkgdir}/usr/bin/chess-study"
-  fi
+  install -Dm755 target/release/chess-study "${pkgdir}/usr/bin/chess-study"
   install -Dm644 packaging/arch/dev.orderandchaos.ChessStudy.desktop \
     "${pkgdir}/usr/share/applications/dev.orderandchaos.ChessStudy.desktop"
   install -Dm644 assets/icons/dev.orderandchaos.ChessStudy.svg \

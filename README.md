@@ -11,25 +11,40 @@ See [docs/SPEC.md](docs/SPEC.md) for the full architecture spec, wireframes, and
 | Crate | Purpose |
 | --- | --- |
 | `crates/chess-core` | Pure-Rust domain rules, cycle-safe PGN, pooled SQLite (`v16`), warm UCI `EngineSession`, Stockfish auto-detect, Chess.com sync with rename aliases, move grading, scouting, Training Gym, Repertoire Insights (Wilson 95% LB + transposition mistake patterns), opening lookup/family grouping, persisted Guess-the-Move & repertoire progress |
-| `crates/chess-theme` | Omarchy `colors.toml` parser (flat & `[colors]` table formats), `light.mode` detection, semantic surface/grade/board derivation, GTK 4 CSS overlay generator, live theme watcher (mtime/symlink polling + Unix `SIGUSR1`) |
-| `crates/chess-audio` | Pure-Rust 16 kHz mono WAV reader/writer (32 MiB cap, atomic rename), stereo/sample-rate resampler + RMS peak meter, synthesized muted-wood move tap, typed `AudioRecorder` state machine, optional `cpal` live capture feature, cancellable/timeout-guarded `whisper-cli` wrapper |
+| `crates/chess-theme` | Omarchy `colors.toml` parser (flat, `[colors]`, and Alacritty-style nested tables), `light.mode` detection, semantic surface/grade/board derivation, GTK 4 CSS overlay generator, live theme watcher (mtime/symlink polling + Unix `SIGUSR1`) |
+| `crates/chess-audio` | Pure-Rust 16 kHz mono WAV reader/writer (32 MiB cap, atomic rename), stereo/sample-rate resampler + RMS peak meter, synthesized muted-wood move/capture taps, typed `AudioRecorder` state machine, cancellable/timeout-guarded `whisper-cli` wrapper |
+| `crates/chess-state` | Toolkit-independent UI state machines, XDG paths & atomic `config.toml`, board geometry/interaction (click, drag, roving keyboard focus, arrows, promotion), move-list row builder, eval/Key Moments summary, `Ctrl+K` fuzzy command palette, and isolated warm-UCI background channels |
+| `crates/chess-app` | Native GTK 4 + Libadwaita desktop binary (`chess-study`) with top `AdwViewSwitcher`, responsive Hyprland breakpoints (`960px` / `760px`), `Ctrl+K` command palette, `resvg` HiDPI chessboard, vertical eval bar, Cairo eval chart, full **Study** hub (`Moves` · `Explorer` · `Engine` · `Review`), and `AdwPreferencesDialog` |
 
-*(Milestone 2 adds `crates/chess-app`: the Relm4 + GTK 4 + Libadwaita desktop binary `chess-study`.)*
+*(Milestones 3 & 4 fill in the full **Games**, **Train**, and **Repertoire** hub views and live `cpal` capture backend.)*
 
 ## Build & Test
 
+Core crates (zero GUI library requirement — works offline on macOS and Linux):
+
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-On macOS/offline environments reusing an existing Cargo cache, pass `--offline` and set `CARGO_HOME`.
+GTK 4 / Libadwaita desktop app (requires `gtk4` >= 4.14 and `libadwaita` >= 1.5; on Arch/Omarchy `pacman -S gtk4 libadwaita pkgconf`):
+
+```sh
+cargo run --release --manifest-path crates/chess-app/Cargo.toml
+```
+
+Or build and install the Arch package directly on Omarchy:
+
+```sh
+cd packaging/arch && makepkg -si
+```
 
 ## XDG Paths & Environment
 
 - **Data / DB / audio:** `$CHESS_STUDY_DATA` → `$XDG_DATA_HOME/chess-study/` → `~/.local/share/chess-study/`
 - **Config:** `$XDG_CONFIG_HOME/chess-study/config.toml` → `~/.config/chess-study/config.toml`
+- **Assets override:** `$CHESS_STUDY_ASSETS` (auto-detects `/usr/share/chess-study` and repo-relative `assets/`)
 - **Engine override:** `$CHESS_STUDY_ENGINE` (auto-detects `/usr/bin/stockfish`, `/usr/local/bin/stockfish`, `/opt/homebrew/bin/stockfish`, or `PATH`)
 - **Theme override:** `$OMARCHY_THEME_DIR/colors.toml` (auto-detects `~/.config/omarchy/current/theme/colors.toml` and `~/.local/state/omarchy/current/theme/colors.toml`)
 
@@ -39,17 +54,13 @@ On macOS/offline environments reusing an existing Cargo cache, pass `--offline` 
 
 ## Omarchy Theme Hook (Optional)
 
-Drop `packaging/arch/omarchy-theme-set.hook` into `~/.config/omarchy/hooks/theme-set` (`chmod +x`) to push instant `SIGUSR1` reloads on `Super + Alt + Space` theme switches:
+Install `packaging/arch/omarchy-theme-set.hook` to `~/.config/omarchy/hooks/theme-set` (`chmod +x`) to push instant `SIGUSR1` reloads on `Super + Alt + Space` theme switches:
 
 ```sh
 #!/bin/sh
 pkill -USR1 -x chess-study 2>/dev/null || true
 ```
 
-## Arch Packaging
-
-Packaging metadata lives in `packaging/arch/` (`PKGBUILD`, `.desktop` entry for Walker, optional `theme-set` hook, and Hyprland windowrule snippet).
-
 ## Artwork Licenses
 
-Chess piece SVGs (`cburnett`, `merida`, `chessnut`) and wood textures live in `assets/` with attribution and full license texts in `assets/licenses/`.
+Chess piece SVGs (`cburnett`, `merida`, `chessnut`), wood textures, and upstream licenses live in `assets/` with attribution in `assets/licenses/`.

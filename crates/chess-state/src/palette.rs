@@ -1,0 +1,266 @@
+//! Command palette (`Ctrl+K`) action catalog and deterministic fuzzy matcher.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CommandId {
+    GoStudy,
+    GoGames,
+    GoTrain,
+    GoRepertoire,
+    StudyTabMoves,
+    StudyTabExplorer,
+    StudyTabEngine,
+    StudyTabReview,
+    ToggleEngine,
+    ToggleEvalBar,
+    FlipBoard,
+    NewBoard,
+    SetFen,
+    CopyFen,
+    ImportPgn,
+    ExportPgn,
+    SaveLineToRepertoire,
+    ReviewCurrentGame,
+    OpenSettings,
+    ShowShortcuts,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CommandEntry {
+    pub id: CommandId,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub shortcut: &'static str,
+    pub keywords: &'static str,
+}
+
+pub const COMMANDS: &[CommandEntry] = &[
+    CommandEntry {
+        id: CommandId::GoStudy,
+        title: "Go to Study",
+        subtitle: "Unified board, moves, explorer, engine, and review",
+        shortcut: "Ctrl+1",
+        keywords: "hub board workspace analysis",
+    },
+    CommandEntry {
+        id: CommandId::GoGames,
+        title: "Go to Games",
+        subtitle: "Personal and reference libraries, openings, insights, scout",
+        shortcut: "Ctrl+2",
+        keywords: "hub library chesscom overview stats",
+    },
+    CommandEntry {
+        id: CommandId::GoTrain,
+        title: "Go to Train",
+        subtitle: "Gym tactics, blunder avoidance, Guess the Move, history",
+        shortcut: "Ctrl+3",
+        keywords: "hub practice puzzles drill",
+    },
+    CommandEntry {
+        id: CommandId::GoRepertoire,
+        title: "Go to Repertoire",
+        subtitle: "Opening chapters and line drilling",
+        shortcut: "Ctrl+4",
+        keywords: "hub chapters lines openings",
+    },
+    CommandEntry {
+        id: CommandId::ToggleEngine,
+        title: "Toggle Live Engine",
+        subtitle: "Start or stop warm Stockfish MultiPV evaluation",
+        shortcut: "E",
+        keywords: "stockfish uci analyze analysis multipv",
+    },
+    CommandEntry {
+        id: CommandId::ToggleEvalBar,
+        title: "Toggle Evaluation Bar",
+        subtitle: "Show or hide vertical evaluation meter beside board",
+        shortcut: "",
+        keywords: "meter advantage bar",
+    },
+    CommandEntry {
+        id: CommandId::FlipBoard,
+        title: "Flip Board Orientation",
+        subtitle: "Swap White and Black perspective",
+        shortcut: "F",
+        keywords: "rotate invert side perspective",
+    },
+    CommandEntry {
+        id: CommandId::NewBoard,
+        title: "New Board",
+        subtitle: "Reset Study board to the starting position",
+        shortcut: "",
+        keywords: "reset clear scratch start",
+    },
+    CommandEntry {
+        id: CommandId::SetFen,
+        title: "Set FEN Position…",
+        subtitle: "Paste a custom FEN string onto the Study board",
+        shortcut: "",
+        keywords: "load custom position setup",
+    },
+    CommandEntry {
+        id: CommandId::CopyFen,
+        title: "Copy Current FEN",
+        subtitle: "Copy active board FEN to clipboard",
+        shortcut: "",
+        keywords: "clipboard share export",
+    },
+    CommandEntry {
+        id: CommandId::ImportPgn,
+        title: "Import PGN File…",
+        subtitle: "Import games into the selected database",
+        shortcut: "",
+        keywords: "load file database games",
+    },
+    CommandEntry {
+        id: CommandId::ExportPgn,
+        title: "Export Study PGN…",
+        subtitle: "Save the active game, variations, and notes as PGN",
+        shortcut: "",
+        keywords: "save write file share",
+    },
+    CommandEntry {
+        id: CommandId::SaveLineToRepertoire,
+        title: "Save Line to Repertoire…",
+        subtitle: "Store the current path as a repertoire chapter",
+        shortcut: "",
+        keywords: "chapter opening bookmark",
+    },
+    CommandEntry {
+        id: CommandId::ReviewCurrentGame,
+        title: "Review Current Game with Engine",
+        subtitle: "Run full-game evaluation and Key Moments analysis",
+        shortcut: "",
+        keywords: "stockfish accuracy grades blunders",
+    },
+    CommandEntry {
+        id: CommandId::StudyTabMoves,
+        title: "Study: Moves Tab",
+        subtitle: "Show variation-aware notation and position note",
+        shortcut: "",
+        keywords: "notation comments pgn",
+    },
+    CommandEntry {
+        id: CommandId::StudyTabExplorer,
+        title: "Study: Explorer Tab",
+        subtitle: "Search matching database continuations and games",
+        shortcut: "",
+        keywords: "opening book masters tree",
+    },
+    CommandEntry {
+        id: CommandId::StudyTabEngine,
+        title: "Study: Engine Tab",
+        subtitle: "Inspect MultiPV lines and play from this position",
+        shortcut: "",
+        keywords: "stockfish pv lines play",
+    },
+    CommandEntry {
+        id: CommandId::StudyTabReview,
+        title: "Study: Review Tab",
+        subtitle: "Inspect evaluation graph and Key Moments",
+        shortcut: "",
+        keywords: "chart graph blunders summary",
+    },
+    CommandEntry {
+        id: CommandId::OpenSettings,
+        title: "Open Preferences",
+        subtitle: "Engine, audio/Whisper, accounts, board appearance",
+        shortcut: "Ctrl+,",
+        keywords: "settings config theme pieces",
+    },
+    CommandEntry {
+        id: CommandId::ShowShortcuts,
+        title: "Keyboard Shortcuts",
+        subtitle: "View all navigation and board keybindings",
+        shortcut: "?",
+        keywords: "help keys bindings hotkeys",
+    },
+];
+
+fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
+    let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let h: Vec<char> = haystack.chars().flat_map(char::to_lowercase).collect();
+    let h_str: String = h.iter().collect();
+    let q_str: String = q.iter().collect();
+    if h_str == q_str {
+        return Some(2_000);
+    }
+    if h_str.starts_with(&q_str) {
+        return Some(1_200 - (h.len() as i32));
+    }
+    if let Some(pos) = h_str.find(&q_str) {
+        let boundary = pos == 0 || !h[pos - 1].is_alphanumeric();
+        return Some(if boundary { 850 } else { 600 } - pos as i32);
+    }
+    let mut qi = 0usize;
+    let mut score = 0i32;
+    let mut streak = 0i32;
+    for (hi, &ch) in h.iter().enumerate() {
+        if ch == q[qi] {
+            let boundary = hi == 0 || !h[hi - 1].is_alphanumeric();
+            score += 20 + streak * 15 + if boundary { 30 } else { 0 };
+            streak += 1;
+            qi += 1;
+            if qi == q.len() {
+                return Some(score - (h.len() as i32) / 4);
+            }
+        } else {
+            streak = 0;
+        }
+    }
+    None
+}
+
+/// Returns commands ordered by relevance to `query` (all commands in catalog
+/// order when `query` is blank).
+pub fn search_commands(query: &str) -> Vec<&'static CommandEntry> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return COMMANDS.iter().collect();
+    }
+    let terms: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut scored: Vec<(i32, usize, &'static CommandEntry)> = COMMANDS
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, cmd)| {
+            let mut total = 0i32;
+            for term in &terms {
+                let best = [
+                    fuzzy_score(term, cmd.title).map(|s| s * 3),
+                    fuzzy_score(term, cmd.keywords).map(|s| s * 2),
+                    fuzzy_score(term, cmd.subtitle),
+                ]
+                .into_iter()
+                .flatten()
+                .max()?;
+                total += best;
+            }
+            Some((total, idx, cmd))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, cmd)| cmd).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_query_returns_full_catalog_and_queries_rank_titles_first() {
+        assert_eq!(search_commands("").len(), COMMANDS.len());
+        let flip = search_commands("flip");
+        assert_eq!(flip[0].id, CommandId::FlipBoard);
+
+        let sf = search_commands("stockfish toggle");
+        assert_eq!(sf[0].id, CommandId::ToggleEngine);
+
+        let fen = search_commands("fen");
+        assert!(fen.iter().any(|c| c.id == CommandId::SetFen));
+        assert!(fen.iter().any(|c| c.id == CommandId::CopyFen));
+
+        assert!(search_commands("zzzznotacommand").is_empty());
+    }
+}

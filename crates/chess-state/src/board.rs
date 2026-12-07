@@ -1,0 +1,581 @@
+//! Board coordinates, FEN piece decoding, hit-testing, drag state, arrows,
+//! promotion prompts, and single-Tab-stop roving keyboard focus.
+
+use chess_core::chess::LegalMove;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PieceColor {
+    White,
+    Black,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PieceRole {
+    Pawn,
+    Knight,
+    Bishop,
+    Rook,
+    Queen,
+    King,
+}
+
+impl PieceRole {
+    pub const PROMOTIONS: [Self; 4] = [Self::Queen, Self::Rook, Self::Bishop, Self::Knight];
+
+    pub fn uci_suffix(self) -> char {
+        match self {
+            Self::Queen => 'q',
+            Self::Rook => 'r',
+            Self::Bishop => 'b',
+            Self::Knight => 'n',
+            Self::Pawn => 'p',
+            Self::King => 'k',
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Piece {
+    pub color: PieceColor,
+    pub role: PieceRole,
+}
+
+impl Piece {
+    pub fn asset_code(self) -> &'static str {
+        match (self.color, self.role) {
+            (PieceColor::White, PieceRole::Pawn) => "wP",
+            (PieceColor::White, PieceRole::Knight) => "wN",
+            (PieceColor::White, PieceRole::Bishop) => "wB",
+            (PieceColor::White, PieceRole::Rook) => "wR",
+            (PieceColor::White, PieceRole::Queen) => "wQ",
+            (PieceColor::White, PieceRole::King) => "wK",
+            (PieceColor::Black, PieceRole::Pawn) => "bP",
+            (PieceColor::Black, PieceRole::Knight) => "bN",
+            (PieceColor::Black, PieceRole::Bishop) => "bB",
+            (PieceColor::Black, PieceRole::Rook) => "bR",
+            (PieceColor::Black, PieceRole::Queen) => "bQ",
+            (PieceColor::Black, PieceRole::King) => "bK",
+        }
+    }
+
+    pub fn from_fen_char(ch: char) -> Option<Self> {
+        let color = if ch.is_ascii_uppercase() {
+            PieceColor::White
+        } else {
+            PieceColor::Black
+        };
+        let role = match ch.to_ascii_lowercase() {
+            'p' => PieceRole::Pawn,
+            'n' => PieceRole::Knight,
+            'b' => PieceRole::Bishop,
+            'r' => PieceRole::Rook,
+            'q' => PieceRole::Queen,
+            'k' => PieceRole::King,
+            _ => return None,
+        };
+        Some(Self { color, role })
+    }
+}
+
+/// Zero-based chess square (`rank * 8 + file`, where `a1 = 0`, `h8 = 63`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Square(u8);
+
+impl Square {
+    pub const E2: Self = Self(12);
+
+    pub fn from_coords(file: u8, rank: u8) -> Option<Self> {
+        if file < 8 && rank < 8 {
+            Some(Self(rank * 8 + file))
+        } else {
+            None
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Option<Self> {
+        if idx < 64 {
+            Some(Self(idx as u8))
+        } else {
+            None
+        }
+    }
+
+    pub fn index(self) -> usize {
+        usize::from(self.0)
+    }
+
+    pub fn file(self) -> u8 {
+        self.0 % 8
+    }
+
+    pub fn rank(self) -> u8 {
+        self.0 / 8
+    }
+
+    pub fn is_light(self) -> bool {
+        (self.file() + self.rank()) % 2 == 1
+    }
+
+    pub fn file_char(self) -> char {
+        (b'a' + self.file()) as char
+    }
+
+    pub fn rank_char(self) -> char {
+        (b'1' + self.rank()) as char
+    }
+
+    pub fn from_algebraic(s: &str) -> Option<Self> {
+        let b = s.as_bytes();
+        if b.len() != 2 || !(b'a'..=b'h').contains(&b[0]) || !(b'1'..=b'8').contains(&b[1]) {
+            return None;
+        }
+        Self::from_coords(b[0] - b'a', b[1] - b'1')
+    }
+
+    pub fn to_algebraic(self) -> String {
+        format!("{}{}", self.file_char(), self.rank_char())
+    }
+}
+
+/// Parses the piece placement field of a FEN string into 64 squares (`a1 = 0`).
+pub fn parse_fen_pieces(fen: &str) -> [Option<Piece>; 64] {
+    let mut board = [None; 64];
+    let Some(placement) = fen.split_whitespace().next() else {
+        return board;
+    };
+    for (rank_from_top, row) in placement.split('/').enumerate() {
+        if rank_from_top >= 8 {
+            break;
+        }
+        let rank = 7 - rank_from_top;
+        let mut file = 0usize;
+        for ch in row.chars() {
+            if let Some(empty) = ch.to_digit(10) {
+                file += empty as usize;
+            } else if let Some(piece) = Piece::from_fen_char(ch) {
+                if file < 8 {
+                    board[rank * 8 + file] = Some(piece);
+                }
+                file += 1;
+            }
+        }
+    }
+    board
+}
+
+pub fn parse_uci_squares(uci: &str) -> Option<(Square, Square)> {
+    if uci.len() < 4 {
+        return None;
+    }
+    Some((
+        Square::from_algebraic(&uci[0..2])?,
+        Square::from_algebraic(&uci[2..4])?,
+    ))
+}
+
+pub fn king_square(pieces: &[Option<Piece>; 64], color: PieceColor) -> Option<Square> {
+    pieces.iter().enumerate().find_map(|(idx, slot)| {
+        (*slot
+            == Some(Piece {
+                color,
+                role: PieceRole::King,
+            }))
+        .then_some(Square(idx as u8))
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Orientation {
+    #[default]
+    White,
+    Black,
+}
+
+impl Orientation {
+    pub fn flip(self) -> Self {
+        match self {
+            Self::White => Self::Black,
+            Self::Black => Self::White,
+        }
+    }
+
+    /// Maps a board square to visual `(col, row)` where `(0, 0)` is top-left.
+    pub fn square_to_grid(self, sq: Square) -> (u8, u8) {
+        match self {
+            Self::White => (sq.file(), 7 - sq.rank()),
+            Self::Black => (7 - sq.file(), sq.rank()),
+        }
+    }
+
+    /// Maps visual `(col, row)` (`0..8`, top-left origin) to a board square.
+    pub fn grid_to_square(self, col: u8, row: u8) -> Option<Square> {
+        if col >= 8 || row >= 8 {
+            return None;
+        }
+        match self {
+            Self::White => Square::from_coords(col, 7 - row),
+            Self::Black => Square::from_coords(7 - col, row),
+        }
+    }
+}
+
+/// Square board viewport rectangle inside a widget allocation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoardGeometry {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub size: f64,
+    pub square_size: f64,
+}
+
+impl BoardGeometry {
+    pub fn fit(width: f64, height: f64, margin: f64) -> Self {
+        let usable_w = (width - margin * 2.0).max(0.0);
+        let usable_h = (height - margin * 2.0).max(0.0);
+        let size = usable_w.min(usable_h);
+        let origin_x = ((width - size) * 0.5).floor();
+        let origin_y = ((height - size) * 0.5).floor();
+        Self {
+            origin_x,
+            origin_y,
+            size,
+            square_size: size / 8.0,
+        }
+    }
+
+    pub fn point_to_square(self, x: f64, y: f64, orientation: Orientation) -> Option<Square> {
+        if self.square_size <= 0.0 {
+            return None;
+        }
+        let rel_x = x - self.origin_x;
+        let rel_y = y - self.origin_y;
+        if rel_x < 0.0 || rel_y < 0.0 || rel_x >= self.size || rel_y >= self.size {
+            return None;
+        }
+        let col = (rel_x / self.square_size).floor().clamp(0.0, 7.0) as u8;
+        let row = (rel_y / self.square_size).floor().clamp(0.0, 7.0) as u8;
+        orientation.grid_to_square(col, row)
+    }
+
+    pub fn square_rect(self, sq: Square, orientation: Orientation) -> (f64, f64, f64) {
+        let (col, row) = orientation.square_to_grid(sq);
+        (
+            self.origin_x + f64::from(col) * self.square_size,
+            self.origin_y + f64::from(row) * self.square_size,
+            self.square_size,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arrow {
+    pub from: Square,
+    pub to: Square,
+    pub secondary: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragState {
+    pub from: Square,
+    pub piece: Piece,
+    pub pointer_x: f64,
+    pub pointer_y: f64,
+    pub moved: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoardAction {
+    None,
+    PlayMove(String),
+    PromptPromotion { from: Square, to: Square },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoardInteraction {
+    pub selected: Option<Square>,
+    pub cursor: Square,
+    pub keyboard_focus: bool,
+    pub dragging: Option<DragState>,
+    pub pending_promotion: Option<(Square, Square)>,
+    pub last_move: Option<(Square, Square)>,
+    pub highlights: Vec<Square>,
+    pub arrows: Vec<Arrow>,
+    pub right_drag_start: Option<Square>,
+}
+
+impl Default for BoardInteraction {
+    fn default() -> Self {
+        Self {
+            selected: None,
+            cursor: Square::E2,
+            keyboard_focus: false,
+            dragging: None,
+            pending_promotion: None,
+            last_move: None,
+            highlights: Vec::new(),
+            arrows: Vec::new(),
+            right_drag_start: None,
+        }
+    }
+}
+
+impl BoardInteraction {
+    pub fn reset_for_position(&mut self, last_move_uci: Option<&str>) {
+        self.selected = None;
+        self.dragging = None;
+        self.pending_promotion = None;
+        self.highlights.clear();
+        self.arrows.clear();
+        self.right_drag_start = None;
+        self.last_move = last_move_uci.and_then(parse_uci_squares);
+    }
+
+    pub fn legal_targets_from(&self, from: Square, legal_moves: &[LegalMove]) -> Vec<Square> {
+        let prefix = from.to_algebraic();
+        let mut out = Vec::new();
+        for m in legal_moves {
+            if m.uci.starts_with(&prefix)
+                && let Some((_, to)) = parse_uci_squares(&m.uci)
+                && !out.contains(&to)
+            {
+                out.push(to);
+            }
+        }
+        out
+    }
+
+    fn resolve_move(from: Square, to: Square, legal_moves: &[LegalMove]) -> BoardAction {
+        let prefix = format!("{}{}", from.to_algebraic(), to.to_algebraic());
+        let matches: Vec<&LegalMove> = legal_moves
+            .iter()
+            .filter(|m| m.uci.starts_with(&prefix))
+            .collect();
+        match matches.len() {
+            0 => BoardAction::None,
+            1 => BoardAction::PlayMove(matches[0].uci.clone()),
+            _ => BoardAction::PromptPromotion { from, to },
+        }
+    }
+
+    /// Handles a left click (or keyboard activation) on `sq`.
+    pub fn select_or_move(&mut self, sq: Square, legal_moves: &[LegalMove]) -> BoardAction {
+        self.highlights.clear();
+        self.arrows.clear();
+        self.pending_promotion = None;
+        self.cursor = sq;
+
+        if let Some(from) = self.selected {
+            if from == sq {
+                self.selected = None;
+                return BoardAction::None;
+            }
+            match Self::resolve_move(from, sq, legal_moves) {
+                BoardAction::PlayMove(uci) => {
+                    self.selected = None;
+                    return BoardAction::PlayMove(uci);
+                }
+                BoardAction::PromptPromotion { from, to } => {
+                    self.pending_promotion = Some((from, to));
+                    return BoardAction::PromptPromotion { from, to };
+                }
+                BoardAction::None => {}
+            }
+        }
+
+        if !self.legal_targets_from(sq, legal_moves).is_empty() {
+            self.selected = Some(sq);
+        } else {
+            self.selected = None;
+        }
+        BoardAction::None
+    }
+
+    /// Completes a drag-and-drop release on `target`.
+    pub fn finish_drag(
+        &mut self,
+        target: Option<Square>,
+        legal_moves: &[LegalMove],
+    ) -> BoardAction {
+        let Some(drag) = self.dragging.take() else {
+            return BoardAction::None;
+        };
+        if !drag.moved {
+            return self.select_or_move(drag.from, legal_moves);
+        }
+        let Some(to) = target else {
+            self.selected = None;
+            return BoardAction::None;
+        };
+        if to == drag.from {
+            self.selected = Some(drag.from);
+            return BoardAction::None;
+        }
+        match Self::resolve_move(drag.from, to, legal_moves) {
+            BoardAction::PlayMove(uci) => {
+                self.selected = None;
+                BoardAction::PlayMove(uci)
+            }
+            BoardAction::PromptPromotion { from, to } => {
+                self.selected = Some(from);
+                self.pending_promotion = Some((from, to));
+                BoardAction::PromptPromotion { from, to }
+            }
+            BoardAction::None => {
+                self.selected = None;
+                BoardAction::None
+            }
+        }
+    }
+
+    pub fn choose_promotion(&mut self, role: PieceRole) -> Option<String> {
+        let (from, to) = self.pending_promotion.take()?;
+        self.selected = None;
+        Some(format!(
+            "{}{}{}",
+            from.to_algebraic(),
+            to.to_algebraic(),
+            role.uci_suffix()
+        ))
+    }
+
+    pub fn finish_right_drag(&mut self, end: Square, secondary: bool) {
+        let Some(start) = self.right_drag_start.take() else {
+            return;
+        };
+        if start == end {
+            if let Some(pos) = self.highlights.iter().position(|&s| s == start) {
+                self.highlights.remove(pos);
+            } else {
+                self.highlights.push(start);
+            }
+        } else {
+            let arrow = Arrow {
+                from: start,
+                to: end,
+                secondary,
+            };
+            if let Some(pos) = self
+                .arrows
+                .iter()
+                .position(|a| a.from == start && a.to == end)
+            {
+                self.arrows.remove(pos);
+            } else {
+                self.arrows.push(arrow);
+            }
+        }
+    }
+
+    /// Moves the single-Tab-stop roving keyboard focus by visual `(dcol, drow)`.
+    pub fn move_cursor(&mut self, dcol: i8, drow: i8, orientation: Orientation) {
+        let (col, row) = orientation.square_to_grid(self.cursor);
+        let next_col = (i16::from(col) + i16::from(dcol)).clamp(0, 7) as u8;
+        let next_row = (i16::from(row) + i16::from(drow)).clamp(0, 7) as u8;
+        if let Some(sq) = orientation.grid_to_square(next_col, next_row) {
+            self.cursor = sq;
+        }
+    }
+
+    /// Dismisses one active transient UI layer per `Escape` press.
+    pub fn escape_layer(&mut self) -> bool {
+        if self.pending_promotion.take().is_some() {
+            return true;
+        }
+        if self.dragging.take().is_some() {
+            return true;
+        }
+        if self.selected.take().is_some() {
+            return true;
+        }
+        if !self.highlights.is_empty() || !self.arrows.is_empty() {
+            self.highlights.clear();
+            self.arrows.clear();
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chess_core::chess;
+
+    #[test]
+    fn orientation_and_geometry_round_trip_all_64_squares() {
+        let geo = BoardGeometry::fit(500.0, 440.0, 20.0);
+        assert_eq!(geo.size, 400.0);
+        assert_eq!(geo.square_size, 50.0);
+        for orient in [Orientation::White, Orientation::Black] {
+            for idx in 0..64 {
+                let sq = Square::from_index(idx).unwrap();
+                let (x, y, s) = geo.square_rect(sq, orient);
+                let hit = geo.point_to_square(x + s * 0.5, y + s * 0.5, orient);
+                assert_eq!(hit, Some(sq));
+            }
+        }
+        assert_eq!(geo.point_to_square(0.0, 0.0, Orientation::White), None);
+    }
+
+    #[test]
+    fn click_to_move_promotion_and_layered_escape() {
+        let promo_fen = "7k/P7/8/8/8/8/8/K7 w - - 0 1";
+        let state = chess::board_state(promo_fen).unwrap();
+        let mut bi = BoardInteraction::default();
+        let a7 = Square::from_algebraic("a7").unwrap();
+        let a8 = Square::from_algebraic("a8").unwrap();
+        assert_eq!(bi.select_or_move(a7, &state.legal_moves), BoardAction::None);
+        assert_eq!(bi.selected, Some(a7));
+        assert_eq!(
+            bi.select_or_move(a8, &state.legal_moves),
+            BoardAction::PromptPromotion { from: a7, to: a8 }
+        );
+        // Escape dismisses promotion first, keeping selection intact.
+        assert!(bi.escape_layer());
+        assert!(bi.pending_promotion.is_none());
+        assert_eq!(bi.selected, Some(a7));
+        // Second escape clears selection.
+        assert!(bi.escape_layer());
+        assert!(bi.selected.is_none());
+        assert!(!bi.escape_layer());
+
+        // Choosing queen produces canonical a7a8q.
+        bi.select_or_move(a7, &state.legal_moves);
+        bi.select_or_move(a8, &state.legal_moves);
+        assert_eq!(bi.choose_promotion(PieceRole::Queen), Some("a7a8q".into()));
+    }
+
+    #[test]
+    fn roving_keyboard_cursor_respects_flipped_orientation() {
+        let mut bi = BoardInteraction {
+            cursor: Square::from_algebraic("e4").unwrap(),
+            ..Default::default()
+        };
+        bi.move_cursor(0, -1, Orientation::White); // Up = toward rank 8
+        assert_eq!(bi.cursor.to_algebraic(), "e5");
+        bi.move_cursor(0, -1, Orientation::Black); // Up when flipped = toward rank 1
+        assert_eq!(bi.cursor.to_algebraic(), "e4");
+    }
+
+    #[test]
+    fn right_click_toggles_highlights_and_arrows() {
+        let mut bi = BoardInteraction::default();
+        let e4 = Square::from_algebraic("e4").unwrap();
+        let d5 = Square::from_algebraic("d5").unwrap();
+        bi.right_drag_start = Some(e4);
+        bi.finish_right_drag(e4, false);
+        assert_eq!(bi.highlights, vec![e4]);
+        bi.right_drag_start = Some(e4);
+        bi.finish_right_drag(e4, false);
+        assert!(bi.highlights.is_empty());
+
+        bi.right_drag_start = Some(e4);
+        bi.finish_right_drag(d5, true);
+        assert_eq!(bi.arrows.len(), 1);
+        assert!(bi.arrows[0].secondary);
+        bi.right_drag_start = Some(e4);
+        bi.finish_right_drag(d5, false);
+        assert!(bi.arrows.is_empty());
+    }
+}
