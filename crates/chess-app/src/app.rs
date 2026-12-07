@@ -4160,8 +4160,38 @@ fn handle_repertoire_action(rt: &Rc<RefCell<AppRuntime>>, action: RepertoireActi
                     {
                         r.repertoire.apply_progress_update(updated);
                     }
+                    let (expected_cursor, is_final) = r
+                        .repertoire
+                        .drill
+                        .as_ref()
+                        .map(|d| (d.cursor, d.cursor + 1 >= d.prompts.len()))
+                        .unwrap_or((0, true));
                     r.repertoire.refresh_board();
                     r.sync_repertoire();
+                    drop(r);
+                    let rt_adv = Rc::clone(rt);
+                    let delay = Duration::from_millis(if is_final { 260 } else { 180 });
+                    glib::timeout_add_local_once(delay, move || {
+                        let Ok(mut r) = rt_adv.try_borrow_mut() else {
+                            return;
+                        };
+                        let opp_reply = match r.repertoire.drill.as_mut() {
+                            Some(d)
+                                if d.chapter_id == chapter_id
+                                    && d.revision == revision
+                                    && d.cursor == expected_cursor
+                                    && d.answered_current =>
+                            {
+                                d.advance_keeping_feedback()
+                            }
+                            _ => return,
+                        };
+                        if let Some(opp_is_capture) = opp_reply {
+                            r.play_move_sound(opp_is_capture);
+                        }
+                        r.repertoire.refresh_board();
+                        r.sync_repertoire();
+                    });
                 }
                 DrillStepOutcome::Wrong {
                     chapter_id,
@@ -4213,14 +4243,6 @@ fn handle_repertoire_action(rt: &Rc<RefCell<AppRuntime>>, action: RepertoireActi
                 )
             {
                 r.repertoire.apply_progress_update(updated);
-            }
-            r.repertoire.refresh_board();
-            r.sync_repertoire();
-        }
-        RepertoireAction::DrillNext => {
-            let mut r = rt.borrow_mut();
-            if let Some(ref mut d) = r.repertoire.drill {
-                d.advance();
             }
             r.repertoire.refresh_board();
             r.sync_repertoire();

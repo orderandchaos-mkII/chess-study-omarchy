@@ -43,7 +43,6 @@ pub enum RepertoireAction {
     DrillMove(String),
     DrillHint,
     DrillReveal,
-    DrillNext,
 }
 
 type ActionCallback = Rc<dyn Fn(RepertoireAction)>;
@@ -94,7 +93,6 @@ pub struct RepertoireView {
     drill_feedback_comment: gtk::Label,
     drill_hint_btn: gtk::Button,
     drill_reveal_btn: gtk::Button,
-    drill_next_btn: gtk::Button,
     drill_restart_btn: gtk::Button,
 
     last_board_key: RefCell<(Option<i64>, usize, usize, String, bool)>,
@@ -514,16 +512,6 @@ impl RepertoireView {
             let cb = Rc::clone(&on_action);
             drill_reveal_btn.connect_clicked(move |_| cb(RepertoireAction::DrillReveal));
         }
-        let drill_next_btn = gtk::Button::builder()
-            .label("Next move →")
-            .css_classes(["suggested-action"])
-            .hexpand(true)
-            .visible(false)
-            .build();
-        {
-            let cb = Rc::clone(&on_action);
-            drill_next_btn.connect_clicked(move |_| cb(RepertoireAction::DrillNext));
-        }
         let drill_restart_btn = gtk::Button::builder()
             .label("Practise again")
             .css_classes(["suggested-action"])
@@ -537,7 +525,6 @@ impl RepertoireView {
         }
         drill_btns.append(&drill_hint_btn);
         drill_btns.append(&drill_reveal_btn);
-        drill_btns.append(&drill_next_btn);
         drill_btns.append(&drill_restart_btn);
 
         drill_box.append(&drill_progress_lbl);
@@ -593,7 +580,6 @@ impl RepertoireView {
             drill_feedback_comment,
             drill_hint_btn,
             drill_reveal_btn,
-            drill_next_btn,
             drill_restart_btn,
             last_board_key: RefCell::new((None, 0, 0, String::new(), false)),
             last_moves_key: RefCell::new((None, 0, 0)),
@@ -807,7 +793,7 @@ impl RepertoireView {
             m.wood_grain = config.wood_grain;
             m.coords = config.coords;
             m.show_eval_bar = false;
-            m.engine_arrow = None;
+            m.engine_arrow = st.drill.as_ref().and_then(|d| d.revealed_arrow());
             m.input_locked = input_locked;
         });
 
@@ -838,7 +824,12 @@ impl RepertoireView {
                 };
                 self.drill_prompt_lbl
                     .set_label(&format!("Your move · {turn_txt}"));
-                self.drill_sub_lbl.set_label(&p.line_title);
+                let sub = if p.incoming_san.is_empty() {
+                    p.line_title.clone()
+                } else {
+                    format!("{} · Opponent played {}", p.line_title, p.incoming_san)
+                };
+                self.drill_sub_lbl.set_label(&sub);
 
                 if let Some(ref fb) = d.feedback {
                     self.drill_feedback_box.set_visible(true);
@@ -862,15 +853,9 @@ impl RepertoireView {
                 }
 
                 self.drill_hint_btn
-                    .set_visible(!d.answered_current && !d.hint_shown);
-                self.drill_reveal_btn.set_visible(!d.answered_current);
-                self.drill_next_btn.set_visible(d.answered_current);
-                self.drill_next_btn
-                    .set_label(if d.cursor + 1 >= d.prompts.len() {
-                        "Finish drill"
-                    } else {
-                        "Next move →"
-                    });
+                    .set_visible(!d.answered_current && !d.hint_shown && !d.revealed_current);
+                self.drill_reveal_btn
+                    .set_visible(!d.answered_current && !d.revealed_current);
                 self.drill_restart_btn.set_visible(false);
             } else {
                 self.drill_progress_bar.set_fraction(1.0);
@@ -885,7 +870,6 @@ impl RepertoireView {
                 self.drill_feedback_box.set_visible(false);
                 self.drill_hint_btn.set_visible(false);
                 self.drill_reveal_btn.set_visible(false);
-                self.drill_next_btn.set_visible(false);
                 self.drill_restart_btn.set_visible(true);
             }
         } else {

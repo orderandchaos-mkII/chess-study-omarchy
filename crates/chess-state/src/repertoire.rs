@@ -51,8 +51,10 @@ pub struct DrillPrompt {
     pub move_number: u32,
     pub side: String,
     pub last_move: Option<(Square, Square)>,
+    pub incoming_san: String,
     pub expected_ucis: Vec<String>,
     pub expected_sans: Vec<String>,
+    pub expected_after: Vec<(String, Option<(Square, Square)>)>,
     pub primary_child: usize,
     pub comment: String,
     pub after_fen: String,
@@ -103,6 +105,8 @@ pub struct DrillSession {
     pub missed_current: bool,
     pub answered_current: bool,
     pub hint_shown: bool,
+    pub revealed_current: bool,
+    pub played_idx: Option<usize>,
     pub feedback: Option<DrillFeedback>,
     pub session_attempts: usize,
     pub session_correct: usize,
@@ -121,26 +125,37 @@ impl DrillSession {
     pub fn active_fen(&self) -> &str {
         if let Some(p) = self.current() {
             if self.showing_after {
-                &p.after_fen
+                self.played_idx
+                    .and_then(|i| p.expected_after.get(i))
+                    .map(|(f, _)| f.as_str())
+                    .unwrap_or(&p.after_fen)
             } else {
                 &p.fen
             }
+        } else if let Some(last) = self.prompts.last() {
+            &last.after_fen
         } else {
             START_FEN
         }
     }
 
     pub fn active_last_move(&self) -> Option<(Square, Square)> {
-        let p = self.current()?;
-        if self.showing_after {
-            p.after_last_move
+        if let Some(p) = self.current() {
+            if self.showing_after {
+                self.played_idx
+                    .and_then(|i| p.expected_after.get(i))
+                    .map(|(_, lm)| *lm)
+                    .unwrap_or(p.after_last_move)
+            } else {
+                p.last_move
+            }
         } else {
-            p.last_move
+            self.prompts.last().and_then(|last| last.after_last_move)
         }
     }
 
     pub fn hint_square(&self) -> Option<Square> {
-        if !self.hint_shown || self.answered_current {
+        if !self.hint_shown || self.answered_current || self.revealed_current {
             return None;
         }
         let p = self.current()?;
@@ -148,6 +163,14 @@ impl DrillSession {
             .first()
             .and_then(|u| parse_uci_squares(u))
             .map(|(from, _)| from)
+    }
+
+    pub fn revealed_arrow(&self) -> Option<(Square, Square)> {
+        if !self.revealed_current || self.answered_current {
+            return None;
+        }
+        let p = self.current()?;
+        p.expected_ucis.first().and_then(|u| parse_uci_squares(u))
     }
 
     pub fn submit_move(&mut self, uci: &str) -> DrillStepOutcome {
@@ -166,6 +189,8 @@ impl DrillSession {
                 .unwrap_or_else(|| clean.clone());
             let first_try = !self.missed_current;
             self.answered_current = true;
+            self.revealed_current = false;
+            self.played_idx = Some(idx);
             self.showing_after = true;
             if first_try {
                 self.session_attempts += 1;
@@ -225,13 +250,13 @@ impl DrillSession {
 
     pub fn reveal(&mut self) -> Option<(i64, String, u64, u64, bool)> {
         let p = self.prompts.get(self.cursor).cloned()?;
-        if self.answered_current {
+        if self.answered_current || self.revealed_current {
             return None;
         }
         let first_miss = !self.missed_current;
         self.missed_current = true;
-        self.answered_current = true;
-        self.showing_after = true;
+        self.hint_shown = true;
+        self.revealed_current = true;
         if first_miss {
             self.session_attempts += 1;
         }
@@ -240,7 +265,7 @@ impl DrillSession {
             correct: false,
             revealed: true,
             headline: format!("Repertoire move: {answer}"),
-            detail: "Marked as missed so it returns in your next due session.".into(),
+            detail: "Play it on the board to continue (marked for review).".into(),
             comment: p.comment.clone(),
         });
         Some((
@@ -253,14 +278,27 @@ impl DrillSession {
     }
 
     pub fn advance(&mut self) {
+        self.advance_keeping_feedback();
+        self.feedback = None;
+    }
+
+    /// Advances immediately to the next prompt while keeping the last feedback card
+    /// visible (so confirmation and any PGN comment remain readable without a
+    /// blocking "Next move" button). Returns `Some(is_capture)` when the next prompt
+    /// enters via an opponent repertoire move.
+    pub fn advance_keeping_feedback(&mut self) -> Option<bool> {
         if self.cursor < self.prompts.len() {
             self.cursor += 1;
         }
         self.missed_current = false;
         self.answered_current = false;
         self.hint_shown = false;
+        self.revealed_current = false;
+        self.played_idx = None;
         self.showing_after = false;
-        self.feedback = None;
+        self.current()
+            .filter(|p| !p.incoming_san.is_empty())
+            .map(|p| p.incoming_san.contains('x'))
     }
 }
 
@@ -540,6 +578,8 @@ impl RepertoireState {
             missed_current: false,
             answered_current: false,
             hint_shown: false,
+            revealed_current: false,
+            played_idx: None,
             feedback: None,
             session_attempts: 0,
             session_correct: 0,
@@ -656,12 +696,14 @@ pub fn extract_drill_prompts(games: &[Game], side: &str) -> Vec<DrillPrompt> {
             if turn_is_black == want_black && !valid_children.is_empty() {
                 let mut expected_ucis = Vec::new();
                 let mut expected_sans = Vec::new();
+                let mut expected_after = Vec::new();
                 for &cid in &valid_children {
                     let c = &game.nodes[cid];
                     let u = c.uci.to_ascii_lowercase();
                     if !expected_ucis.contains(&u) {
                         expected_ucis.push(u);
                         expected_sans.push(c.san.clone());
+                        expected_after.push((c.fen.clone(), parse_uci_squares(&c.uci)));
                     }
                 }
                 let primary_child = valid_children[0];
@@ -679,8 +721,10 @@ pub fn extract_drill_prompts(games: &[Game], side: &str) -> Vec<DrillPrompt> {
                         "white".into()
                     },
                     last_move: parse_uci_squares(&node.uci),
+                    incoming_san: node.san.clone(),
                     expected_ucis,
                     expected_sans,
+                    expected_after,
                     primary_child,
                     comment: primary.comment.clone(),
                     after_fen: primary.fen.clone(),
@@ -779,7 +823,7 @@ mod tests {
         ));
         assert!(st.drill.as_ref().unwrap().hint_square().is_some());
 
-        // Solving move completes prompt and allows advancing to 3. Bb5 / 3. Bc4 branch.
+        // Solving move completes prompt; auto-advancing preserves feedback & reports opponent reply.
         let ok = st.drill.as_mut().unwrap().submit_move("g1f3");
         assert!(matches!(
             ok,
@@ -788,16 +832,25 @@ mod tests {
                 ..
             }
         ));
-        st.drill.as_mut().unwrap().advance();
+        let opp_reply = st.drill.as_mut().unwrap().advance_keeping_feedback();
+        assert_eq!(opp_reply, Some(false)); // 2... Nc6
+        assert!(st.drill.as_ref().unwrap().feedback.is_some());
 
-        // Both variation choices (Bb5 and Bc4) are accepted!
+        // Reveal keeps the board playable with an arrow so no Next button is required.
+        let rev = st.drill.as_mut().unwrap().reveal();
+        assert!(matches!(rev, Some((1, _, 1, _, true))));
+        assert!(st.drill.as_ref().unwrap().revealed_arrow().is_some());
+        assert!(!st.drill.as_ref().unwrap().answered_current);
+
+        // Both variation choices (Bb5 and Bc4) are accepted, showing the played move's after-FEN.
         let alt = st.drill.as_mut().unwrap().submit_move("f1c4");
         assert!(matches!(
             alt,
             DrillStepOutcome::Correct {
-                first_try: true,
+                first_try: false,
                 ..
             }
         ));
+        assert!(st.drill.as_ref().unwrap().active_fen().contains("2B"));
     }
 }
