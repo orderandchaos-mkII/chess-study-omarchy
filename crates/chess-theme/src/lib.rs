@@ -9,7 +9,7 @@
 pub mod css;
 pub mod watch;
 
-pub use css::generate_gtk_css;
+pub use css::{generate_gtk_css, generate_gtk_css_modern};
 pub use watch::ThemeWatcher;
 
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,9 @@ impl Rgb {
             .or_else(|| s.strip_prefix("0x"))
             .or_else(|| s.strip_prefix("0X"))
             .unwrap_or(s);
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hex color '{input}'"));
+        }
         match hex.len() {
             6 => {
                 let r = u8::from_str_radix(&hex[0..2], 16)
@@ -68,7 +71,11 @@ impl Rgb {
     }
 
     pub fn to_rgba(self, alpha: f32) -> String {
-        let a = alpha.clamp(0.0, 1.0);
+        let a = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         format!("rgba({}, {}, {}, {:.3})", self.r, self.g, self.b, a)
     }
 
@@ -114,6 +121,24 @@ impl Rgb {
             g: blend(self.g, other.g),
             b: blend(self.b, other.b),
         }
+    }
+
+    /// Composites `self` over `backdrop` at `alpha` (`0.0..=1.0`).
+    pub fn over(self, backdrop: Self, alpha: f32) -> Self {
+        backdrop.mix(self, alpha)
+    }
+
+    /// Gently nudges `self` toward `target` until WCAG contrast against `backdrop`
+    /// reaches at least `min_ratio` (or stops after 16 steps).
+    pub fn ensure_contrast(self, backdrop: Self, target: Self, min_ratio: f64) -> Self {
+        let mut color = self;
+        for _ in 0..16 {
+            if color.contrast_ratio(backdrop) >= min_ratio {
+                break;
+            }
+            color = color.mix(target, 0.14);
+        }
+        color
     }
 }
 
@@ -261,6 +286,12 @@ impl OmarchyPalette {
     pub fn gtk_css(&self) -> String {
         css::generate_gtk_css(self)
     }
+
+    /// Generates modern CSS custom-property styling (`:root { --* }` / `var(--*)`)
+    /// for GTK 4.16+ / Libadwaita 1.6+ without deprecated `@define-color` rules.
+    pub fn gtk_css_modern(&self) -> String {
+        css::generate_gtk_css_modern(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,9 +384,14 @@ impl SemanticTokens {
         let surface_card = p.background.mix(p.foreground, 0.08);
         let surface_overlay = p.background.mix(p.foreground, 0.14);
         let text_primary = p.foreground;
-        let text_muted = p.foreground.mix(p.background, 0.34);
         let dark_ink = Rgb::new(0x11, 0x12, 0x17);
         let light_ink = Rgb::new(0xf8, 0xf9, 0xfc);
+        let ink_target = if p.is_light { dark_ink } else { light_ink };
+        let text_muted = p
+            .foreground
+            .mix(p.background, 0.34)
+            .ensure_contrast(surface_card, p.foreground, 4.5)
+            .ensure_contrast(surface_card, ink_target, 4.5);
         let accent_fg = if p.accent.contrast_ratio(dark_ink) >= p.accent.contrast_ratio(light_ink) {
             dark_ink
         } else {
@@ -434,11 +470,24 @@ fn derive_omarchy_board(p: &OmarchyPalette) -> BoardColors {
         }
     }
 
+    let dark_coord_ink = Rgb::new(0x14, 0x14, 0x18);
+    let light_coord_ink = Rgb::new(0xf6, 0xf6, 0xfa);
+    let pick_coord = |square: Rgb, counterpart: Rgb| {
+        let target_ink =
+            if dark_coord_ink.contrast_ratio(square) >= light_coord_ink.contrast_ratio(square) {
+                dark_coord_ink
+            } else {
+                light_coord_ink
+            };
+        counterpart
+            .mix(target_ink, 0.35)
+            .ensure_contrast(square, target_ink, 3.6)
+    };
     BoardColors {
         light_square: light,
         dark_square: dark,
-        coord_on_light: dark.mix(p.foreground, 0.2),
-        coord_on_dark: light.mix(p.background, 0.12),
+        coord_on_light: pick_coord(light, dark),
+        coord_on_dark: pick_coord(dark, light),
         last_move: p.yellow(),
         selected: p.accent,
         check: p.red(),
@@ -462,6 +511,49 @@ fn find_color(tables: &[&Table], keys: &[&str]) -> Result<Option<Rgb>, String> {
         }
     }
     Ok(None)
+}
+
+/// Like `find_color`, but resolves Alacritty symbolic strings (`CellForeground` /
+/// `CellBackground`) and skips non-hex optional values instead of discarding the
+/// entire theme file.
+fn find_optional_color(
+    tables: &[&Table],
+    keys: &[&str],
+    foreground: Rgb,
+    background: Rgb,
+) -> Option<Rgb> {
+    for table in tables {
+        for key in keys {
+            if let Some(raw) = table.get(*key).and_then(Value::as_str) {
+                let trimmed = raw.trim();
+                if trimmed.eq_ignore_ascii_case("CellForeground") {
+                    return Some(foreground);
+                }
+                if trimmed.eq_ignore_ascii_case("CellBackground") {
+                    return Some(background);
+                }
+                if let Ok(rgb) = Rgb::parse_hex(trimmed) {
+                    return Some(rgb);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_mode_hint(tables: &[&Table]) -> Option<bool> {
+    for table in tables {
+        for key in ["mode", "theme_type"] {
+            if let Some(raw) = table.get(key).and_then(Value::as_str) {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "light" => return Some(true),
+                    "dark" => return Some(false),
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
 }
 
 const ANSI_NAMES: [&str; 8] = [
@@ -489,10 +581,12 @@ pub fn parse_colors_toml(src: &str, light_hint: Option<bool>) -> Result<OmarchyP
         .or_else(|| root.get("bright").and_then(Value::as_table));
     let cursor_tbl = colors_tbl
         .and_then(|c| c.get("cursor"))
-        .and_then(Value::as_table);
+        .and_then(Value::as_table)
+        .or_else(|| root.get("cursor").and_then(Value::as_table));
     let selection_tbl = colors_tbl
         .and_then(|c| c.get("selection"))
-        .and_then(Value::as_table);
+        .and_then(Value::as_table)
+        .or_else(|| root.get("selection").and_then(Value::as_table));
 
     let mut base_tables: Vec<&Table> = vec![&root];
     if let Some(t) = colors_tbl {
@@ -504,7 +598,9 @@ pub fn parse_colors_toml(src: &str, light_hint: Option<bool>) -> Result<OmarchyP
 
     let bg = find_color(&base_tables, &["background", "bg"])?;
     let fg = find_color(&base_tables, &["foreground", "fg"])?;
-    let is_light = light_hint.unwrap_or_else(|| bg.map(|c| c.luminance() > 0.36).unwrap_or(false));
+    let is_light = light_hint
+        .or_else(|| find_mode_hint(&base_tables))
+        .unwrap_or_else(|| bg.map(|c| c.luminance() > 0.36).unwrap_or(false));
     let defaults = if is_light {
         OmarchyPalette::fallback_light()
     } else {
@@ -513,6 +609,24 @@ pub fn parse_colors_toml(src: &str, light_hint: Option<bool>) -> Result<OmarchyP
 
     let background = bg.unwrap_or(defaults.background);
     let foreground = fg.unwrap_or(defaults.foreground);
+    let dark_bg = find_optional_color(
+        &base_tables,
+        &["dark_background", "darker_background"],
+        foreground,
+        background,
+    );
+    let bright_fg = find_optional_color(
+        &base_tables,
+        &["bright_foreground", "light_foreground"],
+        foreground,
+        background,
+    );
+    let muted = find_optional_color(
+        &base_tables,
+        &["muted", "dark_foreground"],
+        foreground,
+        background,
+    );
 
     let mut ansi = defaults.ansi;
     for i in 0..8 {
@@ -525,8 +639,17 @@ pub fn parse_colors_toml(src: &str, light_hint: Option<bool>) -> Result<OmarchyP
         if let Some(t) = normal_tbl {
             normal_tables.push(t);
         }
-        if let Some(c) = find_color(&normal_tables, &[color_key.as_str(), name])? {
+        let parsed = if i == 5 {
+            find_color(&normal_tables, &[color_key.as_str(), name, "purple"])?
+        } else {
+            find_color(&normal_tables, &[color_key.as_str(), name])?
+        };
+        if let Some(c) = parsed {
             ansi[i] = c;
+        } else if i == 0 {
+            ansi[0] = dark_bg.unwrap_or(background);
+        } else if i == 7 {
+            ansi[7] = foreground;
         }
     }
     for i in 0..8 {
@@ -537,36 +660,67 @@ pub fn parse_colors_toml(src: &str, light_hint: Option<bool>) -> Result<OmarchyP
         if let Some(t) = colors_tbl {
             tables_with_prefix.push(t);
         }
-        let parsed = find_color(
-            &tables_with_prefix,
-            &[color_key.as_str(), bright_key.as_str()],
-        )?
-        .or(match bright_tbl {
-            Some(bt) => find_color(&[bt], &[name, color_key.as_str(), bright_key.as_str()])?,
-            None => None,
+        let direct = if i == 5 {
+            find_color(
+                &tables_with_prefix,
+                &[color_key.as_str(), bright_key.as_str(), "bright_purple"],
+            )?
+        } else {
+            find_color(
+                &tables_with_prefix,
+                &[color_key.as_str(), bright_key.as_str()],
+            )?
+        };
+        let parsed = match direct {
+            Some(c) => Some(c),
+            None => match bright_tbl {
+                Some(bt) if i == 5 => find_color(
+                    &[bt],
+                    &[name, "purple", color_key.as_str(), bright_key.as_str()],
+                )?,
+                Some(bt) => find_color(&[bt], &[name, color_key.as_str(), bright_key.as_str()])?,
+                None => None,
+            },
+        };
+        ansi[i + 8] = parsed.unwrap_or_else(|| match i {
+            0 => muted.unwrap_or_else(|| ansi[0].mix(foreground, 0.18)),
+            7 => bright_fg.unwrap_or_else(|| ansi[7].mix(foreground, 0.18)),
+            _ => ansi[i].mix(foreground, 0.18),
         });
-        ansi[i + 8] = parsed.unwrap_or_else(|| ansi[i].mix(foreground, 0.18));
     }
 
     let accent = find_color(&base_tables, &["accent", "primary"])?.unwrap_or(ansi[4]);
-    let cursor = find_color(&base_tables, &["cursor"])?
-        .or(match cursor_tbl {
-            Some(ct) => find_color(&[ct], &["cursor", "text"])?,
-            None => None,
+    let cursor = find_optional_color(&base_tables, &["cursor"], foreground, background)
+        .or_else(|| {
+            cursor_tbl
+                .and_then(|ct| find_optional_color(&[ct], &["cursor"], foreground, background))
         })
+        .or(bright_fg)
         .unwrap_or(foreground);
-    let selection_background = find_color(&base_tables, &["selection_background", "selection_bg"])?
-        .or(match selection_tbl {
-            Some(st) => find_color(&[st], &["background"])?,
-            None => None,
+    let selection_background = find_optional_color(
+        &base_tables,
+        &["selection_background", "selection_bg", "selection"],
+        foreground,
+        background,
+    )
+    .or_else(|| {
+        selection_tbl
+            .and_then(|st| find_optional_color(&[st], &["background"], foreground, background))
+    })
+    .unwrap_or_else(|| background.mix(accent, 0.30));
+    let selection_foreground = find_optional_color(
+        &base_tables,
+        &["selection_foreground", "selection_fg"],
+        foreground,
+        background,
+    )
+    .or_else(|| {
+        selection_tbl.and_then(|st| {
+            find_optional_color(&[st], &["text", "foreground"], foreground, background)
         })
-        .unwrap_or_else(|| background.mix(accent, 0.30));
-    let selection_foreground = find_color(&base_tables, &["selection_foreground", "selection_fg"])?
-        .or(match selection_tbl {
-            Some(st) => find_color(&[st], &["text", "foreground"])?,
-            None => None,
-        })
-        .unwrap_or(foreground);
+    })
+    .or(bright_fg)
+    .unwrap_or(foreground);
 
     Ok(OmarchyPalette {
         background,
@@ -602,37 +756,39 @@ pub fn load_from_dir(dir: &Path, source: ThemeSource) -> Result<OmarchyPalette, 
 
 /// Resolves the candidate Omarchy theme directories in priority order:
 /// 1. `$OMARCHY_THEME_DIR`
-/// 2. `$XDG_CONFIG_HOME/omarchy/current/theme` (or `~/.config/omarchy/current/theme`)
-/// 3. `$XDG_STATE_HOME/omarchy/current/theme` (or `~/.local/state/omarchy/current/theme`)
+/// 2. `$XDG_STATE_HOME/omarchy/current/theme` (or `~/.local/state/omarchy/current/theme` — current Omarchy)
+/// 3. `$XDG_CONFIG_HOME/omarchy/current/theme` (or `~/.config/omarchy/current/theme` — legacy Omarchy)
 pub fn candidate_theme_dirs() -> Vec<(PathBuf, ThemeSource)> {
-    let mut dirs_out = Vec::new();
+    let mut dirs_out: Vec<(PathBuf, ThemeSource)> = Vec::new();
+    let mut push_unique = |p: PathBuf, source: ThemeSource| {
+        if !dirs_out.iter().any(|(d, _)| d == &p) {
+            dirs_out.push((p, source));
+        }
+    };
     if let Some(override_dir) = std::env::var_os("OMARCHY_THEME_DIR") {
         let p = PathBuf::from(override_dir);
         if !p.as_os_str().is_empty() {
-            dirs_out.push((p.clone(), ThemeSource::EnvOverride(p.join("colors.toml"))));
+            push_unique(p.clone(), ThemeSource::EnvOverride(p.join("colors.toml")));
         }
+    }
+    if let Some(xdg_state) = std::env::var_os("XDG_STATE_HOME") {
+        let base = PathBuf::from(xdg_state);
+        if base.is_absolute() {
+            let p = base.join("omarchy/current/theme");
+            push_unique(p.clone(), ThemeSource::OmarchyState(p.join("colors.toml")));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let p = home.join(".local/state/omarchy/current/theme");
+        push_unique(p.clone(), ThemeSource::OmarchyState(p.join("colors.toml")));
     }
     if let Some(cfg) = dirs::config_dir() {
         let p = cfg.join("omarchy/current/theme");
-        dirs_out.push((p.clone(), ThemeSource::OmarchyConfig(p.join("colors.toml"))));
+        push_unique(p.clone(), ThemeSource::OmarchyConfig(p.join("colors.toml")));
     }
     if let Some(home) = dirs::home_dir() {
-        let dot_cfg = home.join(".config/omarchy/current/theme");
-        if !dirs_out.iter().any(|(d, _)| d == &dot_cfg) {
-            dirs_out.push((
-                dot_cfg.clone(),
-                ThemeSource::OmarchyConfig(dot_cfg.join("colors.toml")),
-            ));
-        }
-        let state = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| home.join(".local/state"))
-            .join("omarchy/current/theme");
-        dirs_out.push((
-            state.clone(),
-            ThemeSource::OmarchyState(state.join("colors.toml")),
-        ));
+        let p = home.join(".config/omarchy/current/theme");
+        push_unique(p.clone(), ThemeSource::OmarchyConfig(p.join("colors.toml")));
     }
     dirs_out
 }
@@ -836,5 +992,78 @@ color6 = "#179299"
         let olive = BoardPreset::Olive.colors(&p);
         assert_ne!(oak.dark_square, olive.dark_square);
         assert!(oak.light_square.contrast_ratio(oak.dark_square) > 1.5);
+    }
+
+    #[test]
+    fn rejects_multibyte_and_signed_hex_without_panicking() {
+        assert!(Rgb::parse_hex("#€").is_err());
+        assert!(Rgb::parse_hex("#ééé").is_err());
+        assert!(Rgb::parse_hex("+a+b+c").is_err());
+        assert!(Rgb::parse_hex("#+1+2+3").is_err());
+        let rgba = Rgb::new(10, 20, 30).to_rgba(f32::NAN);
+        assert!(rgba.starts_with("rgba(10, 20, 30,"));
+        assert!(!rgba.contains("NaN"));
+    }
+
+    #[test]
+    fn parses_modern_omarchy_schema_and_meets_contrast_targets() {
+        let raw = r##"
+            mode = "light"
+            background = "#fbf1c7"
+            dark_background = "#ebdbb2"
+            foreground = "#3c3836"
+            bright_foreground = "#282828"
+            accent = "#076678"
+            selection = "#d5c4a1"
+            muted = "#928374"
+            red = "#cc241d"
+            green = "#98971a"
+            yellow = "#d79921"
+            blue = "#458588"
+            purple = "#b16286"
+            cyan = "#689d6a"
+        "##;
+        let light = parse_colors_toml(raw, None).unwrap();
+        assert!(light.is_light);
+        assert_eq!(light.selection_background.to_hex(), "#d5c4a1");
+        let sem_l = light.semantic();
+        assert!(sem_l.text_muted.contrast_ratio(sem_l.surface_card) >= 4.4);
+        assert!(
+            sem_l
+                .board
+                .coord_on_light
+                .contrast_ratio(sem_l.board.light_square)
+                >= 3.3
+        );
+        assert!(
+            sem_l
+                .board
+                .coord_on_dark
+                .contrast_ratio(sem_l.board.dark_square)
+                >= 3.3
+        );
+
+        let dark = parse_colors_toml(TOKYO_NIGHT, None).unwrap();
+        let sem_d = dark.semantic();
+        assert!(sem_d.text_muted.contrast_ratio(sem_d.surface_card) >= 4.4);
+        assert!(
+            sem_d
+                .board
+                .coord_on_light
+                .contrast_ratio(sem_d.board.light_square)
+                >= 3.3
+        );
+        assert!(
+            sem_d
+                .board
+                .coord_on_dark
+                .contrast_ratio(sem_d.board.dark_square)
+                >= 3.3
+        );
+
+        let modern = dark.gtk_css_modern();
+        assert!(modern.contains(":root {"));
+        assert!(modern.contains("--chess-bg:"));
+        assert!(!modern.contains("@define-color"));
     }
 }

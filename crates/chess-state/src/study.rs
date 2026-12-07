@@ -201,6 +201,7 @@ impl StudyState {
             .map(String::as_str)
             .unwrap_or("")
             .trim();
+        let eco = if eco == "?" { "" } else { eco };
         let name = self
             .game
             .headers
@@ -208,6 +209,7 @@ impl StudyState {
             .map(String::as_str)
             .unwrap_or("")
             .trim();
+        let name = if name == "?" { "" } else { name };
         match (eco.is_empty(), name.is_empty()) {
             (false, false) => Some(format!("{eco} {name}")),
             (true, false) => Some(name.to_string()),
@@ -281,7 +283,12 @@ impl StudyState {
             .filter(|n| !n.uci.is_empty())
             .map(|n| n.uci.clone());
         self.interaction.reset_for_position(last_uci.as_deref());
+        self.engine_gen.bump();
+        self.eval_gen.bump();
+        self.explorer_gen.bump();
+        self.play_gen.bump();
         self.engine_result = None;
+        self.engine_state = EngineWorkerState::Idle;
         self.rail_eval = None;
     }
 
@@ -328,6 +335,7 @@ impl StudyState {
         let mut cur = self.current_node;
         let mut steps = 0usize;
         while let Some(&child) = self.game.nodes.get(cur).and_then(|n| n.children.first())
+            && child < self.game.nodes.len()
             && steps < self.game.nodes.len()
         {
             steps += 1;
@@ -346,7 +354,9 @@ impl StudyState {
         else {
             return false;
         };
-        let siblings = &self.game.nodes[parent].children;
+        let Some(siblings) = self.game.nodes.get(parent).map(|n| &n.children) else {
+            return false;
+        };
         if siblings.len() < 2 {
             return false;
         }
@@ -354,7 +364,7 @@ impl StudyState {
             return false;
         };
         let len = siblings.len() as isize;
-        let next_idx = (idx as isize + delta).rem_euclid(len) as usize;
+        let next_idx = ((idx as isize) + delta.rem_euclid(len)).rem_euclid(len) as usize;
         self.select_node(siblings[next_idx])
     }
 
@@ -409,6 +419,8 @@ impl StudyState {
         self.review_summary = None;
         self.personal_record = None;
         self.play_vs_engine = None;
+        self.back_link = None;
+        self.explorer_error = None;
         self.refresh_board();
         Ok(())
     }
@@ -431,6 +443,8 @@ impl StudyState {
         self.game_id = game_id;
         self.collection = collection;
         self.current_node = clamped;
+        self.personal_record = None;
+        self.explorer_error = None;
         self.play_vs_engine = None;
         self.back_link = back_link;
         if self.review_summary.is_some() {
@@ -479,6 +493,7 @@ impl StudyState {
                 self.explorer_error = None;
             }
             Err(err) => {
+                self.explorer_result = None;
                 self.explorer_error = Some(err);
             }
         }

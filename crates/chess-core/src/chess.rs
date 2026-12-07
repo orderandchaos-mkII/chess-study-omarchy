@@ -182,28 +182,29 @@ impl Game {
 
     pub fn add_move(&mut self, parent: usize, uci: &str) -> Result<usize, String> {
         let node = self.nodes.get(parent).ok_or("Unknown game position")?;
-        if let Some(existing) = node
-            .children
-            .iter()
-            .find(|id| self.nodes.get(**id).is_some_and(|child| child.uci == uci))
-        {
-            return Ok(*existing);
-        }
         let pos = position(&node.fen)?;
         let movement = uci
             .parse::<UciMove>()
             .map_err(|e| e.to_string())?
             .to_move(&pos)
             .map_err(|e| e.to_string())?;
+        let canonical = UciMove::from_standard(movement).to_string();
+        if let Some(existing) = node.children.iter().find(|id| {
+            self.nodes
+                .get(**id)
+                .is_some_and(|child| child.uci == canonical)
+        }) {
+            return Ok(*existing);
+        }
         let san = SanPlus::from_move(pos.clone(), movement).to_string();
-        let after = play(&node.fen, uci)?;
+        let after = play(&node.fen, &canonical)?;
         let mainline = node.mainline && node.children.is_empty();
         let id = self.nodes.len();
         self.nodes.push(Node {
             parent: Some(parent),
             children: vec![],
             fen: after.fen,
-            uci: uci.into(),
+            uci: canonical,
             san,
             comment: String::new(),
             starting_comment: String::new(),
@@ -245,58 +246,84 @@ impl Game {
             visited[0] = true;
             self.write_line(first, &mut visited, &mut text);
         }
-        text.push_str(headers.get("Result").map(String::as_str).unwrap_or("*"));
+        let termination = headers
+            .get("Result")
+            .map(String::as_str)
+            .filter(|r| matches!(*r, "1-0" | "0-1" | "1/2-1/2" | "*"))
+            .unwrap_or("*");
+        text.push_str(termination);
         text.push('\n');
         text
     }
 
-    fn write_line(&self, mut current: usize, visited: &mut [bool], out: &mut String) {
+    fn write_line(&self, start: usize, visited: &mut [bool], out: &mut String) {
+        enum Frame {
+            Node(usize),
+            OpenParen,
+            CloseParen,
+        }
         let safe_comment = |c: &str| c.replace('{', "(").replace('}', ")");
-        while current < self.nodes.len() && !visited[current] {
-            visited[current] = true;
-            let node = &self.nodes[current];
-            let Some(parent) = node.parent.and_then(|id| self.nodes.get(id)) else {
-                break;
-            };
-            let mut fields = parent.fen.split_whitespace();
-            let turn = fields.nth(1).unwrap_or("w");
-            let move_no = fields.nth(3).unwrap_or("1");
-            if !node.starting_comment.is_empty() {
-                out.push_str(&format!("{{{}}} ", safe_comment(&node.starting_comment)));
-            }
-            out.push_str(&format!(
-                "{move_no}{} {} ",
-                if turn == "w" { "." } else { "..." },
-                node.san
-            ));
-            for nag in &node.nags {
-                out.push_str(&format!("${nag} "));
-            }
-            if !node.comment.is_empty() {
-                out.push_str(&format!("{{{}}} ", safe_comment(&node.comment)));
-            }
-            if parent.children.first() == Some(&current) {
-                for &alternative in parent.children.iter().skip(1) {
-                    if alternative < self.nodes.len() && !visited[alternative] {
-                        out.push('(');
-                        self.write_line(alternative, visited, out);
-                        out.push_str(") ");
+        let mut stack = vec![Frame::Node(start)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::OpenParen => out.push('('),
+                Frame::CloseParen => out.push_str(") "),
+                Frame::Node(current) => {
+                    if current >= self.nodes.len() || visited[current] {
+                        continue;
+                    }
+                    visited[current] = true;
+                    let node = &self.nodes[current];
+                    let Some(parent) = node.parent.and_then(|id| self.nodes.get(id)) else {
+                        continue;
+                    };
+                    let mut fields = parent.fen.split_whitespace();
+                    let turn = fields.nth(1).unwrap_or("w");
+                    let move_no = fields.nth(3).unwrap_or("1");
+                    if !node.starting_comment.is_empty() {
+                        out.push_str(&format!("{{{}}} ", safe_comment(&node.starting_comment)));
+                    }
+                    out.push_str(&format!(
+                        "{move_no}{} {} ",
+                        if turn == "w" { "." } else { "..." },
+                        node.san
+                    ));
+                    for nag in &node.nags {
+                        out.push_str(&format!("${nag} "));
+                    }
+                    if !node.comment.is_empty() {
+                        out.push_str(&format!("{{{}}} ", safe_comment(&node.comment)));
+                    }
+                    // Push continuation first so sibling variations print before it (LIFO).
+                    if let Some(&next) = node.children.first() {
+                        stack.push(Frame::Node(next));
+                    }
+                    if parent.children.first() == Some(&current) {
+                        for &alternative in parent.children.iter().skip(1).rev() {
+                            if alternative < self.nodes.len() && !visited[alternative] {
+                                stack.push(Frame::CloseParen);
+                                stack.push(Frame::Node(alternative));
+                                stack.push(Frame::OpenParen);
+                            }
+                        }
                     }
                 }
-            }
-            match node.children.first().copied() {
-                Some(next) => current = next,
-                None => break,
             }
         }
     }
 }
 
+const MAX_PGN_TAGS: usize = 256;
+const MAX_PGN_TAG_BYTES: usize = 16 * 1024;
+const MAX_PGN_NODES: usize = 200_000;
+const MAX_PGN_VARIATION_DEPTH: usize = 256;
+const MAX_PGN_COMMENT_BYTES: usize = 256 * 1024;
+
 pub struct GameReader;
 pub struct ReadingGame {
     game: Game,
     cursor: usize,
-    stack: Vec<usize>,
+    stack: Vec<(usize, String)>,
     pending_comment: String,
     partial_comment: Vec<u8>,
     variation_start: bool,
@@ -315,6 +342,12 @@ impl Visitor for GameReader {
         name: &[u8],
         value: RawTag<'_>,
     ) -> ControlFlow<Self::Output> {
+        if tags.len() >= MAX_PGN_TAGS {
+            return ControlFlow::Break(Err("PGN game exceeds maximum tag count".into()));
+        }
+        if name.len() + value.as_bytes().len() > MAX_PGN_TAG_BYTES {
+            return ControlFlow::Break(Err("PGN tag exceeds maximum length".into()));
+        }
         let value = match value.decode_utf8() {
             Ok(v) => v.into_owned(),
             Err(e) => return ControlFlow::Break(Err(e.to_string())),
@@ -344,6 +377,9 @@ impl Visitor for GameReader {
         })
     }
     fn san(&mut self, reading: &mut Self::Movetext, san: SanPlus) -> ControlFlow<Self::Output> {
+        if reading.game.nodes.len() >= MAX_PGN_NODES {
+            return ControlFlow::Break(Err("PGN game exceeds maximum node count".into()));
+        }
         let parent = reading.cursor;
         let parent_node = &reading.game.nodes[parent];
         let mut pos = match position(&parent_node.fen) {
@@ -359,9 +395,17 @@ impl Visitor for GameReader {
             let black = fields[1] == "b";
             fields[1] = if black { "w" } else { "b" }.into();
             fields[3] = "-".into();
-            fields[4] = (fields[4].parse::<u32>().unwrap_or(0) + 1).to_string();
+            fields[4] = fields[4]
+                .parse::<u32>()
+                .unwrap_or(0)
+                .saturating_add(1)
+                .to_string();
             if black {
-                fields[5] = (fields[5].parse::<u32>().unwrap_or(1) + 1).to_string();
+                fields[5] = fields[5]
+                    .parse::<u32>()
+                    .unwrap_or(1)
+                    .saturating_add(1)
+                    .to_string();
             }
             ("0000".into(), fields.join(" "))
         } else {
@@ -392,7 +436,11 @@ impl Visitor for GameReader {
         ControlFlow::Continue(())
     }
     fn begin_variation(&mut self, reading: &mut Self::Movetext) -> ControlFlow<Self::Output, Skip> {
-        reading.stack.push(reading.cursor);
+        if reading.stack.len() >= MAX_PGN_VARIATION_DEPTH {
+            return ControlFlow::Break(Err("PGN variation nesting exceeds maximum depth".into()));
+        }
+        let saved_pending = std::mem::take(&mut reading.pending_comment);
+        reading.stack.push((reading.cursor, saved_pending));
         reading.cursor = match reading.game.nodes[reading.cursor].parent {
             Some(p) => p,
             None => return ControlFlow::Break(Err("Variation before a move".into())),
@@ -401,10 +449,12 @@ impl Visitor for GameReader {
         ControlFlow::Continue(Skip(false))
     }
     fn end_variation(&mut self, reading: &mut Self::Movetext) -> ControlFlow<Self::Output> {
-        reading.cursor = match reading.stack.pop() {
-            Some(p) => p,
+        let (cursor, saved_pending) = match reading.stack.pop() {
+            Some(entry) => entry,
             None => return ControlFlow::Break(Err("Unmatched variation end".into())),
         };
+        reading.cursor = cursor;
+        reading.pending_comment = saved_pending;
         reading.variation_start = false;
         ControlFlow::Continue(())
     }
@@ -421,6 +471,14 @@ impl Visitor for GameReader {
         reading: &mut Self::Movetext,
         comment: RawComment<'_>,
     ) -> ControlFlow<Self::Output> {
+        if reading
+            .partial_comment
+            .len()
+            .saturating_add(comment.as_bytes().len())
+            > MAX_PGN_COMMENT_BYTES
+        {
+            return ControlFlow::Break(Err("PGN comment exceeds maximum length".into()));
+        }
         reading
             .partial_comment
             .extend_from_slice(comment.as_bytes());
@@ -431,6 +489,14 @@ impl Visitor for GameReader {
         reading: &mut Self::Movetext,
         comment: RawComment<'_>,
     ) -> ControlFlow<Self::Output> {
+        if reading
+            .partial_comment
+            .len()
+            .saturating_add(comment.as_bytes().len())
+            > MAX_PGN_COMMENT_BYTES
+        {
+            return ControlFlow::Break(Err("PGN comment exceeds maximum length".into()));
+        }
         reading
             .partial_comment
             .extend_from_slice(comment.as_bytes());
@@ -441,6 +507,9 @@ impl Visitor for GameReader {
         } else {
             &mut reading.game.nodes[reading.cursor].comment
         };
+        if dest.len().saturating_add(text.len()).saturating_add(1) > MAX_PGN_COMMENT_BYTES {
+            return ControlFlow::Break(Err("PGN comment exceeds maximum length".into()));
+        }
         if !dest.is_empty() {
             dest.push(' ');
         }
@@ -524,5 +593,38 @@ mod tests {
         let exported = cyclic.to_pgn();
         assert!(exported.contains("{nested (brace)}"));
         assert!(cyclic.add_move(child, "e7e5").is_ok());
+    }
+    #[test]
+    fn iterative_pgn_export_and_canonical_uci_and_comment_isolation() {
+        // Canonical UCI deduplication (uppercase promotion / duplicate child).
+        let mut promo = Game::new("7k/P7/8/8/8/8/8/K7 w - - 0 1").unwrap();
+        let a = promo.add_move(0, "a7a8q").unwrap();
+        let b = promo.add_move(0, "a7a8Q").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(promo.nodes[a].uci, "a7a8q");
+
+        // Termination token is strictly whitelisted on export.
+        promo
+            .headers
+            .insert("Result".into(), "1-0\n[Injected \"x\"]".into());
+        assert!(promo.to_pgn().ends_with("*\n"));
+
+        // Variation comment must not leak onto the enclosing mainline move.
+        let pgn = b"1. e4 ({var lead} 1. d4 d5) e5 *";
+        let parsed = parse_games(&pgn[..]).unwrap().remove(0);
+        let main = parsed.mainline();
+        assert_eq!(parsed.nodes[main[2]].san, "e5");
+        assert!(parsed.nodes[main[2]].comment.is_empty());
+
+        // Deeply nested single-line export (1,000 plies) completes without stack overflow.
+        let mut deep = Game::new(START_FEN).unwrap();
+        let mut cur = 0;
+        let cycle = ["g1f3", "g8f6", "f3g1", "f6g8"];
+        for i in 0..1000 {
+            cur = deep.add_move(cur, cycle[i % cycle.len()]).unwrap();
+        }
+        let exported = deep.to_pgn();
+        assert!(exported.contains("499. Nf3"));
+        assert!(exported.contains("500. Ng1"));
     }
 }

@@ -45,6 +45,11 @@ pub struct EngineVariation {
 }
 
 /// Returns true if `path` points to an existing regular executable file.
+pub const MIN_ENGINE_NODES: u64 = 1_000;
+pub const MAX_ENGINE_NODES: u64 = 5_000_000;
+const MAX_UCI_LINE_BYTES: u64 = 64 * 1024;
+const MAX_UCI_BUFFERED_LINES: usize = 4096;
+
 pub fn is_executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -84,6 +89,9 @@ pub fn detect_stockfish() -> Option<PathBuf> {
     }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join("stockfish");
             if is_executable(&candidate) {
                 return Some(candidate);
@@ -217,11 +225,42 @@ impl EngineSession {
             .map_err(|e| e.to_string())?;
         let stdout = process.stdout.take().ok_or("Engine output unavailable")?;
         let stdin = process.stdin.take().ok_or("Engine input unavailable")?;
-        let (send, receive) = mpsc::channel();
+        let (send, receive) = mpsc::sync_channel(MAX_UCI_BUFFERED_LINES);
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                if send.send(line).is_err() {
-                    break;
+            use std::io::Read;
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match reader
+                    .by_ref()
+                    .take(MAX_UCI_LINE_BYTES + 1)
+                    .read_until(b'\n', &mut buf)
+                {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if buf.len() as u64 > MAX_UCI_LINE_BYTES {
+                            let _ = send.send(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "Engine output line exceeded maximum length",
+                            )));
+                            break;
+                        }
+                        if buf.last() == Some(&b'\n') {
+                            buf.pop();
+                            if buf.last() == Some(&b'\r') {
+                                buf.pop();
+                            }
+                        }
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        if send.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = send.send(Err(e));
+                        break;
+                    }
                 }
             }
         });
@@ -341,8 +380,17 @@ impl EngineSession {
         }
         let initial = chess::board_state(&request.initial_fen)?;
         let mut final_board = initial.clone();
+        let mut canonical_moves = Vec::with_capacity(request.moves.len());
         for uci in &request.moves {
-            final_board = chess::play(&final_board.fen, uci)?;
+            let pos = chess::position(&final_board.fen)?;
+            let movement = uci
+                .parse::<pgn_reader::shakmaty::uci::UciMove>()
+                .map_err(|e| e.to_string())?
+                .to_move(&pos)
+                .map_err(|e| e.to_string())?;
+            let canonical = pgn_reader::shakmaty::uci::UciMove::from_standard(movement).to_string();
+            final_board = chess::play(&final_board.fen, &canonical)?;
+            canonical_moves.push(canonical);
         }
         if final_board.legal_moves.is_empty() {
             return Err("This position has no legal moves".into());
@@ -404,15 +452,18 @@ impl EngineSession {
             self.send("ucinewgame")?;
         }
         self.wait_ready(cancel)?;
-        let history = if request.moves.is_empty() {
+        let history = if canonical_moves.is_empty() {
             String::new()
         } else {
-            format!(" moves {}", request.moves.join(" "))
+            format!(" moves {}", canonical_moves.join(" "))
         };
         self.send(&format!("position fen {}{}", initial.fen, history))?;
         self.send(&format!(
             "go nodes {}",
-            request.nodes.unwrap_or(300_000).clamp(1_000, 5_000_000)
+            request
+                .nodes
+                .unwrap_or(300_000)
+                .clamp(MIN_ENGINE_NODES, MAX_ENGINE_NODES)
         ))?;
         let mut result = EngineResult {
             best_move: String::new(),

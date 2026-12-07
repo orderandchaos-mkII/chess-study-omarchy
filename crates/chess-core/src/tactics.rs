@@ -137,12 +137,13 @@ pub fn line(fen: &str, pv: &[String]) -> Option<Value> {
         tags.push("hanging_piece");
     }
     let targets = after.board().attacks_from(first.to()) & after.board().by_color(!side);
+    let attacker_role = first.promotion().unwrap_or_else(|| first.role());
     let valuable = targets
         .into_iter()
         .filter(|&sq| {
             after.board().piece_at(sq).is_some_and(|piece| {
                 piece.role != Role::Pawn
-                    && (value(piece.role) > value(first.role())
+                    && (value(piece.role) > value(attacker_role)
                         || after
                             .board()
                             .attacks_to(sq, !side, after.board().occupied())
@@ -174,6 +175,9 @@ pub fn line(fen: &str, pv: &[String]) -> Option<Value> {
             .piece_at(sq)
             .is_some_and(|p| [Role::Bishop, Role::Rook, Role::Queen].contains(&p.role))
         {
+            continue;
+        }
+        if initial.board().piece_at(sq) != after.board().piece_at(sq) {
             continue;
         }
         let newly_attacked = (after.board().attacks_from(sq) & after.board().by_color(!side))

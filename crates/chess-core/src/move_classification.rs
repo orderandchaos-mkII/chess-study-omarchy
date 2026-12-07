@@ -129,7 +129,7 @@ pub fn classify_with_context(
     let loss = before
         .zip(after)
         .map(|(a, b)| if is_best { 0.0 } else { (a - b).max(0.0) });
-    let mate_error = mate_grade(m);
+    let mate_error = if is_best { None } else { mate_grade(m) };
     let base = if let Some(label) = mate_error {
         label
     } else if before.is_none() || after.is_none() {
@@ -341,5 +341,15 @@ mod tests {
             classify_with_context(&g, &m, &[], &lines, None)["name"],
             "Best"
         );
+    }
+    #[test]
+    fn best_move_never_downgraded_on_mate_horizon_flip() {
+        let (g, mut m) = sample("white", 0, 200);
+        m.before.cp_white = None;
+        m.before.mate_white = Some(5);
+        m.before.best = "a2a3".into();
+        m.after.cp_white = Some(200);
+        m.after.mate_white = None;
+        assert_eq!(classify(&g, &m, &[])["name"], "Best");
     }
 }

@@ -1,4 +1,5 @@
 #!/bin/sh
-# Install to ~/.config/omarchy/hooks/theme-set (chmod +x) to push instant
-# theme reloads to a running Chess Study instance on Super+Alt+Space switches.
+# Preferred on modern Omarchy: install as a drop-in hook so existing hooks stay intact:
+#   install -Dm755 omarchy-theme-set.hook ~/.config/omarchy/hooks/theme-set.d/chess-study
+# (Older Omarchy installs use ~/.config/omarchy/hooks/theme-set.)
 pkill -USR1 -x chess-study 2>/dev/null || true

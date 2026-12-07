@@ -10,7 +10,6 @@ description = "Toolkit-independent UI state machines, config, XDG paths, board i
 [dependencies]
 chess-core = { path = "../chess-core" }
 chess-theme = { path = "../chess-theme" }
-chess-audio = { path = "../chess-audio" }
 dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true

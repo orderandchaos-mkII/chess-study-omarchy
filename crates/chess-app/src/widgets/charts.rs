@@ -1,11 +1,11 @@
 //! Cairo clickable evaluation chart (`-6..+6` pawns) for Study -> Review.
 
-use adw::prelude::*;
 use chess_state::eval::{EvalPoint, MoveGrade};
 use chess_theme::OmarchyPalette;
-use gtk4::{self as gtk, cairo};
-use libadwaita as adw;
+use gtk4::{self as gtk, cairo, prelude::*};
 use std::{cell::RefCell, f64::consts::TAU, rc::Rc};
+
+type SelectCallback = Rc<RefCell<Option<Rc<dyn Fn(usize)>>>>;
 
 struct EvalChartState {
     points: Vec<EvalPoint>,
@@ -16,22 +16,24 @@ struct EvalChartState {
 pub struct EvalChartWidget {
     area: gtk::DrawingArea,
     state: Rc<RefCell<EvalChartState>>,
-    on_select: Rc<RefCell<Option<Rc<dyn Fn(usize)>>>>,
+    on_select: SelectCallback,
 }
 
 impl EvalChartWidget {
     pub fn new(palette: OmarchyPalette) -> Self {
         let area = gtk::DrawingArea::builder()
             .hexpand(true)
-            .content_height(132)
-            .height_request(132)
+            .content_height(136)
+            .height_request(136)
+            .tooltip_text("Click anywhere on the evaluation graph to jump to that move")
             .build();
+        area.set_cursor_from_name(Some("pointer"));
         let state = Rc::new(RefCell::new(EvalChartState {
             points: Vec::new(),
             current_node: 0,
             palette,
         }));
-        let on_select: Rc<RefCell<Option<Rc<dyn Fn(usize)>>>> = Rc::new(RefCell::new(None));
+        let on_select: SelectCallback = Rc::new(RefCell::new(None));
 
         {
             let state = Rc::clone(&state);
@@ -62,9 +64,8 @@ impl EvalChartWidget {
                         st.points.get(idx).map(|p| p.node)
                     }
                 };
-                if let Some(node_id) = node
-                    && let Some(cb) = on_select.borrow().as_ref().cloned()
-                {
+                let cb = on_select.borrow().as_ref().cloned();
+                if let (Some(node_id), Some(cb)) = (node, cb) {
                     cb(node_id);
                 }
             });
@@ -132,6 +133,10 @@ fn draw_eval_chart(cr: &cairo::Context, width: f64, height: f64, st: &EvalChartS
     let _ = cr.stroke();
 
     if st.points.len() < 2 {
+        cr.set_source_rgba(fr, fg, fb, 0.16);
+        cr.set_line_width(1.0);
+        cr.rectangle(0.5, 0.5, width - 1.0, height - 1.0);
+        let _ = cr.stroke();
         return;
     }
 

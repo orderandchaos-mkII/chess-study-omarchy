@@ -4,7 +4,10 @@ use adw::prelude::*;
 use chess_state::palette::{CommandId, search_commands};
 use gtk4::{self as gtk, gdk, glib};
 use libadwaita as adw;
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 pub fn show_command_palette<F>(parent: &adw::ApplicationWindow, on_select: F)
 where
@@ -53,6 +56,21 @@ where
             let matches = search_commands(query);
             let mut slot = ids.borrow_mut();
             slot.clear();
+            if matches.is_empty() {
+                let empty = gtk::Label::builder()
+                    .label("No matching commands")
+                    .css_classes(["dim-label"])
+                    .margin_top(28)
+                    .margin_bottom(28)
+                    .build();
+                let row = gtk::ListBoxRow::builder()
+                    .selectable(false)
+                    .activatable(false)
+                    .child(&empty)
+                    .build();
+                list.append(&row);
+                return;
+            }
             for cmd in matches {
                 slot.push(cmd.id);
                 let row_box = gtk::Box::builder()
@@ -85,7 +103,7 @@ where
                 if !cmd.shortcut.is_empty() {
                     let badge = gtk::Label::builder()
                         .label(cmd.shortcut)
-                        .css_classes(["chess-pill", "dim-label"])
+                        .css_classes(["chess-kbd", "dim-label"])
                         .valign(gtk::Align::Center)
                         .build();
                     row_box.append(&badge);
@@ -101,40 +119,53 @@ where
 
     populate("");
 
-    {
-        let populate = populate.clone();
-        search.connect_search_changed(move |entry| {
-            populate(&entry.text());
-        });
-    }
+    search.connect_search_changed(move |entry| {
+        populate(&entry.text());
+    });
+
+    let activated = Rc::new(Cell::new(false));
+    let activate_cmd = {
+        let dialog = dialog.clone();
+        let on_select = Rc::clone(&on_select);
+        let activated = Rc::clone(&activated);
+        move |cmd: CommandId| {
+            if activated.replace(true) {
+                return;
+            }
+            dialog.close();
+            on_select(cmd);
+        }
+    };
 
     let activate_selected = {
         let list = list.clone();
         let ids = Rc::clone(&ids);
-        let dialog = dialog.clone();
-        let on_select = Rc::clone(&on_select);
+        let activate_cmd = activate_cmd.clone();
         move || {
             let idx = list.selected_row().map(|r| r.index()).unwrap_or(0);
-            if idx >= 0
-                && let Some(&cmd) = ids.borrow().get(idx as usize)
-            {
-                dialog.close();
-                on_select(cmd);
+            let cmd = if idx >= 0 {
+                ids.borrow().get(idx as usize).copied()
+            } else {
+                None
+            };
+            if let Some(cmd) = cmd {
+                activate_cmd(cmd);
             }
         }
     };
 
     {
-        let dialog = dialog.clone();
         let ids = Rc::clone(&ids);
-        let on_select = Rc::clone(&on_select);
+        let activate_cmd = activate_cmd.clone();
         list.connect_row_activated(move |_, row| {
             let idx = row.index();
-            if idx >= 0
-                && let Some(&cmd) = ids.borrow().get(idx as usize)
-            {
-                dialog.close();
-                on_select(cmd);
+            let cmd = if idx >= 0 {
+                ids.borrow().get(idx as usize).copied()
+            } else {
+                None
+            };
+            if let Some(cmd) = cmd {
+                activate_cmd(cmd);
             }
         });
     }
@@ -144,7 +175,29 @@ where
         search.connect_activate(move |_| activate());
     }
 
+    let scroll_row_visible = {
+        let scroller = scroller.clone();
+        let list = list.clone();
+        move |row: &gtk::ListBoxRow| {
+            let Some(bounds) = row.compute_bounds(&list) else {
+                return;
+            };
+            let vadj = scroller.vadjustment();
+            let top = f64::from(bounds.y());
+            let bottom = top + f64::from(bounds.height());
+            let view_top = vadj.value();
+            let page = vadj.page_size();
+            if top < view_top {
+                vadj.set_value(top.max(0.0));
+            } else if page > 0.0 && bottom > view_top + page {
+                let max_v = (vadj.upper() - page).max(0.0);
+                vadj.set_value((bottom - page).clamp(0.0, max_v));
+            }
+        }
+    };
+
     let key_ctrl = gtk::EventControllerKey::new();
+    key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
         let list = list.clone();
         let dialog = dialog.clone();
@@ -161,6 +214,7 @@ where
                     let next = (cur + 1).min(len - 1);
                     if let Some(row) = list.row_at_index(next) {
                         list.select_row(Some(&row));
+                        scroll_row_visible(&row);
                     }
                 }
                 glib::Propagation::Stop
@@ -172,6 +226,7 @@ where
                     let prev = (cur - 1).max(0);
                     if let Some(row) = list.row_at_index(prev) {
                         list.select_row(Some(&row));
+                        scroll_row_visible(&row);
                     }
                 }
                 glib::Propagation::Stop
@@ -192,7 +247,7 @@ where
 pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
     let dialog = adw::Dialog::builder()
         .title("Keyboard Shortcuts")
-        .content_width(460)
+        .content_width(520)
         .build();
 
     let toolbar = adw::ToolbarView::new();
@@ -247,12 +302,18 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
     ];
 
     for (heading, rows) in sections {
-        let group = adw::PreferencesGroup::builder().title(*heading).build();
+        let escaped = gtk::glib::markup_escape_text(heading);
+        let group = adw::PreferencesGroup::builder()
+            .title(escaped.as_str())
+            .build();
         for (keys, desc) in *rows {
-            let row = adw::ActionRow::builder().title(*desc).build();
+            let row = adw::ActionRow::builder()
+                .title(*desc)
+                .use_markup(false)
+                .build();
             let pill = gtk::Label::builder()
                 .label(*keys)
-                .css_classes(["chess-pill", "tabular-nums"])
+                .css_classes(["chess-kbd", "tabular-nums"])
                 .valign(gtk::Align::Center)
                 .build();
             row.add_suffix(&pill);
@@ -263,7 +324,7 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
 
     let scroller = gtk::ScrolledWindow::builder()
         .propagate_natural_height(true)
-        .max_content_height(520)
+        .max_content_height(640)
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&content)
         .build();

@@ -7,7 +7,7 @@ use crate::{
     theme::ThemeController,
     views::{
         settings, stubs,
-        study::{StudyAction, StudyView},
+        study::{StudyAction, StudyView, SyncFlags},
     },
     widgets::palette,
 };
@@ -19,7 +19,7 @@ use chess_core::{
     store::{self, Filters, SearchResult},
 };
 use chess_state::{
-    DatabaseJob, EngineWorkerState, ExplorerScope, Hub, StudyTab,
+    DatabaseJob, EngineWorkerState, ExplorerScope, GenCounter, Hub, StudyTab,
     config::{AppConfig, AppPaths},
     eval::EvalScore,
     palette::CommandId,
@@ -30,7 +30,7 @@ use gtk4::{self as gtk, gdk, gio, glib};
 use libadwaita as adw;
 use serde_json::Value as Json;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -48,21 +48,29 @@ enum AppEvent {
         generation: u64,
         result: Result<SearchResult, String>,
     },
+    RecordDone {
+        generation: u64,
+        headline: Option<String>,
+    },
     ImportProgress {
+        generation: u64,
         collection: String,
         read: u64,
         imported: u64,
     },
     ImportDone {
+        generation: u64,
         collection: String,
-        result: Result<u64, String>,
+        result: Result<(u64, bool), String>,
     },
     ReviewProgress {
+        generation: u64,
         game_id: i64,
         done: usize,
         total: usize,
     },
     ReviewDone {
+        generation: u64,
         game_id: i64,
         result: Result<Json, String>,
     },
@@ -71,14 +79,18 @@ enum AppEvent {
 struct AppRuntime {
     paths: AppPaths,
     config: Rc<RefCell<AppConfig>>,
-    theme: ThemeController,
+    theme: Option<ThemeController>,
     study: StudyState,
     job: DatabaseJob,
+    job_gen: GenCounter,
     job_cancel: Option<Arc<AtomicBool>>,
+    record_gen: GenCounter,
     explorer_cancel: Arc<AtomicBool>,
-    engine_svc: EngineService,
+    engine_svc: Option<EngineService>,
     tx: Sender<AppEvent>,
     pending_rail_at: Option<Instant>,
+    pending_explorer_at: Option<Instant>,
+    pending_config_save_at: Option<Instant>,
 
     // UI handles
     window: adw::ApplicationWindow,
@@ -92,11 +104,37 @@ struct AppRuntime {
 
 impl AppRuntime {
     fn show_toast(&self, msg: &str) {
-        self.toast_overlay.add_toast(adw::Toast::new(msg));
+        let toast = adw::Toast::builder().title(msg).use_markup(false).build();
+        self.toast_overlay.add_toast(toast);
     }
 
-    fn save_config(&self) {
+    fn save_config_now(&mut self) {
+        self.pending_config_save_at = None;
         let _ = self.config.borrow().save(&self.paths.config_file);
+    }
+
+    fn schedule_config_save(&mut self) {
+        self.pending_config_save_at = Some(Instant::now() + Duration::from_millis(300));
+    }
+
+    fn shutdown(&mut self) {
+        if self.pending_config_save_at.is_some() {
+            self.save_config_now();
+        }
+        self.pending_rail_at = None;
+        self.pending_explorer_at = None;
+        self.explorer_cancel.store(true, Ordering::Relaxed);
+        if let Some(flag) = self.job_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.job_gen.bump();
+        if let Some(ref svc) = self.engine_svc {
+            svc.cancel_all();
+        }
+        // Break Rc cycle (rt -> study_view -> on_action -> rt) and join worker threads cleanly.
+        self.study_view = None;
+        drop(self.engine_svc.take());
+        drop(self.theme.take());
     }
 
     fn effective_engine(&self) -> Option<PathBuf> {
@@ -144,15 +182,23 @@ impl AppRuntime {
         }
     }
 
-    fn sync_study(&self, rebuild_moves: bool) {
+    fn is_review_running_for_current(&self) -> bool {
+        matches!(
+            self.job,
+            DatabaseJob::ReviewingGame { game_id, .. } if self.study.game_id == Some(game_id)
+        )
+    }
+
+    fn sync_study(&self, flags: SyncFlags) {
         self.refresh_engine_pill();
         self.refresh_banner();
-        if let Some(ref view) = self.study_view {
+        if let (Some(view), Some(theme)) = (&self.study_view, &self.theme) {
             view.sync(
                 &self.study,
                 &self.config.borrow(),
-                self.theme.palette(),
-                rebuild_moves,
+                theme.palette(),
+                self.is_review_running_for_current(),
+                flags,
             );
         }
     }
@@ -174,20 +220,39 @@ impl AppRuntime {
         }
     }
 
-    fn on_position_changed(&mut self, rebuild_moves: bool) {
-        // Cancel in-flight interactive engine work immediately (prevents stale outputs)
-        self.engine_svc.cancel_analyze();
-        self.engine_svc.cancel_rail();
+    fn on_position_changed(&mut self, rebuild_moves: bool, allow_engine_reply: bool) {
+        // Cancel in-flight interactive engine & explorer work immediately.
+        if let Some(ref svc) = self.engine_svc {
+            svc.cancel_analyze();
+            svc.cancel_rail();
+            svc.cancel_play();
+        }
+        self.explorer_cancel.store(true, Ordering::Relaxed);
+        self.pending_rail_at = None;
+        self.pending_explorer_at = None;
         self.study.engine_gen.bump();
         self.study.eval_gen.bump();
+        self.study.explorer_gen.bump();
+        self.study.play_gen.bump();
+        self.study.personal_record = None;
 
-        // Update personal record headline if this game belongs to a Chess.com account
-        self.study.personal_record = self.study.game_id.and_then(|gid| {
-            chesscom::position_record(&self.paths.database, gid, self.study.current_fen())
-                .ok()
-                .flatten()
-                .and_then(|v| v["headline"].as_str().map(ToOwned::to_owned))
-        });
+        // Query personal Chess.com record asynchronously so arrow-key stepping never blocks UI.
+        let rec_gen = self.record_gen.bump();
+        if let Some(gid) = self.study.game_id {
+            let db_path = self.paths.database.clone();
+            let fen = self.study.current_fen().to_string();
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let headline = chesscom::position_record(&db_path, gid, &fen)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v["headline"].as_str().map(ToOwned::to_owned));
+                let _ = tx.send(AppEvent::RecordDone {
+                    generation: rec_gen,
+                    headline,
+                });
+            });
+        }
 
         if self.study.engine_enabled {
             self.trigger_analyze();
@@ -208,32 +273,43 @@ impl AppRuntime {
             self.study.engine_state = EngineWorkerState::Unset;
         }
 
-        if self.study.active_tab == StudyTab::Explorer {
-            self.trigger_explorer();
+        if self.study.active_tab == StudyTab::Explorer && self.study.explorer_db.is_some() {
+            // Debounce rapid arrow-key navigation instead of spawning a thread per keystroke.
+            self.pending_explorer_at = Some(Instant::now() + Duration::from_millis(120));
         }
 
-        if self.study.is_engine_turn_to_play() {
+        if allow_engine_reply && self.study.is_engine_turn_to_play() {
             self.trigger_play_reply();
         }
 
-        self.sync_study(rebuild_moves);
+        self.sync_study(SyncFlags {
+            rebuild_moves,
+            explorer: false,
+            engine: true,
+            review: rebuild_moves,
+        });
     }
 
     fn trigger_analyze(&mut self) {
         let Some(exe) = self.effective_engine() else {
             self.study.engine_state = EngineWorkerState::Unset;
             self.study.engine_enabled = false;
+            self.study.engine_result = None;
             return;
         };
+        self.study.engine_result = None;
         if self.study.board_state.legal_moves.is_empty() {
             self.study.engine_state = EngineWorkerState::Idle;
             return;
         }
+        let Some(ref svc) = self.engine_svc else {
+            return;
+        };
         let generation = self.study.engine_gen.bump();
         let (initial_fen, moves) = self.study.uci_history();
         let nodes = self.config.borrow().engine_nodes;
         self.study.engine_state = EngineWorkerState::Analyzing { generation };
-        self.engine_svc.submit_analyze(
+        svc.submit_analyze(
             generation,
             exe,
             EngineRequest {
@@ -257,10 +333,13 @@ impl AppRuntime {
         if self.study.board_state.legal_moves.is_empty() {
             return;
         }
+        let Some(ref svc) = self.engine_svc else {
+            return;
+        };
         let generation = self.study.eval_gen.bump();
         let (initial_fen, moves) = self.study.uci_history();
         let turn = self.study.board_state.turn.clone();
-        self.engine_svc.submit_rail(
+        svc.submit_rail(
             generation,
             exe,
             EngineRequest {
@@ -277,14 +356,21 @@ impl AppRuntime {
         let Some(mode) = self.study.play_vs_engine else {
             return;
         };
+        if self.study.board_state.legal_moves.is_empty() {
+            self.study.play_vs_engine = None;
+            return;
+        }
         let Some(exe) = self.effective_engine() else {
             self.study.play_vs_engine = None;
             self.show_toast("Configure Stockfish in Preferences to play vs engine.");
             return;
         };
+        let Some(ref svc) = self.engine_svc else {
+            return;
+        };
         let generation = self.study.play_gen.bump();
         let (initial_fen, moves) = self.study.uci_history();
-        self.engine_svc.submit_play(
+        svc.submit_play(
             generation,
             exe,
             EngineRequest {
@@ -297,6 +383,7 @@ impl AppRuntime {
     }
 
     fn trigger_explorer(&mut self) {
+        self.pending_explorer_at = None;
         self.explorer_cancel.store(true, Ordering::Relaxed);
         let Some(collection) = self.study.explorer_db.clone() else {
             self.study.explorer_result = None;
@@ -343,6 +430,7 @@ impl AppRuntime {
             self.show_toast("Another background job is running — stop it first.");
             return;
         }
+        let generation = self.job_gen.bump();
         let cancel = Arc::new(AtomicBool::new(false));
         self.job_cancel = Some(Arc::clone(&cancel));
         self.job = DatabaseJob::ImportingPgn {
@@ -360,13 +448,15 @@ impl AppRuntime {
             let tx_prog = tx.clone();
             let res = store::import(&db_path, &pgn_path, &collection, &cancel, |p| {
                 let _ = tx_prog.send(AppEvent::ImportProgress {
+                    generation,
                     collection: col_prog.clone(),
                     read: p.read,
                     imported: p.imported,
                 });
             })
-            .map(|summary| summary.imported);
+            .map(|summary| (summary.imported, summary.cancelled));
             let _ = tx.send(AppEvent::ImportDone {
+                generation,
                 collection,
                 result: res,
             });
@@ -386,6 +476,7 @@ impl AppRuntime {
             self.show_toast("Stockfish not found — configure it in Preferences (Ctrl+,).");
             return;
         };
+        let generation = self.job_gen.bump();
         let cancel = Arc::new(AtomicBool::new(false));
         self.job_cancel = Some(Arc::clone(&cancel));
         self.job = DatabaseJob::ReviewingGame {
@@ -393,7 +484,10 @@ impl AppRuntime {
             done: 0,
             total: 0,
         };
-        self.refresh_banner();
+        self.sync_study(SyncFlags {
+            review: true,
+            ..SyncFlags::BOARD_ONLY
+        });
 
         let db_path = self.paths.database.clone();
         let tx = self.tx.clone();
@@ -402,12 +496,14 @@ impl AppRuntime {
             let res =
                 personal_analysis::analyze_game(&db_path, game_id, &exe, &cancel, |done, total| {
                     let _ = tx_prog.send(AppEvent::ReviewProgress {
+                        generation,
                         game_id,
                         done,
                         total,
                     });
                 });
             let _ = tx.send(AppEvent::ReviewDone {
+                generation,
                 game_id,
                 result: res,
             });
@@ -415,11 +511,20 @@ impl AppRuntime {
     }
 
     fn stop_active_job(&mut self) {
+        self.job_gen.bump();
         if let Some(flag) = self.job_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
+        let was_review = matches!(self.job, DatabaseJob::ReviewingGame { .. });
         self.job = DatabaseJob::Idle;
-        self.refresh_banner();
+        if was_review {
+            self.sync_study(SyncFlags {
+                review: true,
+                ..SyncFlags::BOARD_ONLY
+            });
+        } else {
+            self.refresh_banner();
+        }
         self.show_toast("Stopped background task.");
     }
 
@@ -448,7 +553,10 @@ impl AppRuntime {
                         self.study.engine_state = EngineWorkerState::Error { message: msg };
                     }
                 }
-                self.sync_study(false);
+                self.sync_study(SyncFlags {
+                    engine: true,
+                    ..SyncFlags::BOARD_ONLY
+                });
             }
             AppEvent::Engine(EngineEvent::RailDone {
                 generation,
@@ -458,40 +566,59 @@ impl AppRuntime {
                 if let Ok(res) = result {
                     let score = EvalScore::from_turn_score(res.score_cp, res.mate, &turn);
                     if self.study.apply_rail_eval(generation, score) {
-                        self.sync_study(false);
+                        self.sync_study(SyncFlags::BOARD_ONLY);
                     }
                 }
             }
             AppEvent::Engine(EngineEvent::PlayMoveDone { generation, result }) => {
                 if !self.study.play_gen.is_current(generation)
-                    || self.study.play_vs_engine.is_none()
+                    || !self.study.is_engine_turn_to_play()
                 {
                     return;
                 }
                 match result {
                     Ok(res) => {
                         if self.study.play_uci(&res.best_move).is_ok() {
-                            self.on_position_changed(true);
+                            self.on_position_changed(true, false);
                         }
                     }
                     Err(msg) => {
                         self.study.play_vs_engine = None;
                         self.show_toast(&format!("Engine play stopped: {msg}"));
-                        self.sync_study(false);
+                        self.sync_study(SyncFlags {
+                            engine: true,
+                            ..SyncFlags::BOARD_ONLY
+                        });
                     }
                 }
             }
             AppEvent::ExplorerDone { generation, result } => {
                 if self.study.apply_explorer_result(generation, result) {
-                    self.sync_study(false);
+                    self.sync_study(SyncFlags {
+                        explorer: true,
+                        ..SyncFlags::BOARD_ONLY
+                    });
+                }
+            }
+            AppEvent::RecordDone {
+                generation,
+                headline,
+            } => {
+                if self.record_gen.is_current(generation) && self.study.personal_record != headline
+                {
+                    self.study.personal_record = headline;
+                    self.sync_study(SyncFlags::BOARD_ONLY);
                 }
             }
             AppEvent::ImportProgress {
+                generation,
                 collection,
                 read,
                 imported,
             } => {
-                if matches!(self.job, DatabaseJob::ImportingPgn { .. }) {
+                if self.job_gen.is_current(generation)
+                    && matches!(self.job, DatabaseJob::ImportingPgn { .. })
+                {
                     self.job = DatabaseJob::ImportingPgn {
                         collection,
                         read,
@@ -500,33 +627,57 @@ impl AppRuntime {
                     self.refresh_banner();
                 }
             }
-            AppEvent::ImportDone { collection, result } => {
-                self.job = DatabaseJob::Idle;
-                self.job_cancel = None;
-                self.refresh_banner();
+            AppEvent::ImportDone {
+                generation,
+                collection,
+                result,
+            } => {
+                let is_current = self.job_gen.is_current(generation);
+                if is_current {
+                    self.job = DatabaseJob::Idle;
+                    self.job_cancel = None;
+                    self.refresh_banner();
+                }
                 match result {
-                    Ok(count) => {
+                    Ok((count, cancelled)) => {
+                        self.refresh_databases();
+                        if !is_current || cancelled {
+                            if count > 0 {
+                                self.show_toast(&format!(
+                                    "Import stopped ({count} games saved in {collection})."
+                                ));
+                            }
+                            return;
+                        }
                         self.study.explorer_db = Some(collection.clone());
                         self.config.borrow_mut().default_database = Some(collection.clone());
-                        self.save_config();
+                        self.save_config_now();
                         self.refresh_databases();
                         self.show_toast(&format!("Imported {count} games into {collection}."));
                         if self.study.active_tab == StudyTab::Explorer {
                             self.trigger_explorer();
                         }
-                        self.sync_study(false);
+                        self.sync_study(SyncFlags {
+                            explorer: true,
+                            ..SyncFlags::BOARD_ONLY
+                        });
                     }
                     Err(err) => {
-                        self.show_toast(&format!("Import finished with error: {err}"));
+                        if is_current {
+                            self.show_toast(&format!("Import finished with error: {err}"));
+                        }
                     }
                 }
             }
             AppEvent::ReviewProgress {
+                generation,
                 game_id,
                 done,
                 total,
             } => {
-                if matches!(self.job, DatabaseJob::ReviewingGame { .. }) {
+                if self.job_gen.is_current(generation)
+                    && matches!(self.job, DatabaseJob::ReviewingGame { .. })
+                {
                     self.job = DatabaseJob::ReviewingGame {
                         game_id,
                         done,
@@ -535,21 +686,41 @@ impl AppRuntime {
                     self.refresh_banner();
                 }
             }
-            AppEvent::ReviewDone { game_id, result } => {
-                self.job = DatabaseJob::Idle;
-                self.job_cancel = None;
-                self.refresh_banner();
+            AppEvent::ReviewDone {
+                generation,
+                game_id,
+                result,
+            } => {
+                let is_current = self.job_gen.is_current(generation);
+                if is_current {
+                    self.job = DatabaseJob::Idle;
+                    self.job_cancel = None;
+                    self.refresh_banner();
+                }
                 match result {
                     Ok(data) => {
+                        if !is_current {
+                            return;
+                        }
                         let applied = self.study.apply_review(game_id, data);
                         if applied {
                             self.study.active_tab = StudyTab::Review;
-                            self.sync_study(true);
+                            self.sync_study(SyncFlags {
+                                rebuild_moves: true,
+                                review: true,
+                                ..SyncFlags::BOARD_ONLY
+                            });
                         }
                         self.show_toast("Game review complete.");
                     }
                     Err(err) => {
-                        self.show_toast(&format!("Review error: {err}"));
+                        if is_current {
+                            self.sync_study(SyncFlags {
+                                review: true,
+                                ..SyncFlags::BOARD_ONLY
+                            });
+                            self.show_toast(&format!("Review error: {err}"));
+                        }
                     }
                 }
             }
@@ -557,7 +728,7 @@ impl AppRuntime {
     }
 }
 
-pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
+pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning: Option<String>) {
     let config = Rc::new(RefCell::new(AppConfig::load(&paths.config_file)));
     let theme = ThemeController::install(config.borrow().theme_mode);
     let assets = Rc::new(RefCell::new(AssetCache::new(paths.clone())));
@@ -606,6 +777,13 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
         .title_widget(&switcher)
         .css_classes(["chess-header"])
         .build();
+
+    let brand_label = gtk::Label::builder()
+        .label("Chess Study")
+        .margin_start(6)
+        .css_classes(["chess-brand", "dim-label"])
+        .build();
+    header.pack_start(&brand_label);
 
     let palette_btn = gtk::Button::builder()
         .icon_name("system-search-symbolic")
@@ -665,14 +843,18 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
     let rt = Rc::new(RefCell::new(AppRuntime {
         paths,
         config: Rc::clone(&config),
-        theme,
+        theme: Some(theme),
         study,
         job: DatabaseJob::Idle,
+        job_gen: GenCounter::default(),
         job_cancel: None,
+        record_gen: GenCounter::default(),
         explorer_cancel: Arc::new(AtomicBool::new(false)),
-        engine_svc,
+        engine_svc: Some(engine_svc),
         tx,
         pending_rail_at: None,
+        pending_explorer_at: None,
+        pending_config_save_at: None,
         window: window.clone(),
         toast_overlay,
         view_stack: view_stack.clone(),
@@ -685,11 +867,17 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
     // Study hub
     let study_view = {
         let rt_ref = rt.borrow();
+        let palette = rt_ref
+            .theme
+            .as_ref()
+            .expect("theme installed")
+            .palette()
+            .clone();
         let rt_cb = Rc::clone(&rt);
         Rc::new(StudyView::new(
             &rt_ref.study,
             &config.borrow(),
-            rt_ref.theme.palette(),
+            &palette,
             assets,
             move |action| handle_study_action(&rt_cb, action),
         ))
@@ -725,7 +913,36 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
         Hub::Repertoire.icon_name(),
     );
 
-    // Responsive Hyprland tiling breakpoints (960px compact switcher, 760px stack vertically)
+    // Responsive Hyprland tiling breakpoints:
+    // - `>= 1100px`: wide 420px tool pane + brand wordmark + wide switcher
+    // - `760..1099px`: compact 336px tool pane (compact switcher below 960px)
+    // - `< 760px`: vertical stack (board on top, tool pane below)
+    let is_compact_pane = Rc::new(Cell::new(false));
+    let is_stacked = Rc::new(Cell::new(false));
+
+    let bp_wide = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+        adw::BreakpointConditionLengthType::MaxWidth,
+        1100.0,
+        adw::LengthUnit::Px,
+    ));
+    {
+        let sv = Rc::clone(&study_view);
+        let compact = Rc::clone(&is_compact_pane);
+        let stacked = Rc::clone(&is_stacked);
+        bp_wide.connect_apply(move |_| {
+            compact.set(true);
+            sv.set_layout_width(stacked.get(), true);
+        });
+        let sv = Rc::clone(&study_view);
+        let compact = Rc::clone(&is_compact_pane);
+        let stacked = Rc::clone(&is_stacked);
+        bp_wide.connect_unapply(move |_| {
+            compact.set(false);
+            sv.set_layout_width(stacked.get(), false);
+        });
+    }
+    window.add_breakpoint(bp_wide);
+
     let bp_medium = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
         960.0,
@@ -733,9 +950,17 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
     ));
     {
         let sw = switcher.clone();
-        bp_medium.connect_apply(move |_| sw.set_policy(adw::ViewSwitcherPolicy::Narrow));
+        let brand = brand_label.clone();
+        bp_medium.connect_apply(move |_| {
+            sw.set_policy(adw::ViewSwitcherPolicy::Narrow);
+            brand.set_visible(false);
+        });
         let sw = switcher.clone();
-        bp_medium.connect_unapply(move |_| sw.set_policy(adw::ViewSwitcherPolicy::Wide));
+        let brand = brand_label.clone();
+        bp_medium.connect_unapply(move |_| {
+            sw.set_policy(adw::ViewSwitcherPolicy::Wide);
+            brand.set_visible(true);
+        });
     }
     window.add_breakpoint(bp_medium);
 
@@ -746,9 +971,19 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
     ));
     {
         let sv = Rc::clone(&study_view);
-        bp_narrow.connect_apply(move |_| sv.set_stacked(true));
+        let compact = Rc::clone(&is_compact_pane);
+        let stacked = Rc::clone(&is_stacked);
+        bp_narrow.connect_apply(move |_| {
+            stacked.set(true);
+            sv.set_layout_width(true, compact.get());
+        });
         let sv = Rc::clone(&study_view);
-        bp_narrow.connect_unapply(move |_| sv.set_stacked(false));
+        let compact = Rc::clone(&is_compact_pane);
+        let stacked = Rc::clone(&is_stacked);
+        bp_narrow.connect_unapply(move |_| {
+            stacked.set(false);
+            sv.set_layout_width(false, compact.get());
+        });
     }
     window.add_breakpoint(bp_narrow);
 
@@ -776,7 +1011,19 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
         let rt = Rc::clone(&rt);
         let win = window.clone();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            // Do not stack duplicate modals or hijack keys while an AdwDialog is open.
+            if win.visible_dialog().is_some() {
+                return glib::Propagation::Proceed;
+            }
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let other_mod = mods.intersects(
+                gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK
+                    | gdk::ModifierType::META_MASK,
+            );
+            if other_mod {
+                return glib::Propagation::Proceed;
+            }
             if ctrl {
                 match key {
                     gdk::Key::k | gdk::Key::K => {
@@ -803,11 +1050,15 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
                         rt.borrow().switch_hub(Hub::Repertoire);
                         return glib::Propagation::Stop;
                     }
-                    _ => {}
+                    _ => return glib::Propagation::Proceed,
                 }
             }
 
             if is_typing_focus(&win) {
+                if key == gdk::Key::Escape {
+                    gtk::prelude::GtkWindowExt::set_focus(&win, gtk::Widget::NONE);
+                    return glib::Propagation::Stop;
+                }
                 return glib::Propagation::Proceed;
             }
 
@@ -838,20 +1089,20 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
                         return glib::Propagation::Stop;
                     }
                 }
-                gdk::Key::f | gdk::Key::F if !ctrl => {
+                gdk::Key::f | gdk::Key::F => {
                     handle_study_action(&rt, StudyAction::FlipBoard);
                     return glib::Propagation::Stop;
                 }
-                gdk::Key::e | gdk::Key::E if !ctrl => {
+                gdk::Key::e | gdk::Key::E => {
                     let next = !rt.borrow().study.engine_enabled;
                     handle_study_action(&rt, StudyAction::EngineToggle(next));
                     return glib::Propagation::Stop;
                 }
-                gdk::Key::h => {
+                gdk::Key::h | gdk::Key::H => {
                     handle_study_action(&rt, StudyAction::StepPrev);
                     return glib::Propagation::Stop;
                 }
-                gdk::Key::l => {
+                gdk::Key::l | gdk::Key::L => {
                     handle_study_action(&rt, StudyAction::StepNext);
                     return glib::Propagation::Stop;
                 }
@@ -874,7 +1125,7 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
                 gdk::Key::Up if !board_focused => {
                     let cycled = rt.borrow_mut().study.cycle_variation(-1);
                     if cycled {
-                        rt.borrow_mut().on_position_changed(true);
+                        rt.borrow_mut().on_position_changed(false, false);
                     } else {
                         handle_study_action(&rt, StudyAction::StepFirst);
                     }
@@ -883,7 +1134,7 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
                 gdk::Key::Down if !board_focused => {
                     let cycled = rt.borrow_mut().study.cycle_variation(1);
                     if cycled {
-                        rt.borrow_mut().on_position_changed(true);
+                        rt.borrow_mut().on_position_changed(false, false);
                     } else {
                         handle_study_action(&rt, StudyAction::StepLast);
                     }
@@ -896,25 +1147,36 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
     }
     window.add_controller(key_ctrl);
 
-    // Drag-and-drop external `.pgn` files onto the window to import immediately
-    let pgn_drop = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
+    // Drag-and-drop external `.pgn` files (supports both Wayland `FileList` and single `gio::File`)
+    let pgn_drop = gtk::DropTarget::new(glib::Type::INVALID, gdk::DragAction::COPY);
+    pgn_drop.set_types(&[gdk::FileList::static_type(), gio::File::static_type()]);
     {
         let rt = Rc::clone(&rt);
         pgn_drop.connect_drop(move |_, value, _, _| {
-            let Ok(file) = value.get::<gio::File>() else {
+            let files: Vec<gio::File> = if let Ok(list) = value.get::<gdk::FileList>() {
+                list.files()
+            } else if let Ok(file) = value.get::<gio::File>() {
+                vec![file]
+            } else {
                 return false;
             };
-            let Some(path) = file.path() else {
-                return false;
-            };
-            let is_pgn = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("pgn"));
-            if !is_pgn {
+            let pgn_paths: Vec<PathBuf> = files
+                .into_iter()
+                .filter_map(|f| f.path())
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pgn"))
+                })
+                .collect();
+            let Some(path) = pgn_paths.first().cloned() else {
                 rt.borrow()
                     .show_toast("Drop a .pgn file to import games into a database.");
                 return false;
+            };
+            if pgn_paths.len() > 1 {
+                rt.borrow()
+                    .show_toast("Importing first dropped .pgn file (import one file at a time).");
             }
             let collection = path
                 .file_stem()
@@ -928,38 +1190,56 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
     }
     window.add_controller(pgn_drop);
 
-    // Cancel warm engine workers cleanly on close
+    // Tear down timer, warm Stockfish workers, theme watcher, and Rc cycles cleanly on close
+    let closed = Rc::new(Cell::new(false));
     {
         let rt = Rc::clone(&rt);
+        let closed = Rc::clone(&closed);
         window.connect_close_request(move |_| {
-            let mut r = rt.borrow_mut();
-            r.engine_svc.cancel_all();
-            if let Some(flag) = r.job_cancel.take() {
-                flag.store(true, Ordering::Relaxed);
-            }
+            closed.set(true);
+            rt.borrow_mut().shutdown();
             glib::Propagation::Proceed
         });
     }
 
-    // Initial database list & UI render
+    // Initial database list, gentle rail eval warmup, & UI render
     {
         let mut r = rt.borrow_mut();
         r.refresh_databases();
-        r.sync_study(true);
+        if r.study.show_eval_bar && !r.study.engine_enabled && r.effective_engine().is_some() {
+            r.pending_rail_at = Some(Instant::now() + Duration::from_millis(120));
+        }
+        r.sync_study(SyncFlags::ALL);
     }
 
-    // Main-thread event pump (async worker messages, live Omarchy theme reload, rail debounce)
+    // Main-thread event pump (async worker messages, live Omarchy theme reload, debounces)
     {
         let rt = Rc::clone(&rt);
+        let closed = Rc::clone(&closed);
         glib::timeout_add_local(Duration::from_millis(33), move || {
-            let mut r = rt.borrow_mut();
-            if r.theme.poll_update() {
-                r.sync_study(false);
+            if closed.get() {
+                return glib::ControlFlow::Break;
             }
+            let mut r = rt.borrow_mut();
+            let theme_changed = r.theme.as_mut().is_some_and(ThemeController::poll_update);
+            if theme_changed {
+                r.sync_study(SyncFlags::THEME);
+            }
+            let now = Instant::now();
             if let Some(deadline) = r.pending_rail_at
-                && Instant::now() >= deadline
+                && now >= deadline
             {
                 r.trigger_rail_now();
+            }
+            if let Some(deadline) = r.pending_explorer_at
+                && now >= deadline
+            {
+                r.trigger_explorer();
+            }
+            if let Some(deadline) = r.pending_config_save_at
+                && now >= deadline
+            {
+                r.save_config_now();
             }
             let mut drained = Vec::new();
             while let Ok(ev) = rx.try_recv() {
@@ -973,89 +1253,244 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
     }
 
     window.present();
+    // Keep keyboard arrows stepping moves immediately rather than showing an
+    // unintended focus rectangle on e2 until the user presses Tab.
+    gtk::prelude::GtkWindowExt::set_focus(&window, gtk::Widget::NONE);
+    if let Some(warning) = startup_warning {
+        rt.borrow().show_toast(&warning);
+    }
+
+    maybe_schedule_look_screenshot(&rt, &window, &switcher, &brand_label, &study_view);
+}
+
+/// Supports Omarchy's `omarchy agent look app` offscreen screenshot protocol
+/// when `OMARCHY_LOOK_SCREENSHOT` names an output PNG path.
+fn maybe_schedule_look_screenshot(
+    rt: &Rc<RefCell<AppRuntime>>,
+    window: &adw::ApplicationWindow,
+    switcher: &adw::ViewSwitcher,
+    brand_label: &gtk::Label,
+    study_view: &Rc<StudyView>,
+) {
+    let Some(out_path) = std::env::var_os("OMARCHY_LOOK_SCREENSHOT").map(PathBuf::from) else {
+        return;
+    };
+    let (w, h) = std::env::var("OMARCHY_LOOK_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (ws, hs) = s.split_once('x')?;
+            Some((ws.parse::<i32>().ok()?, hs.parse::<i32>().ok()?))
+        })
+        .map(|(w, h)| (w.clamp(320, 3840), h.clamp(320, 2160)))
+        .unwrap_or((1280, 800));
+    let delay_ms = std::env::var("OMARCHY_LOOK_DELAY_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(400)
+        .clamp(100, 20_000);
+    let keys = std::env::var("OMARCHY_LOOK_KEYS").unwrap_or_default();
+
+    window.set_default_size(w, h);
+    window.set_size_request(w, h);
+    // Apply exact breakpoint state deterministically when rendering offscreen without frame ticks.
+    if w <= 960 {
+        switcher.set_policy(adw::ViewSwitcherPolicy::Narrow);
+        brand_label.set_visible(false);
+    }
+    study_view.disable_transitions_for_capture();
+    study_view.set_layout_width(w <= 760, w <= 1100);
+
+    // Apply optional scripted actions early so async engine/explorer jobs can settle before capture.
+    if !keys.trim().is_empty() {
+        let rt_keys = Rc::clone(rt);
+        let win_keys = window.clone();
+        glib::timeout_add_local_once(Duration::from_millis(80), move || {
+            apply_look_actions(&rt_keys, &win_keys, &keys);
+        });
+    }
+
+    let rt_cap = Rc::clone(rt);
+    let win_cap = window.clone();
+    glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+        use gtk::prelude::GskRendererExt;
+        // Allocate twice so idle stage-inset alignment callbacks settle into exact layout.
+        for _ in 0..3 {
+            win_cap.allocate(w, h, -1, None);
+            while glib::MainContext::default().pending() {
+                glib::MainContext::default().iteration(false);
+            }
+        }
+        win_cap.allocate(w, h, -1, None);
+
+        let snap = gtk::Snapshot::new();
+        let bounds = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+        let (r, g, b) = rt_cap
+            .borrow()
+            .theme
+            .as_ref()
+            .map(|t| t.palette().background.to_floats())
+            .unwrap_or((0.15, 0.15, 0.16));
+        snap.append_color(&gdk::RGBA::new(r as f32, g as f32, b as f32, 1.0), &bounds);
+
+        let mut child = win_cap.first_child();
+        while let Some(c) = child {
+            if c.is_visible() {
+                win_cap.snapshot_child(&c, &snap);
+            }
+            child = c.next_sibling();
+        }
+        if let Some(node) = snap.to_node() {
+            let renderer = gtk::gsk::CairoRenderer::new();
+            if renderer.realize(gdk::Surface::NONE).is_ok() {
+                let tex = renderer.render_texture(&node, Some(&bounds));
+                if let Err(err) = tex.save_to_png(&out_path) {
+                    eprintln!("chess-study: failed saving screenshot: {err}");
+                }
+                renderer.unrealize();
+            }
+        }
+        rt_cap.borrow_mut().shutdown();
+        if let Some(dialog) = win_cap.visible_dialog() {
+            dialog.force_close();
+        }
+        win_cap.close();
+        if let Some(app) = win_cap.application() {
+            app.quit();
+        }
+    });
+}
+
+fn apply_look_actions(rt: &Rc<RefCell<AppRuntime>>, win: &adw::ApplicationWindow, spec: &str) {
+    for tok in spec.split_whitespace() {
+        match tok {
+            "Ctrl+K" => open_palette(rt),
+            "Ctrl+," => open_settings(rt),
+            "?" => palette::show_shortcuts_dialog(win),
+            "Ctrl+1" => rt.borrow().switch_hub(Hub::Study),
+            "Ctrl+2" => rt.borrow().switch_hub(Hub::Games),
+            "Ctrl+3" => rt.borrow().switch_hub(Hub::Train),
+            "Ctrl+4" => rt.borrow().switch_hub(Hub::Repertoire),
+            "f" | "F" => handle_study_action(rt, StudyAction::FlipBoard),
+            "e" | "E" => {
+                let next = !rt.borrow().study.engine_enabled;
+                handle_study_action(rt, StudyAction::EngineToggle(next));
+            }
+            "ArrowLeft" | "Left" | "h" => handle_study_action(rt, StudyAction::StepPrev),
+            "ArrowRight" | "Right" | "l" => handle_study_action(rt, StudyAction::StepNext),
+            "Home" => handle_study_action(rt, StudyAction::StepFirst),
+            "End" => handle_study_action(rt, StudyAction::StepLast),
+            "tab:moves" => handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Moves)),
+            "tab:explorer" => handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Explorer)),
+            "tab:engine" => handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Engine)),
+            "tab:review" => handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Review)),
+            "review:run" => handle_study_action(rt, StudyAction::StartGameReview),
+            _ if tok.starts_with("open:") => {
+                let rest = &tok[5..];
+                let (id_s, node_s) = rest.split_once('@').unwrap_or((rest, "0"));
+                if let (Ok(id), Ok(node)) = (id_s.parse::<i64>(), node_s.parse::<usize>()) {
+                    handle_study_action(rt, StudyAction::ExplorerOpenGame(id, node));
+                }
+            }
+            _ if tok.starts_with("move:") => {
+                handle_study_action(rt, StudyAction::PlayUci(tok[5..].to_string()));
+            }
+            _ => {}
+        }
+    }
 }
 
 fn is_typing_focus(window: &adw::ApplicationWindow) -> bool {
     let Some(focus) = gtk::prelude::GtkWindowExt::focus(window) else {
         return false;
     };
-    focus.is::<gtk::Editable>()
-        || focus.is::<gtk::Text>()
-        || focus.is::<gtk::Entry>()
-        || focus.is::<gtk::SearchEntry>()
-        || focus.is::<gtk::TextView>()
+    focus.is::<gtk::Editable>() || focus.is::<gtk::TextView>()
 }
 
 fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
     match action {
         StudyAction::PlayUci(uci) => {
             let mut r = rt.borrow_mut();
+            if r.study.is_engine_turn_to_play() {
+                return;
+            }
+            let prev_len = r.study.game.nodes.len();
             match r.study.play_uci(&uci) {
-                Ok(_) => r.on_position_changed(true),
+                Ok(_) => {
+                    let added_node = r.study.game.nodes.len() != prev_len;
+                    r.on_position_changed(added_node, true);
+                }
                 Err(err) => r.show_toast(&err),
             }
         }
         StudyAction::SelectNode(id) => {
             let mut r = rt.borrow_mut();
             if r.study.select_node(id) {
-                r.on_position_changed(true);
+                r.on_position_changed(false, false);
             }
         }
         StudyAction::StepFirst => {
             let mut r = rt.borrow_mut();
             if r.study.step_first() {
-                r.on_position_changed(true);
+                r.on_position_changed(false, false);
             }
         }
         StudyAction::StepPrev => {
             let mut r = rt.borrow_mut();
             if r.study.step_prev() {
-                r.on_position_changed(true);
+                r.on_position_changed(false, false);
             }
         }
         StudyAction::StepNext => {
             let mut r = rt.borrow_mut();
             if r.study.step_next() {
-                r.on_position_changed(true);
+                r.on_position_changed(false, false);
             }
         }
         StudyAction::StepLast => {
             let mut r = rt.borrow_mut();
             if r.study.step_last() {
-                r.on_position_changed(true);
+                r.on_position_changed(false, false);
             }
         }
         StudyAction::FlipBoard => {
             let mut r = rt.borrow_mut();
             r.study.orientation = r.study.orientation.flip();
-            r.sync_study(false);
+            r.sync_study(SyncFlags::BOARD_ONLY);
         }
         StudyAction::ToggleEvalBar => {
             let mut r = rt.borrow_mut();
             let next = !r.study.show_eval_bar;
             r.study.show_eval_bar = next;
             r.config.borrow_mut().show_eval_bar = next;
-            r.save_config();
+            r.schedule_config_save();
             if next && !r.study.engine_enabled {
                 r.pending_rail_at = Some(Instant::now() + Duration::from_millis(80));
             } else if !next {
-                r.engine_svc.cancel_rail();
+                if let Some(ref svc) = r.engine_svc {
+                    svc.cancel_rail();
+                }
                 r.pending_rail_at = None;
             }
-            r.sync_study(false);
+            r.sync_study(SyncFlags::BOARD_ONLY);
         }
         StudyAction::SwitchTab(tab) => {
             let mut r = rt.borrow_mut();
             r.study.active_tab = tab;
             if tab == StudyTab::Explorer {
+                r.study.explorer_result = None;
                 r.trigger_explorer();
             }
-            r.sync_study(false);
+            r.sync_study(SyncFlags {
+                explorer: tab == StudyTab::Explorer,
+                engine: tab == StudyTab::Engine,
+                review: tab == StudyTab::Review,
+                rebuild_moves: false,
+            });
         }
         StudyAction::NewBoard => {
             let mut r = rt.borrow_mut();
             r.study.new_board();
-            r.on_position_changed(true);
+            r.on_position_changed(true, false);
         }
         StudyAction::PromptSetFen => prompt_set_fen(rt),
         StudyAction::CopyFen => {
@@ -1068,27 +1503,48 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
         StudyAction::ExportPgn => prompt_export_pgn(rt),
         StudyAction::SaveLineToRepertoire => prompt_save_repertoire_line(rt),
         StudyAction::CommentChanged(text) => {
-            rt.borrow_mut().study.set_current_comment(text);
+            let mut r = rt.borrow_mut();
+            let was_empty = r.study.current_comment().trim().is_empty();
+            let now_empty = text.trim().is_empty();
+            r.study.set_current_comment(text);
+            if was_empty != now_empty {
+                r.sync_study(SyncFlags {
+                    rebuild_moves: true,
+                    ..SyncFlags::BOARD_ONLY
+                });
+            }
         }
         StudyAction::ExplorerSelectDb(name) => {
             let mut r = rt.borrow_mut();
             r.study.explorer_db = Some(name.clone());
+            r.study.explorer_result = None;
             r.config.borrow_mut().default_database = Some(name);
-            r.save_config();
+            r.schedule_config_save();
             r.trigger_explorer();
-            r.sync_study(false);
+            r.sync_study(SyncFlags {
+                explorer: true,
+                ..SyncFlags::BOARD_ONLY
+            });
         }
         StudyAction::ExplorerSetScope(scope) => {
             let mut r = rt.borrow_mut();
             r.study.explorer_scope = scope;
+            r.study.explorer_result = None;
             r.trigger_explorer();
-            r.sync_study(false);
+            r.sync_study(SyncFlags {
+                explorer: true,
+                ..SyncFlags::BOARD_ONLY
+            });
         }
         StudyAction::ExplorerToggleVariations(enabled) => {
             let mut r = rt.borrow_mut();
             r.study.explorer_variations = enabled;
+            r.study.explorer_result = None;
             r.trigger_explorer();
-            r.sync_study(false);
+            r.sync_study(SyncFlags {
+                explorer: true,
+                ..SyncFlags::BOARD_ONLY
+            });
         }
         StudyAction::ExplorerOpenGame(game_id, target_node) => {
             let mut r = rt.borrow_mut();
@@ -1099,7 +1555,11 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
                     let col = r.study.explorer_db.clone();
                     r.study
                         .load_game(Some(game_id), col, game, target_node, saved_review, None);
-                    r.on_position_changed(true);
+                    if r.study.active_tab == StudyTab::Explorer || r.study.review_summary.is_none()
+                    {
+                        r.study.active_tab = StudyTab::Moves;
+                    }
+                    r.on_position_changed(true, false);
                 }
                 Err(err) => r.show_toast(&format!("Could not load game: {err}")),
             }
@@ -1108,33 +1568,44 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             let mut r = rt.borrow_mut();
             r.study.engine_enabled = enabled;
             if enabled {
-                r.engine_svc.cancel_rail();
+                if let Some(ref svc) = r.engine_svc {
+                    svc.cancel_rail();
+                }
                 r.pending_rail_at = None;
                 r.trigger_analyze();
             } else {
-                r.engine_svc.cancel_analyze();
+                if let Some(ref svc) = r.engine_svc {
+                    svc.cancel_analyze();
+                }
                 r.study.engine_gen.bump();
+                r.study.engine_result = None;
                 if r.effective_engine().is_some() {
                     r.study.engine_state = EngineWorkerState::Idle;
                 }
             }
-            r.sync_study(false);
+            r.sync_study(SyncFlags {
+                engine: true,
+                ..SyncFlags::BOARD_ONLY
+            });
         }
         StudyAction::EngineSetMultiPv(n) => {
             let mut r = rt.borrow_mut();
             let clamped = n.clamp(1, 3);
             r.study.multipv = clamped;
             r.config.borrow_mut().engine_multipv = clamped;
-            r.save_config();
+            r.schedule_config_save();
             if r.study.engine_enabled {
                 r.trigger_analyze();
             }
-            r.sync_study(false);
+            r.sync_study(SyncFlags {
+                engine: true,
+                ..SyncFlags::BOARD_ONLY
+            });
         }
         StudyAction::EngineAppendPv(pv) => {
             let mut r = rt.borrow_mut();
             if let Ok(Some(_)) = r.study.append_pv(&pv, 6) {
-                r.on_position_changed(true);
+                r.on_position_changed(true, false);
             }
         }
         StudyAction::PlayVsEngineStart(mode) => {
@@ -1151,13 +1622,22 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             if r.study.is_engine_turn_to_play() {
                 r.trigger_play_reply();
             }
-            r.sync_study(false);
+            r.sync_study(SyncFlags {
+                engine: true,
+                ..SyncFlags::BOARD_ONLY
+            });
         }
         StudyAction::PlayVsEngineStop => {
             let mut r = rt.borrow_mut();
             r.study.play_vs_engine = None;
-            r.engine_svc.cancel_play();
-            r.sync_study(false);
+            r.study.play_gen.bump();
+            if let Some(ref svc) = r.engine_svc {
+                svc.cancel_play();
+            }
+            r.sync_study(SyncFlags {
+                engine: true,
+                ..SyncFlags::BOARD_ONLY
+            });
         }
         StudyAction::StartGameReview => {
             rt.borrow_mut().start_game_review();
@@ -1166,7 +1646,7 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             let target = rt.borrow_mut().study.back_link.take();
             if let Some(link) = target {
                 rt.borrow().switch_hub(link.hub);
-                rt.borrow().sync_study(false);
+                rt.borrow().sync_study(SyncFlags::BOARD_ONLY);
             }
         }
     }
@@ -1174,6 +1654,9 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
 
 fn open_palette(rt: &Rc<RefCell<AppRuntime>>) {
     let parent = rt.borrow().window.clone();
+    if parent.visible_dialog().is_some() {
+        return;
+    }
     let rt_cb = Rc::clone(rt);
     palette::show_command_palette(&parent, move |cmd| match cmd {
         CommandId::GoStudy => rt_cb.borrow().switch_hub(Hub::Study),
@@ -1225,6 +1708,9 @@ fn open_settings(rt: &Rc<RefCell<AppRuntime>>) {
         let r = rt.borrow();
         (r.window.clone(), r.paths.clone(), Rc::clone(&r.config))
     };
+    if parent.visible_dialog().is_some() {
+        return;
+    }
     let rt_change = Rc::clone(rt);
     let rt_imp = Rc::clone(rt);
     settings::show_preferences(
@@ -1234,17 +1720,28 @@ fn open_settings(rt: &Rc<RefCell<AppRuntime>>) {
         move || {
             let mut r = rt_change.borrow_mut();
             let mode = r.config.borrow().theme_mode;
-            r.theme.set_mode(mode);
+            let theme_changed = r.theme.as_mut().is_some_and(|t| t.set_mode(mode));
             let has_engine = r.effective_engine().is_some();
             if !has_engine {
                 r.study.engine_enabled = false;
+                r.study.engine_result = None;
+                r.study.play_vs_engine = None;
+                r.study.play_gen.bump();
+                r.pending_rail_at = None;
                 r.study.engine_state = EngineWorkerState::Unset;
-                r.engine_svc.cancel_all();
+                if let Some(ref svc) = r.engine_svc {
+                    svc.cancel_all();
+                }
             } else if matches!(r.study.engine_state, EngineWorkerState::Unset) {
                 r.study.engine_state = EngineWorkerState::Idle;
             }
-            r.save_config();
-            r.sync_study(false);
+            r.schedule_config_save();
+            r.sync_study(SyncFlags {
+                rebuild_moves: false,
+                explorer: theme_changed,
+                engine: true,
+                review: theme_changed,
+            });
         },
         move || prompt_import_pgn(&rt_imp),
     );
@@ -1271,7 +1768,7 @@ fn prompt_set_fen(rt: &Rc<RefCell<AppRuntime>>) {
         .margin_bottom(16)
         .build();
     let entry = gtk::Entry::builder()
-        .text(&current)
+        .text(current)
         .placeholder_text(chess::START_FEN)
         .build();
     let err_lbl = gtk::Label::builder()
@@ -1297,10 +1794,18 @@ fn prompt_set_fen(rt: &Rc<RefCell<AppRuntime>>) {
         let dialog = dialog.clone();
         move || {
             let text = entry.text().to_string();
-            let mut r = rt.borrow_mut();
-            match r.study.set_fen(&text) {
+            let res = {
+                let mut r = rt.borrow_mut();
+                match r.study.set_fen(&text) {
+                    Ok(()) => {
+                        r.on_position_changed(true, false);
+                        Ok(())
+                    }
+                    Err(msg) => Err(msg),
+                }
+            };
+            match res {
                 Ok(()) => {
-                    r.on_position_changed(true);
                     dialog.close();
                 }
                 Err(msg) => {
@@ -1401,8 +1906,14 @@ fn prompt_save_repertoire_line(rt: &Rc<RefCell<AppRuntime>>) {
         .margin_bottom(16)
         .build();
     let title_entry = gtk::Entry::builder()
-        .text(&suggested_title)
+        .text(suggested_title)
         .placeholder_text("Chapter title")
+        .build();
+    let err_lbl = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["caption", "error"])
         .build();
     let side_group = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -1428,25 +1939,44 @@ fn prompt_save_repertoire_line(rt: &Rc<RefCell<AppRuntime>>) {
         .build();
     box_.append(&title_entry);
     box_.append(&side_group);
+    box_.append(&err_lbl);
     box_.append(&save_btn);
     toolbar.set_content(Some(&box_));
     dialog.set_child(Some(&toolbar));
 
-    let rt = Rc::clone(rt);
-    let dialog_ref = dialog.clone();
-    save_btn.connect_clicked(move |_| {
-        let title = title_entry.text().to_string();
-        let side = if w_btn.is_active() { "white" } else { "black" };
-        let db = rt.borrow().paths.database.clone();
-        match store::save_chapter(&db, None, &title, side, &pgn) {
-            Ok(_) => {
-                rt.borrow()
-                    .show_toast(&format!("Saved repertoire chapter \"{title}\"."));
-                dialog_ref.close();
+    let submit = {
+        let rt = Rc::clone(rt);
+        let dialog_ref = dialog.clone();
+        let entry = title_entry.clone();
+        let w_btn = w_btn.clone();
+        let err_lbl = err_lbl.clone();
+        move || {
+            let title = entry.text().trim().to_string();
+            if title.is_empty() {
+                err_lbl.set_label("Enter a title for this repertoire chapter.");
+                err_lbl.set_visible(true);
+                return;
             }
-            Err(err) => rt.borrow().show_toast(&err),
+            let side = if w_btn.is_active() { "white" } else { "black" };
+            let db = rt.borrow().paths.database.clone();
+            match store::save_chapter(&db, None, &title, side, &pgn) {
+                Ok(_) => {
+                    dialog_ref.close();
+                    rt.borrow()
+                        .show_toast(&format!("Saved repertoire chapter \"{title}\"."));
+                }
+                Err(err) => {
+                    err_lbl.set_label(&err);
+                    err_lbl.set_visible(true);
+                }
+            }
         }
-    });
+    };
+    {
+        let s = submit.clone();
+        save_btn.connect_clicked(move |_| s());
+    }
+    title_entry.connect_activate(move |_| submit());
     dialog.present(Some(&parent));
     title_entry.grab_focus();
 }

@@ -184,8 +184,18 @@ impl PublicApi for CurlApi {
         cancel: &AtomicBool,
     ) -> Result<Response> {
         cancelled(cancel)?;
-        if !url.starts_with("https://api.chess.com/pub/player/")
-            || url.contains(['\r', '\n', '?', '#'])
+        const PREFIX: &str = "https://api.chess.com/pub/player/";
+        const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+        let Some(suffix) = url.strip_prefix(PREFIX) else {
+            return Err("Only public Chess.com player endpoints are allowed".into());
+        };
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/'))
+            || suffix
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         {
             return Err("Only public Chess.com player endpoints are allowed".into());
         }
@@ -197,13 +207,11 @@ impl PublicApi for CurlApi {
             "curl"
         };
         let mut command = Command::new(curl);
-        let user = url
-            .trim_start_matches("https://api.chess.com/pub/player/")
-            .split('/')
-            .next()
-            .unwrap_or("");
+        let user = suffix.split('/').next().unwrap_or("");
         command
             .args([
+                "--disable",
+                "--globoff",
                 "--silent",
                 "--show-error",
                 "--compressed",
@@ -226,11 +234,14 @@ impl PublicApi for CurlApi {
             .arg(&files.headers)
             .args(["--write-out", "%{http_code}"]);
         for (name, value) in [("If-None-Match", etag), ("If-Modified-Since", modified)] {
-            if let Some(value) = value.filter(|v| !v.contains(['\r', '\n']) && v.len() < 500) {
+            if let Some(value) =
+                value.filter(|v| v.len() < 500 && !v.bytes().any(|b| b < 0x20 || b == 0x7f))
+            {
                 command.arg("--header").arg(format!("{name}: {value}"));
             }
         }
         let mut process = command
+            .arg("--")
             .arg(url)
             .stdout(Stdio::piped())
             .stderr(Stdio::from(stderr_file))
@@ -256,6 +267,10 @@ impl PublicApi for CurlApi {
         if !output.status.success() {
             let stderr = std::fs::read_to_string(&files.stderr).unwrap_or_default();
             return Err(format!("Chess.com connection failed: {}", stderr.trim()));
+        }
+        let body_len = std::fs::metadata(&files.body).map(|m| m.len()).unwrap_or(0);
+        if body_len > MAX_BODY_BYTES {
+            return Err("Chess.com response exceeds 64 MiB limit".into());
         }
         let mut response = Response {
             status: String::from_utf8_lossy(&output.stdout)
@@ -677,8 +692,7 @@ pub fn import_archive_with_aliases(
     cancel: &AtomicBool,
 ) -> Result<(u64, u64, u64, u64)> {
     let games = body["games"].as_array().ok_or("Archive has no game list")?;
-    let mut db = store::open(path)?;
-    db.busy_timeout(Duration::from_secs(30)).map_err(err)?;
+    let mut db = store::open_with_timeout(path, Duration::from_secs(30))?;
     db.execute_batch("BEGIN IMMEDIATE").map_err(err)?;
     let (mut imported, mut existing, mut skipped, mut failed) = (0, 0, 0, 0);
     let mut issues = vec![];

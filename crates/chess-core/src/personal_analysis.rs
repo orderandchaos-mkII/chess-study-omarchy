@@ -10,6 +10,21 @@ use std::{
 };
 type Result<T> = std::result::Result<T, String>;
 const VERSION: i64 = 4;
+
+fn hash_file_sha256(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Evaluation {
     pub cp_white: Option<i32>,
@@ -176,10 +191,7 @@ pub fn analyze_game_with_session(
     if line.len() < 2 {
         return Err("This game has no moves to analyse".into());
     }
-    let engine_hash = format!(
-        "{:x}",
-        Sha256::digest(std::fs::read(executable).map_err(|e| e.to_string())?)
-    );
+    let engine_hash = hash_file_sha256(executable)?;
     let nodes = 100_000u64;
     if let Some(data) = load(path, id)?
         && data["engine_sha256"] == engine_hash

@@ -89,7 +89,20 @@ pub fn write_wav_atomic(
     channels: u16,
     samples: &[i16],
 ) -> Result<usize, String> {
-    let bytes = encode_wav_bytes(sample_rate, channels, samples)?;
+    let data_bytes = samples
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| "WAV sample count overflow".to_string())?;
+    let total_bytes = CANONICAL_HEADER_BYTES
+        .checked_add(data_bytes)
+        .ok_or_else(|| "WAV file size overflow".to_string())?;
+    if sample_rate == 0 || channels == 0 {
+        return Err("WAV sample rate and channel count must be non-zero".into());
+    }
+    if total_bytes > MAX_RECORDING_BYTES {
+        return Err("WAV recording exceeds 32 MiB limit".into());
+    }
+    let header = encode_wav_header(sample_rate, channels, data_bytes as u32)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -97,17 +110,45 @@ pub fn write_wav_atomic(
     fs::create_dir_all(parent).map_err(|e| format!("failed to create audio dir: {e}"))?;
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
-    let tmp_name = format!(
-        ".tmp-{}-{}.wav",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let tmp_path = parent.join(tmp_name);
+    let mut opened = None;
+    for _ in 0..32 {
+        let tmp_name = format!(
+            ".tmp-{}-{}.wav",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let candidate = parent.join(tmp_name);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create temp WAV file: {e}")),
+        }
+    }
+    let (tmp_path, file) =
+        opened.ok_or_else(|| "failed to allocate unique temp WAV file".to_string())?;
     let write_res = (|| -> Result<(), String> {
-        let mut file =
-            File::create(&tmp_path).map_err(|e| format!("failed to create temp WAV file: {e}"))?;
-        file.write_all(&bytes)
-            .map_err(|e| format!("failed to write WAV data: {e}"))?;
+        let mut writer = std::io::BufWriter::new(file);
+        writer
+            .write_all(&header)
+            .map_err(|e| format!("failed to write WAV header: {e}"))?;
+        for &sample in samples {
+            writer
+                .write_all(&sample.to_le_bytes())
+                .map_err(|e| format!("failed to write WAV data: {e}"))?;
+        }
+        let file = writer
+            .into_inner()
+            .map_err(|e| format!("failed to flush WAV buffer: {}", e.error()))?;
         file.sync_all()
             .map_err(|e| format!("failed to flush WAV file: {e}"))?;
         drop(file);
@@ -118,7 +159,34 @@ pub fn write_wav_atomic(
         let _ = fs::remove_file(&tmp_path);
     }
     write_res?;
-    Ok(bytes.len())
+    Ok(total_bytes)
+}
+
+fn encode_wav_header(sample_rate: u32, channels: u16, data_size: u32) -> Result<[u8; 44], String> {
+    let block_align = channels
+        .checked_mul(2)
+        .ok_or_else(|| "WAV channel count overflow".to_string())?;
+    let byte_rate = sample_rate
+        .checked_mul(u32::from(block_align))
+        .ok_or_else(|| "WAV byte rate overflow".to_string())?;
+    let riff_size = 36u32
+        .checked_add(data_size)
+        .ok_or_else(|| "WAV RIFF size overflow".to_string())?;
+    let mut header = [0u8; 44];
+    header[0..4].copy_from_slice(b"RIFF");
+    header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    header[8..12].copy_from_slice(b"WAVE");
+    header[12..16].copy_from_slice(b"fmt ");
+    header[16..20].copy_from_slice(&16u32.to_le_bytes());
+    header[20..22].copy_from_slice(&1u16.to_le_bytes());
+    header[22..24].copy_from_slice(&channels.to_le_bytes());
+    header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    header[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    header[32..34].copy_from_slice(&block_align.to_le_bytes());
+    header[34..36].copy_from_slice(&16u16.to_le_bytes());
+    header[36..40].copy_from_slice(b"data");
+    header[40..44].copy_from_slice(&data_size.to_le_bytes());
+    Ok(header)
 }
 
 /// Decodes a PCM16 RIFF/WAVE buffer, skipping optional non-PCM metadata chunks.
@@ -191,11 +259,28 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<WavData, String> {
 
 /// Reads and validates a PCM16 WAV file from disk (enforcing the 32 MiB cap).
 pub fn read_wav(path: &Path) -> Result<WavData, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
-    if meta.len() as usize > MAX_RECORDING_BYTES {
+    use std::io::Read;
+    let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "WAV path is not a regular file: {}",
+            path.display()
+        ));
+    }
+    let limit = MAX_RECORDING_BYTES as u64;
+    if meta.len() > limit {
         return Err("WAV file exceeds 32 MiB limit".into());
     }
-    let bytes = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut bytes = Vec::with_capacity(meta.len().min(limit) as usize);
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if bytes.len() > MAX_RECORDING_BYTES {
+        return Err("WAV file exceeds 32 MiB limit".into());
+    }
     decode_wav_bytes(&bytes)
 }
 

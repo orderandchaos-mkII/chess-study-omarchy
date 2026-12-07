@@ -386,22 +386,26 @@ pub fn start(c: &Connection, owner: i64, kind: &str, now: i64) -> Result<Option<
         return Ok(None);
     };
     let e: Exercise = serde_json::from_str(&data).map_err(err)?;
-    c.execute(
-        "INSERT INTO gym_attempts(owner,card,mode,data,created,state) VALUES(?1,?2,?3,?4,?5,?6)",
-        params![
-            owner,
-            card,
-            kind,
-            data,
-            now,
-            if kind == "tactics" && e.tactic.is_none() {
-                "preparing"
-            } else {
-                "choosing"
-            }
-        ],
-    )
-    .map_err(err)?;
+    let inserted = c
+        .execute(
+            "INSERT OR IGNORE INTO gym_attempts(owner,card,mode,data,created,state) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                owner,
+                card,
+                kind,
+                data,
+                now,
+                if kind == "tactics" && e.tactic.is_none() {
+                    "preparing"
+                } else {
+                    "choosing"
+                }
+            ],
+        )
+        .map_err(err)?;
+    if inserted == 0 {
+        return unfinished_attempt(c, owner, kind);
+    }
     Ok(Some(c.last_insert_rowid()))
 }
 /// Returns the attempt to display and whether it needs an engine check.
@@ -586,7 +590,15 @@ pub fn submit(
     if a.mode == "tactics" && !reveal {
         return tactics::submit(c, &a, &current, uci, now);
     }
-    c.execute("UPDATE gym_attempts SET state='checking',uci=?3 WHERE owner=?1 AND id=?2 AND state='choosing'",params![owner,id,if reveal{""}else{uci}]).map_err(err)?;
+    let changed = c
+        .execute(
+            "UPDATE gym_attempts SET state='checking',uci=?3 WHERE owner=?1 AND id=?2 AND state='choosing'",
+            params![owner, id, if reveal { "" } else { uci }],
+        )
+        .map_err(err)?;
+    if changed == 0 {
+        return Ok(false);
+    }
     let e = &a.exercise;
     let known =
         if reveal {

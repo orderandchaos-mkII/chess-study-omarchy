@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Native GTK 4 / Libadwaita chess study workspace for Omarchy"
 arch=('x86_64' 'aarch64')
 url="https://github.com/orderandchaos-mkII/chess-study-omarchy"
-license=('MIT')
+license=('MIT' 'GPL-2.0-or-later' 'Apache-2.0' 'CC0-1.0')
 depends=('gtk4' 'libadwaita' 'curl')
 makedepends=('cargo' 'pkgconf')
 optdepends=(
@@ -19,7 +19,7 @@ build() {
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --release --locked --workspace
-  cargo build --release --manifest-path crates/chess-app/Cargo.toml
+  cargo build --release --locked --manifest-path crates/chess-app/Cargo.toml
 }
 
 check() {

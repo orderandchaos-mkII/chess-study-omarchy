@@ -46,7 +46,7 @@ cd packaging/arch && makepkg -si
 - **Config:** `$XDG_CONFIG_HOME/chess-study/config.toml` → `~/.config/chess-study/config.toml`
 - **Assets override:** `$CHESS_STUDY_ASSETS` (auto-detects `/usr/share/chess-study` and repo-relative `assets/`)
 - **Engine override:** `$CHESS_STUDY_ENGINE` (auto-detects `/usr/bin/stockfish`, `/usr/local/bin/stockfish`, `/opt/homebrew/bin/stockfish`, or `PATH`)
-- **Theme override:** `$OMARCHY_THEME_DIR/colors.toml` (auto-detects `~/.config/omarchy/current/theme/colors.toml` and `~/.local/state/omarchy/current/theme/colors.toml`)
+- **Theme override:** `$OMARCHY_THEME_DIR/colors.toml` (auto-detects `~/.local/state/omarchy/current/theme/colors.toml`, with fallback to legacy `~/.config/omarchy/current/theme/colors.toml`)
 
 ## Database Compatibility
 
@@ -54,7 +54,7 @@ cd packaging/arch && makepkg -si
 
 ## Omarchy Theme Hook (Optional)
 
-Install `packaging/arch/omarchy-theme-set.hook` to `~/.config/omarchy/hooks/theme-set` (`chmod +x`) to push instant `SIGUSR1` reloads on `Super + Alt + Space` theme switches:
+Install `packaging/arch/omarchy-theme-set.hook` as a drop-in hook so existing Omarchy hooks are preserved (`install -Dm755 packaging/arch/omarchy-theme-set.hook ~/.config/omarchy/hooks/theme-set.d/chess-study`) to push instant `SIGUSR1` reloads on `Super + Alt + Space` theme switches:
 
 ```sh
 #!/bin/sh

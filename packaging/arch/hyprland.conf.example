@@ -1,9 +1,14 @@
 # Optional Hyprland window rules for Chess Study
-# Copy desired lines into ~/.config/hypr/hyprland.conf (or omarchy overrides).
+# Copy desired lines into your Hyprland config override.
+#
+# Note: Preferences, Command Palette, and Keyboard Shortcuts use Libadwaita
+# AdwDialog (in-window modal sheets), so no separate dialog float rules are needed.
 
-# Keep board focus crisp with clean tiling defaults
-windowrulev2 = opacity 1.0 override 0.98 override, class:^(dev\.orderandchaos\.ChessStudy)$
+# Hyprland 0.53+ syntax — keep the chessboard crisp and opaque while tiling:
+windowrule = opacity 1.0 override 0.98 override, match:class ^(dev\.orderandchaos\.ChessStudy)$
 
-# Optional: float Settings / Command Palette dialogs centered
-windowrulev2 = float, class:^(dev\.orderandchaos\.ChessStudy)$, title:^(Preferences|Keyboard Shortcuts)$
-windowrulev2 = center, class:^(dev\.orderandchaos\.ChessStudy)$, title:^(Preferences|Keyboard Shortcuts)$
+# Omarchy Lua config (~/.config/hypr/windows.lua) equivalent:
+# o.window("^dev\\.orderandchaos\\.ChessStudy$", { opacity = "1.0 override 0.98 override" })
+
+# Legacy Hyprland (< 0.53) syntax:
+# windowrulev2 = opacity 1.0 override 0.98 override, class:^(dev\.orderandchaos\.ChessStudy)$

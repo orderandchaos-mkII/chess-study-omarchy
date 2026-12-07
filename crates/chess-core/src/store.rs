@@ -166,12 +166,22 @@ fn pooled_for_search(path: &Path) -> Result<PooledConnection> {
     Ok(conn)
 }
 
-pub fn open(path: &Path) -> Result<Connection> {
+pub fn open_with_timeout(path: &Path, timeout: Duration) -> Result<Connection> {
     let conn = Connection::open(path).map_err(err)?;
-    conn.busy_timeout(Duration::from_secs(5)).map_err(err)?;
-    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")
-        .map_err(err)?;
+    conn.busy_timeout(timeout).map_err(err)?;
+    conn.execute_batch("PRAGMA foreign_keys=ON;").map_err(err)?;
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .unwrap_or_default();
+    if !mode.eq_ignore_ascii_case("wal") {
+        conn.execute_batch("PRAGMA journal_mode=WAL;")
+            .map_err(err)?;
+    }
     Ok(conn)
+}
+
+pub fn open(path: &Path) -> Result<Connection> {
+    open_with_timeout(path, Duration::from_secs(5))
 }
 
 pub fn write_transaction(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
@@ -185,9 +195,7 @@ pub fn initialize(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(err)?;
     }
-    let mut db = open(path)?;
-    db.busy_timeout(std::time::Duration::from_secs(60))
-        .map_err(err)?;
+    let mut db = open_with_timeout(path, Duration::from_secs(60))?;
     let initial: u32 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(err)?;
@@ -260,7 +268,7 @@ pub fn initialize(path: &Path) -> Result<()> {
             }
             tx.execute_batch("CREATE INDEX IF NOT EXISTS time_category_date ON game_time_controls(collection,category,date DESC,game_id DESC,result);
                 CREATE INDEX IF NOT EXISTS time_category_result_date ON game_time_controls(collection,category,result,date DESC,game_id DESC);
-                CREATE TRIGGER IF NOT EXISTS time_game_updated AFTER UPDATE OF collection,date,result ON games BEGIN UPDATE game_time_controls SET collection=NEW.collection,date=NEW.date,result=NEW.result WHERE game_id=NEW.id; DELETE FROM filtered_summaries WHERE collection IN (NEW.collection,OLD.collection); END;").map_err(err)?;
+                CREATE TRIGGER IF NOT EXISTS time_game_updated AFTER UPDATE OF collection,date,result ON games BEGIN UPDATE game_time_controls SET collection=NEW.collection,date=NEW.date,result=NEW.result WHERE game_id=NEW.id; DELETE FROM filtered_summaries WHERE collection IN (NEW.collection,OLD.collection); DELETE FROM explorer_summaries WHERE collection IN (NEW.collection,OLD.collection); END;").map_err(err)?;
             if version < 2 {
                 tx.execute_batch("INSERT INTO databases(name,game_count) SELECT collection,COUNT(*) FROM games GROUP BY collection ON CONFLICT(name) DO UPDATE SET game_count=excluded.game_count;").map_err(err)?;
             }
@@ -374,6 +382,7 @@ pub fn initialize(path: &Path) -> Result<()> {
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .map_err(err)?;
         tx.commit().map_err(err)?;
+        let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     }
     let clocks_ready:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE name='time_controls_v1' AND value='complete')",[],|r|r.get(0)).map_err(err)?;
     if !clocks_ready {
@@ -685,6 +694,7 @@ pub fn search(
     let filtered_key = if !cacheable {
         let mut normalized = filters.clone();
         normalized.offset = 0;
+        normalized.games_only = false;
         if positional {
             normalized.fen = Some(
                 chess::position_key(filters.fen.as_deref().unwrap())?
@@ -834,7 +844,7 @@ pub fn search(
         )
     } else if chronological {
         let scope = if filters.variations {
-            ""
+            " AND o.mainline IN (0,1)"
         } else {
             " AND o.mainline=1"
         };
@@ -853,11 +863,9 @@ pub fn search(
         .as_ref()
         .filter(|_| first_page)
         .and_then(|c| c.first_page.as_ref());
-    let mut games = if let Some(page) = cached_page {
-        page.clone()
-    } else {
+    let run_page_query = |db: &Connection| -> Result<Vec<GameSummary>> {
         let mut statement = db.prepare(&sql).map_err(err)?;
-        statement
+        let rows = statement
             .query_map(
                 params_from_iter(if ordered_time {
                     time_values.iter()
@@ -885,29 +893,51 @@ pub fn search(
             )
             .map_err(err)?
             .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(err)?
-    };
-    // Refresh even legacy cached pages from the small covering metadata index.
-    let mut metadata=db.prepare("SELECT COALESCE(t.category,'unknown'),COALESCE(t.source,'unknown'),t.time_control,t.event_time_control,g.plies,EXISTS(SELECT 1 FROM game_analyses a WHERE a.game_id=g.id) FROM games g INDEXED BY game_summary LEFT JOIN game_time_controls t ON t.game_id=g.id WHERE g.id=?").map_err(err)?;
-    for game in &mut games {
-        let (category, source, control, tournament, plies, reviewed) = metadata
-            .query_row([game.id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })
             .map_err(err)?;
-        game.time_category = category;
-        game.time_source = source;
-        game.time_control = control;
-        game.event_time_control = tournament;
-        game.plies = plies;
-        game.reviewed = reviewed;
+        Ok(rows)
+    };
+    let mut from_cache = cached_page.is_some();
+    let mut games = if let Some(page) = cached_page {
+        page.clone()
+    } else {
+        run_page_query(&db)?
+    };
+    // Refresh even legacy cached pages from the small covering metadata index;
+    // fall back to a live page query if a cached game ID was deleted/replaced.
+    let mut metadata=db.prepare("SELECT COALESCE(t.category,'unknown'),COALESCE(t.source,'unknown'),t.time_control,t.event_time_control,g.plies,EXISTS(SELECT 1 FROM game_analyses a WHERE a.game_id=g.id) FROM games g INDEXED BY game_summary LEFT JOIN game_time_controls t ON t.game_id=g.id WHERE g.id=?").map_err(err)?;
+    loop {
+        let mut missing = false;
+        for game in &mut games {
+            let row = metadata
+                .query_row([game.id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .optional()
+                .map_err(err)?;
+            let Some((category, source, control, tournament, plies, reviewed)) = row else {
+                missing = true;
+                break;
+            };
+            game.time_category = category;
+            game.time_source = source;
+            game.time_control = control;
+            game.event_time_control = tournament;
+            game.plies = plies;
+            game.reviewed = reviewed;
+        }
+        if missing && from_cache {
+            from_cache = false;
+            games = run_page_query(&db)?;
+            continue;
+        }
+        break;
     }
     let page_ms = page_started.elapsed().as_secs_f64() * 1000.0;
     let count_started = Instant::now();
@@ -1325,9 +1355,7 @@ fn import_impl(
     repair: bool,
 ) -> Result<ImportProgress> {
     let start = Instant::now();
-    let mut db = open(path)?;
-    db.busy_timeout(std::time::Duration::from_secs(60))
-        .map_err(err)?;
+    let mut db = open_with_timeout(path, Duration::from_secs(60))?;
     let mut reader = Reader::new(File::open(source).map_err(err)?);
     let mut state = ImportProgress::default();
     let mut pending = Vec::new();

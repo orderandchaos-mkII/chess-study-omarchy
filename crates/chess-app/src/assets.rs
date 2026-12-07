@@ -3,14 +3,14 @@
 
 use chess_state::{PieceSet, board::Piece, config::AppPaths};
 use chess_theme::BoardPreset;
-use gtk4::cairo;
+use gtk4::{cairo, gdk, glib};
 use std::collections::HashMap;
 
 const MAX_PIECE_CACHE: usize = 96;
 
 pub struct AssetCache {
     paths: AppPaths,
-    svg_trees: HashMap<(PieceSet, &'static str), resvg::usvg::Tree>,
+    svg_trees: HashMap<(PieceSet, &'static str), Option<resvg::usvg::Tree>>,
     piece_surfaces: HashMap<(PieceSet, &'static str, u32), cairo::ImageSurface>,
     textures: HashMap<&'static str, Option<cairo::ImageSurface>>,
 }
@@ -23,6 +23,18 @@ impl AssetCache {
             piece_surfaces: HashMap::new(),
             textures: HashMap::new(),
         }
+    }
+
+    fn load_tree(&mut self, set: PieceSet, code: &'static str) -> Option<&resvg::usvg::Tree> {
+        if !self.svg_trees.contains_key(&(set, code)) {
+            let loaded = self.paths.piece_svg(set, code).and_then(|svg_path| {
+                let bytes = std::fs::read(svg_path).ok()?;
+                let opts = resvg::usvg::Options::default();
+                resvg::usvg::Tree::from_data(&bytes, &opts).ok()
+            });
+            self.svg_trees.insert((set, code), loaded);
+        }
+        self.svg_trees.get(&(set, code)).and_then(Option::as_ref)
     }
 
     /// Returns a rasterized premultiplied `ARgb32` Cairo surface for `piece` at
@@ -40,14 +52,7 @@ impl AssetCache {
             return self.piece_surfaces.get(&key);
         }
 
-        if !self.svg_trees.contains_key(&(set, code)) {
-            let svg_path = self.paths.piece_svg(set, code)?;
-            let bytes = std::fs::read(&svg_path).ok()?;
-            let opts = resvg::usvg::Options::default();
-            let tree = resvg::usvg::Tree::from_data(&bytes, &opts).ok()?;
-            self.svg_trees.insert((set, code), tree);
-        }
-        let tree = self.svg_trees.get(&(set, code))?;
+        let tree = self.load_tree(set, code)?;
         let surface = rasterize_svg(tree, clamped)?;
 
         if self.piece_surfaces.len() >= MAX_PIECE_CACHE {
@@ -55,6 +60,27 @@ impl AssetCache {
         }
         self.piece_surfaces.insert(key, surface);
         self.piece_surfaces.get(&key)
+    }
+
+    /// Rasterizes a crisp HiDPI `gdk::MemoryTexture` for UI icons (e.g. promotion chooser).
+    pub fn piece_texture(
+        &mut self,
+        set: PieceSet,
+        piece: Piece,
+        pixel_size: u32,
+    ) -> Option<gdk::MemoryTexture> {
+        let clamped = pixel_size.clamp(16, 256);
+        let tree = self.load_tree(set, piece.asset_code())?;
+        let pixmap = render_pixmap(tree, clamped)?;
+        let stride = (clamped as usize) * 4;
+        let bytes = glib::Bytes::from_owned(pixmap.take());
+        Some(gdk::MemoryTexture::new(
+            clamped as i32,
+            clamped as i32,
+            gdk::MemoryFormat::R8g8b8a8Premultiplied,
+            &bytes,
+            stride,
+        ))
     }
 
     /// Returns an optional decoded wood-grain texture for textured board presets.
@@ -75,7 +101,7 @@ impl AssetCache {
     }
 }
 
-fn rasterize_svg(tree: &resvg::usvg::Tree, px: u32) -> Option<cairo::ImageSurface> {
+fn render_pixmap(tree: &resvg::usvg::Tree, px: u32) -> Option<resvg::tiny_skia::Pixmap> {
     let size = tree.size();
     if size.width() <= 0.0 || size.height() <= 0.0 {
         return None;
@@ -88,7 +114,11 @@ fn rasterize_svg(tree: &resvg::usvg::Tree, px: u32) -> Option<cairo::ImageSurfac
     let ty = (px as f32 - size.height() * scale) * 0.5;
     let transform = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
     resvg::render(tree, transform, &mut pixmap.as_mut());
+    Some(pixmap)
+}
 
+fn rasterize_svg(tree: &resvg::usvg::Tree, px: u32) -> Option<cairo::ImageSurface> {
+    let pixmap = render_pixmap(tree, px)?;
     // tiny-skia outputs premultiplied RGBA; Cairo ARgb32 expects native-endian 0xAARRGGBB.
     let mut buf = pixmap.take();
     rgba_to_cairo_argb32(&mut buf);

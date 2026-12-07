@@ -1,81 +1,33 @@
 //! Crisp monochrome vertical evaluation meter (`-6..+6` + forced mate).
 
-use adw::prelude::*;
 use chess_state::{board::Orientation, eval::EvalScore};
 use chess_theme::OmarchyPalette;
-use gtk4::{self as gtk, cairo};
-use libadwaita as adw;
-use std::{cell::RefCell, rc::Rc};
+use gtk4::cairo;
 
-#[derive(Clone)]
-struct EvalBarState {
+/// Renders a rounded vertical monochrome evaluation bar into `cr` inside
+/// `(x, y, width, height)` aligned directly alongside the chessboard.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_eval_bar(
+    cr: &cairo::Context,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
     score: Option<EvalScore>,
     orientation: Orientation,
-    palette: OmarchyPalette,
-}
-
-pub struct EvalBarWidget {
-    area: gtk::DrawingArea,
-    state: Rc<RefCell<EvalBarState>>,
-}
-
-impl EvalBarWidget {
-    pub fn new(palette: OmarchyPalette) -> Self {
-        let area = gtk::DrawingArea::builder()
-            .content_width(28)
-            .width_request(28)
-            .vexpand(true)
-            .build();
-        let state = Rc::new(RefCell::new(EvalBarState {
-            score: None,
-            orientation: Orientation::White,
-            palette,
-        }));
-
-        {
-            let state = Rc::clone(&state);
-            area.set_draw_func(move |_, cr, width, height| {
-                let st = state.borrow();
-                draw_eval_bar(cr, f64::from(width), f64::from(height), &st);
-            });
-        }
-
-        Self { area, state }
-    }
-
-    pub fn widget(&self) -> &gtk::DrawingArea {
-        &self.area
-    }
-
-    pub fn set_visible(&self, visible: bool) {
-        self.area.set_visible(visible);
-    }
-
-    pub fn update(
-        &self,
-        score: Option<EvalScore>,
-        orientation: Orientation,
-        palette: &OmarchyPalette,
-    ) {
-        {
-            let mut st = self.state.borrow_mut();
-            st.score = score;
-            st.orientation = orientation;
-            st.palette = palette.clone();
-        }
-        self.area.queue_draw();
-    }
-}
-
-fn draw_eval_bar(cr: &cairo::Context, width: f64, height: f64, st: &EvalBarState) {
+    palette: &OmarchyPalette,
+) {
     if width < 4.0 || height < 16.0 {
         return;
     }
-    let tokens = st.palette.semantic();
-    let colors = tokens.eval_bar;
-    let white_share = st.score.map(EvalScore::white_share).unwrap_or(0.5);
+    let _ = cr.save();
+    cr.translate(x, y);
 
-    let radius = 5.0_f64.min(width * 0.4);
+    let tokens = palette.semantic();
+    let colors = tokens.eval_bar;
+    let white_share = score.map(EvalScore::white_share).unwrap_or(0.5);
+
+    let radius = 4.0_f64.min(width * 0.35);
     rounded_rect(cr, 0.5, 0.5, width - 1.0, height - 1.0, radius);
     let _ = cr.save();
     cr.clip();
@@ -88,7 +40,7 @@ fn draw_eval_bar(cr: &cairo::Context, width: f64, height: f64, st: &EvalBarState
 
     // White portion (bottom when White oriented, top when flipped)
     let white_h = (height * white_share).clamp(0.0, height);
-    let white_y = match st.orientation {
+    let white_y = match orientation {
         Orientation::White => height - white_h,
         Orientation::Black => 0.0,
     };
@@ -106,10 +58,10 @@ fn draw_eval_bar(cr: &cairo::Context, width: f64, height: f64, st: &EvalBarState
     let _ = cr.stroke();
 
     // Compact numeric readout positioned in the larger half
-    if let Some(score) = st.score {
+    if let Some(score) = score {
         let label = score.format_label();
         let white_ahead = score.clamped_pawns() >= 0.0;
-        let put_bottom = match st.orientation {
+        let put_bottom = match orientation {
             Orientation::White => white_ahead,
             Orientation::Black => !white_ahead,
         };
@@ -120,13 +72,21 @@ fn draw_eval_bar(cr: &cairo::Context, width: f64, height: f64, st: &EvalBarState
         };
         cr.set_source_rgb(tr, tg, tb);
         cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-        cr.set_font_size(if label.len() > 4 { 7.5 } else { 8.5 });
+        let mut font_size = if label.chars().count() > 4 { 7.6 } else { 8.6 };
+        cr.set_font_size(font_size);
+        let max_w = (width - 4.0).max(8.0);
+        if let Ok(ext) = cr.text_extents(&label)
+            && ext.width() > max_w
+        {
+            font_size = (font_size * (max_w / ext.width())).max(6.2);
+            cr.set_font_size(font_size);
+        }
         if let Ok(ext) = cr.text_extents(&label) {
             let tx = (width - ext.width()) * 0.5 - ext.x_bearing();
             let ty = if put_bottom {
-                height - 5.0
+                height - 6.0
             } else {
-                5.0 + ext.height()
+                6.0 - ext.y_bearing()
             };
             cr.move_to(tx, ty);
             let _ = cr.show_text(&label);
@@ -136,11 +96,13 @@ fn draw_eval_bar(cr: &cairo::Context, width: f64, height: f64, st: &EvalBarState
     let _ = cr.restore();
 
     // Hairline border
-    let (fr, fg, fb) = st.palette.foreground.to_floats();
+    let (fr, fg, fb) = palette.foreground.to_floats();
     cr.set_source_rgba(fr, fg, fb, 0.22);
     cr.set_line_width(1.0);
     rounded_rect(cr, 0.5, 0.5, width - 1.0, height - 1.0, radius);
     let _ = cr.stroke();
+
+    let _ = cr.restore();
 }
 
 fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {

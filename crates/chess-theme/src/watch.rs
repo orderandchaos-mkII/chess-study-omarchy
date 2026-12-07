@@ -1,29 +1,68 @@
 //! Live theme reloader watching active Omarchy `colors.toml` (handling symlink
 //! swaps by `omarchy-theme-set` cleanly) plus Unix `SIGUSR1` notifications.
 
-use crate::{OmarchyPalette, ThemeSource, load_active_theme, load_from_dir};
+use crate::{OmarchyPalette, ThemeSource, load_from_dir};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
     time::{Duration, SystemTime},
 };
 
-type Stamp = Option<(Option<PathBuf>, Option<SystemTime>, u64, bool)>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    canonical: Option<PathBuf>,
+    modified: Option<SystemTime>,
+    len: u64,
+    light: bool,
+    generation: Option<String>,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+type Stamp = Option<FileStamp>;
 
 fn dir_stamp(dir: &Path) -> Stamp {
     let colors = dir.join("colors.toml");
     let meta = std::fs::metadata(&colors).ok()?;
     let canonical = std::fs::canonicalize(&colors).ok();
     let light = dir.join("light.mode").exists();
-    Some((canonical, meta.modified().ok(), meta.len(), light))
+    let generation = dir
+        .parent()
+        .and_then(|p| std::fs::read_to_string(p.join("theme.generation")).ok());
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    Some(FileStamp {
+        canonical,
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        light,
+        generation,
+        #[cfg(unix)]
+        dev_ino,
+    })
 }
 
-fn active_stamp() -> Stamp {
+fn read_default_theme() -> (Stamp, Option<OmarchyPalette>) {
+    for (dir, source) in crate::candidate_theme_dirs() {
+        let Some(stamp) = dir_stamp(&dir) else {
+            continue;
+        };
+        if let Ok(palette) = load_from_dir(&dir, source) {
+            return (Some(stamp), Some(palette));
+        }
+    }
+    (None, None)
+}
+
+fn active_stamp_for_default() -> Stamp {
     for (dir, _) in crate::candidate_theme_dirs() {
         if let Some(stamp) = dir_stamp(&dir) {
             return Some(stamp);
@@ -32,11 +71,18 @@ fn active_stamp() -> Stamp {
     None
 }
 
+fn send_latest(tx: &SyncSender<OmarchyPalette>, palette: OmarchyPalette) -> bool {
+    match tx.try_send(palette) {
+        Ok(()) | Err(TrySendError::Full(_)) => true,
+        Err(TrySendError::Disconnected(_)) => false,
+    }
+}
+
 /// Watches an Omarchy theme directory (or default search paths) and emits a new
-/// `OmarchyPalette` whenever `colors.toml`, `light.mode`, the theme symlink, or
-/// a Unix `SIGUSR1` triggers a change.
+/// `OmarchyPalette` whenever `colors.toml`, `light.mode`, `theme.generation`,
+/// the theme directory/symlink, or a Unix `SIGUSR1` triggers a change.
 pub struct ThemeWatcher {
-    stop: Arc<AtomicBool>,
+    stop_pair: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<JoinHandle<()>>,
     #[cfg(unix)]
     sig_id: Option<signal_hook_registry::SigId>,
@@ -45,7 +91,7 @@ pub struct ThemeWatcher {
 
 impl ThemeWatcher {
     /// Starts watching default Omarchy theme locations (`$OMARCHY_THEME_DIR`,
-    /// `~/.config/omarchy/current/theme`, `~/.local/state/omarchy/current/theme`)
+    /// `~/.local/state/omarchy/current/theme`, `~/.config/omarchy/current/theme`)
     /// plus Unix `SIGUSR1`.
     pub fn spawn_default(poll_interval: Duration) -> Result<Self, String> {
         Self::spawn_inner(None, poll_interval, true)
@@ -67,7 +113,7 @@ impl ThemeWatcher {
         listen_sigusr1: bool,
     ) -> Result<Self, String> {
         let interval = poll_interval.max(Duration::from_millis(25));
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
         let sig_flag = Arc::new(AtomicBool::new(false));
 
         #[cfg(unix)]
@@ -86,9 +132,9 @@ impl ThemeWatcher {
         #[cfg(not(unix))]
         let _ = listen_sigusr1;
 
-        let (tx, rx) = mpsc::channel();
-        let stop_thread = Arc::clone(&stop);
-        let handle = thread::Builder::new()
+        let (tx, rx) = mpsc::sync_channel(4);
+        let stop_thread = Arc::clone(&stop_pair);
+        let spawn_result = thread::Builder::new()
             .name("chess-theme-watch".into())
             .spawn(move || {
                 let read_now = || -> (Stamp, Option<OmarchyPalette>) {
@@ -100,38 +146,87 @@ impl ThemeWatcher {
                         });
                         (stamp, palette)
                     } else {
-                        (active_stamp(), Some(load_active_theme()))
+                        read_default_theme()
                     }
                 };
                 let (mut last_stamp, mut last_palette) = read_now();
-                while !stop_thread.load(Ordering::Relaxed) {
-                    thread::sleep(interval);
-                    if stop_thread.load(Ordering::Relaxed) {
+                let mut consecutive_misses: u8 = 0;
+                // Sub-slice wakeups slightly when listening for SIGUSR1 so hook reloads feel instant.
+                let wait_step = if listen_sigusr1 {
+                    interval.min(Duration::from_millis(50))
+                } else {
+                    interval
+                };
+                let mut elapsed_since_poll = Duration::ZERO;
+
+                loop {
+                    let (lock, cvar) = &*stop_thread;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
                         break;
                     }
+                    let (guard, _) = cvar
+                        .wait_timeout(guard, wait_step)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        break;
+                    }
+                    drop(guard);
+
                     let signaled = sig_flag.swap(false, Ordering::Relaxed);
-                    let stamp = match explicit_dir {
+                    elapsed_since_poll += wait_step;
+                    if !signaled && elapsed_since_poll < interval {
+                        continue;
+                    }
+                    elapsed_since_poll = Duration::ZERO;
+
+                    let quick_stamp = match explicit_dir {
                         Some(ref dir) => dir_stamp(dir),
-                        None => active_stamp(),
+                        None => active_stamp_for_default(),
                     };
-                    if signaled || stamp != last_stamp {
-                        let (_, next_palette) = read_now();
-                        last_stamp = stamp;
-                        if let Some(palette) = next_palette
-                            && (signaled || last_palette.as_ref() != Some(&palette))
-                        {
-                            last_palette = Some(palette.clone());
-                            if tx.send(palette).is_err() {
-                                break;
+                    if signaled || quick_stamp != last_stamp {
+                        let (fresh_stamp, next_palette) = read_now();
+                        if let Some(palette) = next_palette {
+                            consecutive_misses = 0;
+                            last_stamp = fresh_stamp;
+                            if last_palette.as_ref() != Some(&palette) {
+                                last_palette = Some(palette.clone());
+                                if !send_latest(&tx, palette) {
+                                    break;
+                                }
+                            }
+                        } else if explicit_dir.is_none() {
+                            // `omarchy-theme-set` swaps `current/theme` via `rm -rf` + `mv`.
+                            // Ignore brief transient misses so we don't flash FallbackDark.
+                            consecutive_misses = consecutive_misses.saturating_add(1);
+                            if consecutive_misses >= 8 {
+                                last_stamp = None;
+                                let fallback = OmarchyPalette::fallback_dark();
+                                if last_palette.as_ref() != Some(&fallback) {
+                                    last_palette = Some(fallback.clone());
+                                    if !send_latest(&tx, fallback) {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            })
-            .map_err(|e| format!("failed to spawn theme watcher thread: {e}"))?;
+            });
+
+        let handle = match spawn_result {
+            Ok(h) => h,
+            Err(e) => {
+                #[cfg(unix)]
+                if let Some(id) = sig_id {
+                    signal_hook_registry::unregister(id);
+                }
+                return Err(format!("failed to spawn theme watcher thread: {e}"));
+            }
+        };
 
         Ok(Self {
-            stop,
+            stop_pair,
             handle: Some(handle),
             #[cfg(unix)]
             sig_id,
@@ -154,7 +249,11 @@ impl ThemeWatcher {
 
 impl Drop for ThemeWatcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.stop_pair;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
         #[cfg(unix)]
         if let Some(id) = self.sig_id.take() {
             signal_hook_registry::unregister(id);

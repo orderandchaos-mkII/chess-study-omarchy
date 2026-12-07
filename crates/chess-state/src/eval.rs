@@ -86,14 +86,25 @@ impl EvalScore {
         let sign = if turn == "black" { -1 } else { 1 };
         Self {
             cp_white: cp.map(|v| v.saturating_mul(sign)),
-            mate_white: mate.map(|v| v.saturating_mul(sign)),
+            // In UCI, `score mate 0` means the side to move is checkmated.
+            mate_white: mate.map(|v| {
+                if v == 0 {
+                    -sign
+                } else {
+                    v.saturating_mul(sign)
+                }
+            }),
         }
     }
 
     /// Clamped score in pawns (`-6.0..=+6.0`) for vertical bar and eval chart.
     pub fn clamped_pawns(self) -> f64 {
         if let Some(m) = self.mate_white {
-            return if m >= 0 { 6.0 } else { -6.0 };
+            return match m.cmp(&0) {
+                std::cmp::Ordering::Greater => 6.0,
+                std::cmp::Ordering::Less => -6.0,
+                std::cmp::Ordering::Equal => 0.0,
+            };
         }
         self.cp_white
             .map(|cp| (f64::from(cp) / 100.0).clamp(-6.0, 6.0))
@@ -103,7 +114,11 @@ impl EvalScore {
     /// Fraction of the vertical eval bar filled with White (`0.02..=0.98`).
     pub fn white_share(self) -> f64 {
         if let Some(m) = self.mate_white {
-            return if m >= 0 { 0.98 } else { 0.02 };
+            return match m.cmp(&0) {
+                std::cmp::Ordering::Greater => 0.98,
+                std::cmp::Ordering::Less => 0.02,
+                std::cmp::Ordering::Equal => 0.5,
+            };
         }
         let pawns = self.clamped_pawns();
         // Gentle non-linear compression so +/-1..3 pawn edges read vividly while
@@ -117,10 +132,10 @@ impl EvalScore {
             if m == 0 {
                 return "M".into();
             }
-            return format!("{}M{}", if m > 0 { "+" } else { "−" }, m.abs());
+            return format!("{}M{}", if m > 0 { "+" } else { "−" }, m.unsigned_abs());
         }
         match self.cp_white {
-            Some(0) => "0.0".into(),
+            Some(cp) if cp.unsigned_abs() < 5 => "0.0".into(),
             Some(cp) => {
                 let pawns = f64::from(cp) / 100.0;
                 if pawns > 0.0 {
@@ -197,9 +212,10 @@ pub struct ReviewSummary {
 }
 
 fn parse_eval(v: &Json) -> EvalScore {
+    let clamp_i32 = |n: i64| n.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     EvalScore {
-        cp_white: v["cp_white"].as_i64().map(|n| n as i32),
-        mate_white: v["mate_white"].as_i64().map(|n| n as i32),
+        cp_white: v["cp_white"].as_i64().map(clamp_i32),
+        mate_white: v["mate_white"].as_i64().map(clamp_i32),
     }
 }
 
@@ -240,8 +256,11 @@ pub fn summarize_review(game: &Game, review: &Json) -> ReviewSummary {
 
     let mut candidates = Vec::new();
     for (idx, m) in moves.iter().enumerate() {
+        let Some(child_u64) = m["child"].as_u64() else {
+            continue;
+        };
         let pre_node = m["node"].as_u64().unwrap_or(0) as usize;
-        let child = m["child"].as_u64().unwrap_or(0) as usize;
+        let child = child_u64 as usize;
         let side = m["side"].as_str().unwrap_or("white").to_string();
         let after = parse_eval(&m["after"]);
         let before = parse_eval(&m["before"]);
@@ -260,9 +279,13 @@ pub fn summarize_review(game: &Game, review: &Json) -> ReviewSummary {
                 out.black_grades.add(g);
             }
 
-            let win_drop = m["classification"]["win_loss"]
+            let win_drop = m["classification"]["win_percent_loss"]
                 .as_f64()
+                .or_else(|| m["classification"]["win_loss"].as_f64())
                 .or_else(|| m["loss_cp"].as_f64().map(|cp| (cp / 12.0).min(100.0)))
+                .or_else(|| {
+                    (before.mate_white.is_some() != after.mate_white.is_some()).then_some(50.0)
+                })
                 .unwrap_or(0.0)
                 .abs();
             let priority_bonus = match g {
@@ -383,7 +406,7 @@ mod tests {
                     "loss_cp": 250 + (i as i64) * 30,
                     "before": {"cp_white": 20, "mate_white": null},
                     "after": {"cp_white": -200, "mate_white": null},
-                    "classification": {"name": name, "win_loss": 20.0 + i as f64}
+                    "classification": {"name": name, "win_percent_loss": 20.0 + i as f64}
                 })
             })
             .collect();
@@ -402,5 +425,72 @@ mod tests {
         assert_eq!(summary.black_avg_cp_loss, Some(30.0));
         assert_eq!(summary.white_grades.blunder, 4);
         assert_eq!(summary.black_grades.brilliant, 4);
+    }
+
+    #[test]
+    fn eval_score_handles_mate_zero_min_int_and_zero_sign() {
+        let white_mated = EvalScore::from_turn_score(None, Some(0), "white");
+        assert_eq!(white_mated.mate_white, Some(-1));
+        let black_mated = EvalScore::from_turn_score(None, Some(0), "black");
+        assert_eq!(black_mated.mate_white, Some(1));
+
+        let min_mate = EvalScore {
+            cp_white: None,
+            mate_white: Some(i32::MIN),
+        };
+        assert!(min_mate.format_label().starts_with("−M"));
+
+        let near_zero = EvalScore {
+            cp_white: Some(-3),
+            mate_white: None,
+        };
+        assert_eq!(near_zero.format_label(), "0.0");
+    }
+
+    #[test]
+    fn summarize_review_ranks_mate_flip_above_small_mistake_and_skips_missing_child() {
+        let g = chess::parse_games(&b"1. e4 e5 2. Nf3 Nc6 *"[..])
+            .unwrap()
+            .remove(0);
+        let line = g.mainline();
+        let review = json!({
+            "moves": [
+                {
+                    "node": 0,
+                    "side": "white",
+                    "before": {"cp_white": 0, "mate_white": null},
+                    "after": {"cp_white": 0, "mate_white": null},
+                    "classification": {"name": "Best"}
+                },
+                {
+                    "node": line[0],
+                    "child": line[1],
+                    "side": "white",
+                    "played": "e4",
+                    "best": "d4",
+                    "loss_cp": 110,
+                    "before": {"cp_white": 20, "mate_white": null},
+                    "after": {"cp_white": -90, "mate_white": null},
+                    "classification": {"name": "Mistake", "win_percent_loss": 11.0}
+                },
+                {
+                    "node": line[1],
+                    "child": line[2],
+                    "side": "black",
+                    "played": "e5",
+                    "best": "c5",
+                    "label": "Allowed forced mate",
+                    "before": {"cp_white": 0, "mate_white": null},
+                    "after": {"cp_white": null, "mate_white": 3},
+                    "classification": {"name": "Blunder"}
+                }
+            ],
+            "summary": {}
+        });
+        let summary = summarize_review(&g, &review);
+        assert_eq!(summary.key_moments.len(), 2);
+        assert!(summary.key_moments[1].swing_score > summary.key_moments[0].swing_score);
+        // Entry missing `child` was skipped rather than inserted as node 0.
+        assert!(!summary.grades_by_node.contains_key(&0));
     }
 }

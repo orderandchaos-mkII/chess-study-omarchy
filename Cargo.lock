@@ -90,7 +90,6 @@ dependencies = [
 name = "chess-state"
 version = "0.1.0"
 dependencies = [
- "chess-audio",
  "chess-core",
  "chess-theme",
  "dirs",

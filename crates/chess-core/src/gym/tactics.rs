@@ -275,8 +275,13 @@ pub(super) fn submit(
     let played = chess::play(current, uci)?;
     if uci != expected {
         // An alternative is judged on its quality, not equality with one PV.
-        c.execute("UPDATE gym_attempts SET state='checking',uci=?3 WHERE owner=?1 AND id=?2 AND state='choosing'",params![a.owner,a.id,uci]).map_err(err)?;
-        return Ok(true);
+        let changed = c
+            .execute(
+                "UPDATE gym_attempts SET state='checking',uci=?3 WHERE owner=?1 AND id=?2 AND state='choosing' AND cursor=?4",
+                params![a.owner, a.id, uci, a.cursor],
+            )
+            .map_err(err)?;
+        return Ok(changed > 0);
     }
     let cursor = if played.checkmate {
         t.line.len()
@@ -286,7 +291,15 @@ pub(super) fn submit(
     if cursor < t.line.len() {
         c.execute("UPDATE gym_attempts SET cursor=?3 WHERE owner=?1 AND id=?2 AND state='choosing' AND cursor=?4",params![a.owner,a.id,cursor,a.cursor]).map_err(err)?;
     } else {
-        c.execute("UPDATE gym_attempts SET state='checking',uci=?3,cursor=?4 WHERE owner=?1 AND id=?2 AND state='choosing'",params![a.owner,a.id,uci,cursor]).map_err(err)?;
+        let changed = c
+            .execute(
+                "UPDATE gym_attempts SET state='checking',uci=?3,cursor=?4 WHERE owner=?1 AND id=?2 AND state='choosing' AND cursor=?5",
+                params![a.owner, a.id, uci, cursor, a.cursor],
+            )
+            .map_err(err)?;
+        if changed == 0 {
+            return Ok(false);
+        }
         let explanation = if t.mate {
             "You found the full checkmating line.".into()
         } else {

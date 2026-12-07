@@ -177,7 +177,15 @@ pub fn commit(c: &Connection, output: Output) -> Result<bool> {
     } else {
         0
     };
-    c.execute("UPDATE gym_scans SET done=done+1,saved=saved+?2,state=CASE WHEN done+1>=json_array_length(sources) THEN 'complete' ELSE 'searching' END WHERE owner=?1",params![work.owner,added]).map_err(err)?;
+    let changed = c
+        .execute(
+            "UPDATE gym_scans SET done=done+1,saved=saved+?2,state=CASE WHEN done+1>=json_array_length(sources) THEN 'complete' ELSE 'searching' END WHERE owner=?1 AND generation=?3 AND done=?4 AND state='searching'",
+            params![work.owner, added, work.generation, work.index],
+        )
+        .map_err(err)?;
+    if changed == 0 {
+        return Ok(false);
+    }
     Ok(status(c, work.owner)?.is_some_and(|s| s.state == "searching"))
 }
 pub fn fail(c: &Connection, owner: i64, message: &str) -> Result<()> {

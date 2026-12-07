@@ -75,10 +75,11 @@ impl Opening {
             return 0.0;
         }
         let n = self.eligible as f64;
-        let p = (self.equal + self.ahead) as f64 / n;
+        let ok = self.equal.saturating_add(self.ahead).min(self.eligible);
+        let p = ok as f64 / n;
         let z = 1.96_f64;
-        (p + z * z / (2.0 * n) - z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt())
-            / (1.0 + z * z / n)
+        let disc = (p * (1.0 - p) / n + z * z / (4.0 * n * n)).max(0.0);
+        ((p + z * z / (2.0 * n) - z * disc.sqrt()) / (1.0 + z * z / n)).clamp(0.0, 1.0)
     }
 
     pub fn verdict(&self) -> &'static str {
@@ -243,7 +244,7 @@ pub fn compute(path: &Path, filters: &StatsFilter, by_line: bool) -> Result<Insi
         .map_err(|e| e.to_string())?;
     let mut stmt = db
         .prepare(&format!(
-            "SELECT c.game_id,c.opening,g.eco,c.side,c.time_class,g.white,g.black,c.ended,c.outcome,g.pgn,a.data
+            "SELECT c.game_id,c.opening,g.eco,c.side,c.time_class,g.white,g.black,c.ended,c.outcome,CASE WHEN a.data IS NOT NULL THEN g.pgn ELSE '' END,a.data
              FROM chesscom_games c
              JOIN games g ON g.id=c.game_id
              LEFT JOIN game_analyses a ON a.game_id=c.game_id
@@ -310,7 +311,7 @@ pub fn unreviewed_ids(
     let (condition, args) = filter_sql(filters)?;
     let mut stmt = db
         .prepare(&format!(
-            "SELECT c.game_id,g.pgn,a.data
+            "SELECT c.game_id,CASE WHEN a.data IS NOT NULL THEN g.pgn ELSE '' END,a.data
              FROM chesscom_games c
              JOIN games g ON g.id=c.game_id
              LEFT JOIN game_analyses a ON a.game_id=c.game_id
@@ -319,7 +320,7 @@ pub fn unreviewed_ids(
              LIMIT {WINDOW}"
         ))
         .map_err(|e| e.to_string())?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(params_from_iter(args.iter()), |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -327,11 +328,10 @@ pub fn unreviewed_ids(
                 r.get::<_, Option<String>>(2)?,
             ))
         })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    for (id, pgn, data) in rows {
+    while let Some(row) = rows.next().transpose().map_err(|e| e.to_string())? {
+        let (id, pgn, data) = row;
         let has_valid = data.as_deref().is_some_and(|raw| {
             let Ok(review) = serde_json::from_str::<Json>(raw) else {
                 return false;
@@ -980,5 +980,31 @@ mod tests {
         assert_eq!(unreviewed_ids(&db_path, &all, 10).unwrap(), vec![ids[0]]);
 
         std::fs::remove_dir_all(db_path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn wilson_confidence_stays_clamped_on_boundary_counts() {
+        let zero = Opening {
+            name: "Zero".into(),
+            side: "white".into(),
+            speed: "rapid".into(),
+            reviewed: 5,
+            eligible: 5,
+            equal: 0,
+            ahead: 0,
+            worse: 5,
+            examples: vec![],
+        };
+        assert_eq!(zero.confidence(), 0.0);
+
+        let overflow = Opening {
+            eligible: 2,
+            equal: 5,
+            ahead: 5,
+            worse: 0,
+            ..zero
+        };
+        let c = overflow.confidence();
+        assert!(c.is_finite() && (0.0..=1.0).contains(&c));
     }
 }

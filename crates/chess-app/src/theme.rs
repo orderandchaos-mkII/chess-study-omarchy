@@ -92,46 +92,151 @@ fn apply_to_gtk(provider: &gtk::CssProvider, palette: &OmarchyPalette) {
     } else {
         adw::ColorScheme::ForceDark
     });
-    let mut css = palette.gtk_css();
-    css.push_str(
+    let modern =
+        gtk::major_version() > 4 || (gtk::major_version() == 4 && gtk::minor_version() >= 16);
+    let mut css = if modern {
+        palette.gtk_css_modern()
+    } else {
+        palette.gtk_css()
+    };
+    let (accent_ref, muted_ref, s2_ref, s3_ref, border_ref, accent_soft_ref) = if modern {
+        (
+            "var(--chess-accent-text)",
+            "var(--chess-muted)",
+            "var(--chess-surface-2)",
+            "var(--chess-surface-3)",
+            "var(--chess-border)",
+            "var(--chess-accent-soft)",
+        )
+    } else {
+        (
+            "@chess_accent_text",
+            "@chess_muted",
+            "@chess_surface_2",
+            "@chess_surface_3",
+            "alpha(@chess_fg, 0.14)",
+            "alpha(@chess_accent, 0.16)",
+        )
+    };
+    css.push_str(&format!(
         r#"
-.chess-engine-pill {
+.chess-engine-pill {{
   border-radius: 999px;
   padding: 2px 10px;
   font-size: 0.82em;
   font-weight: 600;
-}
-.chess-engine-pill.searching {
-  color: @chess_accent;
-}
-.chess-engine-pill.unset {
-  color: @chess_muted;
-}
-.chess-move-btn {
-  padding: 2px 6px;
-  min-height: 24px;
+  background-color: {s2_ref};
+  border: 1px solid {border_ref};
+}}
+.chess-engine-pill.searching {{
+  color: {accent_ref};
+  background-color: {accent_soft_ref};
+}}
+.chess-engine-pill.unset {{
+  color: {muted_ref};
+}}
+.chess-move-btn {{
+  padding: 3px 8px;
+  min-height: 26px;
   min-width: 0;
+  border-radius: 6px;
   font-variant-numeric: tabular-nums;
-}
-.chess-var-row {
-  color: @chess_muted;
-  font-size: 0.9em;
-}
-.chess-back-pill {
+}}
+.chess-move-btn.variation {{
+  padding: 1px 5px;
+  min-height: 22px;
+  font-size: 0.92em;
+}}
+.chess-var-row {{
+  color: {muted_ref};
+  border-left: 2px solid {border_ref};
+  padding-left: 6px;
+}}
+.chess-back-pill {{
   padding: 2px 10px;
   border-radius: 999px;
   font-size: 0.85em;
-}
-.chess-key-moment {
-  background-color: @chess_surface_2;
+}}
+.chess-key-moment {{
+  background-color: {s2_ref};
+  border: 1px solid {border_ref};
   border-radius: 8px;
   padding: 8px 10px;
-}
-.chess-wdl-label {
+}}
+.chess-key-moment:hover {{
+  background-color: {s3_ref};
+}}
+.chess-wdl-label {{
   font-size: 0.82em;
   font-variant-numeric: tabular-nums;
-}
-"#,
-    );
+  color: {muted_ref};
+}}
+.chess-tab-strip {{
+  padding: 2px;
+}}
+.chess-tab-strip button {{
+  min-height: 32px;
+  padding: 2px 10px;
+  font-size: 0.90em;
+  font-weight: 500;
+}}
+.chess-tab-strip button:checked {{
+  background-color: {accent_soft_ref};
+  color: {accent_ref};
+  font-weight: 600;
+}}
+.chess-brand {{
+  font-size: 0.92em;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}}
+.chess-side-dot {{
+  min-width: 11px;
+  min-height: 11px;
+  border-radius: 999px;
+  border: 1px solid {border_ref};
+}}
+.chess-side-dot.white {{
+  background-color: #f0eee9;
+  border-color: rgba(20, 20, 24, 0.42);
+}}
+.chess-side-dot.black {{
+  background-color: #1c1d22;
+  border-color: rgba(240, 240, 245, 0.36);
+}}
+.chess-side-dot.turn {{
+  outline: 2px solid {accent_ref};
+  outline-offset: 1px;
+}}
+.chess-player-bar {{
+  padding: 2px 0;
+}}
+.chess-promo-btn {{
+  padding: 4px;
+  min-width: 48px;
+  min-height: 48px;
+  border-radius: 8px;
+}}
+.chess-kbd {{
+  background-color: {s3_ref};
+  border: 1px solid {border_ref};
+  border-radius: 6px;
+  padding: 1px 7px;
+  font-size: 0.82em;
+  font-family: monospace;
+}}
+.chess-row-btn {{
+  padding: 5px 8px;
+  border-radius: 7px;
+  min-height: 30px;
+}}
+.chess-section-label {{
+  color: {muted_ref};
+  font-size: 0.78em;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}}
+"#
+    ));
     provider.load_from_string(&css);
 }

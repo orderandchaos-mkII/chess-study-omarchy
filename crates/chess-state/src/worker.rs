@@ -42,16 +42,25 @@ struct Job {
     turn: String,
 }
 
-#[derive(Default)]
 struct Slot {
     pending: Option<Job>,
+    active_cancel: Arc<AtomicBool>,
     shutdown: bool,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            active_cancel: Arc::new(AtomicBool::new(false)),
+            shutdown: false,
+        }
+    }
 }
 
 /// Single latest-wins background thread retaining a warm `EngineSession`.
 struct EngineChannel {
     slot: Arc<(Mutex<Slot>, Condvar)>,
-    active_cancel: Arc<Mutex<Arc<AtomicBool>>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -61,9 +70,7 @@ impl EngineChannel {
         F: Fn(Job, Result<EngineResult, String>) + Send + 'static,
     {
         let slot = Arc::new((Mutex::new(Slot::default()), Condvar::new()));
-        let active_cancel = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
         let slot_bg = Arc::clone(&slot);
-        let cancel_bg = Arc::clone(&active_cancel);
 
         let handle = thread::Builder::new()
             .name(name.into())
@@ -71,7 +78,7 @@ impl EngineChannel {
                 let mut session: Option<EngineSession> = None;
                 let mut last_exe: Option<PathBuf> = None;
                 loop {
-                    let job = {
+                    let (job, cancel) = {
                         let (lock, cv) = &*slot_bg;
                         let mut guard = match lock.lock() {
                             Ok(g) => g,
@@ -86,18 +93,19 @@ impl EngineChannel {
                         if guard.shutdown {
                             break;
                         }
-                        guard.pending.take()
-                    };
-                    let Some(job) = job else {
-                        continue;
+                        let Some(job) = guard.pending.take() else {
+                            continue;
+                        };
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        guard.active_cancel = Arc::clone(&cancel);
+                        (job, cancel)
                     };
                     if last_exe.as_ref() != Some(&job.executable) {
                         session = None;
                         last_exe = Some(job.executable.clone());
                     }
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    if let Ok(mut guard) = cancel_bg.lock() {
-                        *guard = Arc::clone(&cancel);
+                    if cancel.load(Ordering::Acquire) {
+                        continue;
                     }
                     let res = engine::analyze_with_session(
                         &mut session,
@@ -107,48 +115,47 @@ impl EngineChannel {
                         job.multipv,
                         false,
                     );
-                    if !cancel.load(Ordering::Relaxed) {
+                    if !cancel.load(Ordering::Acquire) {
                         emit(job, res);
                     }
                 }
             })
             .ok();
 
-        Self {
-            slot,
-            active_cancel,
-            handle,
-        }
+        Self { slot, handle }
     }
 
     fn submit(&self, job: Job) {
-        self.cancel();
         let (lock, cv) = &*self.slot;
         if let Ok(mut guard) = lock.lock() {
+            guard.active_cancel.store(true, Ordering::Release);
             guard.pending = Some(job);
             cv.notify_one();
         }
     }
 
     fn cancel(&self) {
-        if let Ok(guard) = self.active_cancel.lock() {
-            guard.store(true, Ordering::Relaxed);
-        }
         let (lock, _) = &*self.slot;
         if let Ok(mut guard) = lock.lock() {
+            guard.active_cancel.store(true, Ordering::Release);
             guard.pending = None;
+        }
+    }
+
+    fn request_shutdown(&self) {
+        let (lock, cv) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.active_cancel.store(true, Ordering::Release);
+            guard.pending = None;
+            guard.shutdown = true;
+            cv.notify_one();
         }
     }
 }
 
 impl Drop for EngineChannel {
     fn drop(&mut self) {
-        self.cancel();
-        let (lock, cv) = &*self.slot;
-        if let Ok(mut guard) = lock.lock() {
-            guard.shutdown = true;
-            cv.notify_one();
-        }
+        self.request_shutdown();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -160,6 +167,15 @@ pub struct EngineService {
     analyze: EngineChannel,
     rail: EngineChannel,
     play: EngineChannel,
+}
+
+impl Drop for EngineService {
+    fn drop(&mut self) {
+        // Signal all three channels to stop in parallel before field drops join them.
+        self.analyze.request_shutdown();
+        self.rail.request_shutdown();
+        self.play.request_shutdown();
+    }
 }
 
 impl EngineService {

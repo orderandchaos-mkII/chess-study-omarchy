@@ -165,7 +165,7 @@ pub fn parse_fen_pieces(fen: &str) -> [Option<Piece>; 64] {
 }
 
 pub fn parse_uci_squares(uci: &str) -> Option<(Square, Square)> {
-    if uci.len() < 4 {
+    if !uci.is_ascii() || !(4..=5).contains(&uci.len()) {
         return None;
     }
     Some((
@@ -245,7 +245,14 @@ impl BoardGeometry {
     }
 
     pub fn point_to_square(self, x: f64, y: f64, orientation: Orientation) -> Option<Square> {
-        if self.square_size <= 0.0 {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !self.origin_x.is_finite()
+            || !self.origin_y.is_finite()
+            || !self.size.is_finite()
+            || !self.square_size.is_finite()
+            || self.square_size <= 0.0
+        {
             return None;
         }
         let rel_x = x - self.origin_x;
@@ -355,7 +362,10 @@ impl BoardInteraction {
         match matches.len() {
             0 => BoardAction::None,
             1 => BoardAction::PlayMove(matches[0].uci.clone()),
-            _ => BoardAction::PromptPromotion { from, to },
+            _ if matches.iter().any(|m| m.uci.len() == 5) => {
+                BoardAction::PromptPromotion { from, to }
+            }
+            _ => BoardAction::PlayMove(matches[0].uci.clone()),
         }
     }
 
@@ -398,6 +408,14 @@ impl BoardInteraction {
         had_left || had_right
     }
 
+    pub fn cancel_left_drag(&mut self) -> bool {
+        self.dragging.take().is_some()
+    }
+
+    pub fn cancel_right_drag(&mut self) -> bool {
+        self.right_drag_start.take().is_some()
+    }
+
     /// Completes a drag-and-drop release on `target`.
     pub fn finish_drag(
         &mut self,
@@ -410,10 +428,14 @@ impl BoardInteraction {
         if !drag.moved {
             return self.select_or_move(drag.from, legal_moves);
         }
+        self.highlights.clear();
+        self.arrows.clear();
+        self.pending_promotion = None;
         let Some(to) = target else {
             self.selected = None;
             return BoardAction::None;
         };
+        self.cursor = to;
         if to == drag.from {
             self.selected = Some(drag.from);
             return BoardAction::None;
@@ -436,6 +458,9 @@ impl BoardInteraction {
     }
 
     pub fn choose_promotion(&mut self, role: PieceRole) -> Option<String> {
+        if !PieceRole::PROMOTIONS.contains(&role) {
+            return None;
+        }
         let (from, to) = self.pending_promotion.take()?;
         self.selected = None;
         Some(format!(
@@ -489,7 +514,7 @@ impl BoardInteraction {
         if self.pending_promotion.take().is_some() {
             return true;
         }
-        if self.dragging.take().is_some() {
+        if self.dragging.take().is_some() || self.right_drag_start.take().is_some() {
             return true;
         }
         if self.selected.take().is_some() {
@@ -696,6 +721,27 @@ mod tests {
         assert_eq!(
             bi.finish_drag(Some(a8), &promo.legal_moves),
             BoardAction::PromptPromotion { from: a7, to: a8 }
+        );
+    }
+
+    #[test]
+    fn parse_uci_multibyte_safe_and_promotion_rejects_pawn_or_king() {
+        assert_eq!(parse_uci_squares("€€"), None);
+        assert_eq!(parse_uci_squares("e2€4"), None);
+        let promo = chess::board_state("7k/P7/8/8/8/8/8/K7 w - - 0 1").unwrap();
+        let a7 = Square::from_algebraic("a7").unwrap();
+        let a8 = Square::from_algebraic("a8").unwrap();
+        let mut bi = BoardInteraction::default();
+        bi.select_or_move(a7, &promo.legal_moves);
+        bi.select_or_move(a8, &promo.legal_moves);
+        assert_eq!(bi.choose_promotion(PieceRole::Pawn), None);
+        assert_eq!(bi.choose_promotion(PieceRole::King), None);
+        assert_eq!(bi.choose_promotion(PieceRole::Knight), Some("a7a8n".into()));
+
+        let geo = BoardGeometry::fit(400.0, 400.0, 0.0);
+        assert_eq!(
+            geo.point_to_square(f64::NAN, 100.0, Orientation::White),
+            None
         );
     }
 }

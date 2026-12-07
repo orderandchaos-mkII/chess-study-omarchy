@@ -3,8 +3,7 @@
 //! drag-and-drop, right-click arrows/highlights, single-Tab-stop roving
 //! keyboard focus, and a `gtk::Popover` promotion picker.
 
-use crate::assets::AssetCache;
-use adw::prelude::*;
+use crate::{assets::AssetCache, widgets::eval_bar};
 use chess_core::chess::LegalMove;
 use chess_state::{
     CoordMode, PieceSet,
@@ -12,11 +11,28 @@ use chess_state::{
         BoardAction, BoardGeometry, BoardInteraction, DragState, Orientation, Piece, PieceColor,
         PieceRole, Square, king_square, parse_fen_pieces,
     },
+    eval::EvalScore,
 };
 use chess_theme::{BoardPreset, OmarchyPalette};
-use gtk4::{self as gtk, cairo, gdk, glib};
-use libadwaita as adw;
-use std::{cell::RefCell, f64::consts::TAU, rc::Rc};
+use gtk4::{self as gtk, cairo, gdk, glib, prelude::*};
+use std::{
+    cell::{Cell, RefCell},
+    f64::consts::TAU,
+    rc::Rc,
+};
+
+type MoveCallback = Rc<RefCell<Option<Rc<dyn Fn(String)>>>>;
+type StageWidthCallback = Rc<RefCell<Option<Rc<dyn Fn(i32)>>>>;
+
+const EVAL_BAR_WIDTH: f64 = 28.0;
+const EVAL_BAR_GAP: f64 = 10.0;
+
+#[derive(Clone, Copy)]
+struct RightPreview {
+    from: Square,
+    to: Square,
+    secondary: bool,
+}
 
 #[derive(Clone)]
 pub struct BoardRenderModel {
@@ -33,14 +49,81 @@ pub struct BoardRenderModel {
     pub coords: CoordMode,
     /// Optional single engine best-move hint arrow `(from, to)`.
     pub engine_arrow: Option<(Square, Square)>,
+    /// Show the monochrome vertical evaluation bar hugged beside the board.
+    pub show_eval_bar: bool,
+    /// Evaluation score rendered in the vertical eval bar.
+    pub eval_score: Option<EvalScore>,
+    /// When `true`, blocks user piece moves (e.g. while Stockfish is thinking in Play mode).
+    pub input_locked: bool,
+    /// Transient preview arrow while holding right-drag.
+    right_preview: Option<RightPreview>,
+}
+
+impl BoardRenderModel {
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_defaults(
+        fen: String,
+        turn: String,
+        in_check: bool,
+        legal_moves: Vec<LegalMove>,
+        orientation: Orientation,
+        interaction: BoardInteraction,
+        palette: OmarchyPalette,
+        preset: BoardPreset,
+        piece_set: PieceSet,
+        wood_grain: f64,
+        coords: CoordMode,
+        show_eval_bar: bool,
+    ) -> Self {
+        Self {
+            fen,
+            turn,
+            in_check,
+            legal_moves,
+            orientation,
+            interaction,
+            palette,
+            preset,
+            piece_set,
+            wood_grain,
+            coords,
+            engine_arrow: None,
+            show_eval_bar,
+            eval_score: None,
+            input_locked: false,
+            right_preview: None,
+        }
+    }
 }
 
 pub struct BoardWidget {
     area: gtk::DrawingArea,
     model: Rc<RefCell<BoardRenderModel>>,
     promo_popover: gtk::Popover,
-    promo_box: gtk::Box,
-    on_move: Rc<RefCell<Option<Rc<dyn Fn(String)>>>>,
+    cursor_name: Rc<Cell<Option<&'static str>>>,
+    on_move: MoveCallback,
+    on_stage_width: StageWidthCallback,
+    last_stage_width: Rc<Cell<i32>>,
+}
+
+fn set_cursor_cached(
+    area: &gtk::DrawingArea,
+    slot: &Cell<Option<&'static str>>,
+    next: Option<&'static str>,
+) {
+    if slot.get() != next {
+        slot.set(next);
+        area.set_cursor_from_name(next);
+    }
+}
+
+fn unfocus_editable_in_window(area: &gtk::DrawingArea) {
+    if let Some(win) = area.root().and_then(|r| r.downcast::<gtk::Window>().ok())
+        && let Some(focused) = gtk::prelude::GtkWindowExt::focus(&win)
+        && (focused.is::<gtk::Editable>() || focused.is::<gtk::TextView>())
+    {
+        gtk::prelude::GtkWindowExt::set_focus(&win, gtk::Widget::NONE);
+    }
 }
 
 impl BoardWidget {
@@ -54,7 +137,10 @@ impl BoardWidget {
             .build();
 
         let model = Rc::new(RefCell::new(initial));
-        let on_move: Rc<RefCell<Option<Rc<dyn Fn(String)>>>> = Rc::new(RefCell::new(None));
+        let on_move: MoveCallback = Rc::new(RefCell::new(None));
+        let on_stage_width: StageWidthCallback = Rc::new(RefCell::new(None));
+        let last_stage_width: Rc<Cell<i32>> = Rc::new(Cell::new(-1));
+        let cursor_name: Rc<Cell<Option<&'static str>>> = Rc::new(Cell::new(None));
 
         let promo_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -75,6 +161,38 @@ impl BoardWidget {
             let promo_popover = promo_popover.clone();
             area.connect_destroy(move |_| {
                 promo_popover.unparent();
+            });
+        }
+        {
+            let promo_popover = promo_popover.clone();
+            let model = Rc::clone(&model);
+            let on_stage_width = Rc::clone(&on_stage_width);
+            let last_stage_width = Rc::clone(&last_stage_width);
+            area.connect_resize(move |_, w, h| {
+                if promo_popover.is_visible() {
+                    promo_popover.present();
+                }
+                let m = model.borrow();
+                let sw = stage_total_width(f64::from(w), f64::from(h), m.coords, m.show_eval_bar);
+                drop(m);
+                if sw > 0 && last_stage_width.get() != sw {
+                    last_stage_width.set(sw);
+                    if let Some(cb) = on_stage_width.borrow().as_ref().cloned() {
+                        glib::idle_add_local_once(move || cb(sw));
+                    }
+                }
+            });
+        }
+        {
+            let model = Rc::clone(&model);
+            let area = area.clone();
+            promo_popover.connect_closed(move |_| {
+                if let Ok(mut m) = model.try_borrow_mut()
+                    && m.interaction.pending_promotion.take().is_some()
+                {
+                    m.interaction.selected = None;
+                    area.queue_draw();
+                }
             });
         }
 
@@ -101,6 +219,7 @@ impl BoardWidget {
         let dispatch_action = {
             let area = area.clone();
             let model = Rc::clone(&model);
+            let assets = Rc::clone(&assets);
             let promo_popover = promo_popover.clone();
             let promo_box = promo_box.clone();
             let on_move = Rc::clone(&on_move);
@@ -110,13 +229,22 @@ impl BoardWidget {
                 }
                 BoardAction::PlayMove(uci) => {
                     area.queue_draw();
-                    if let Some(cb) = on_move.borrow().as_ref().cloned() {
+                    let cb = on_move.borrow().as_ref().cloned();
+                    if let Some(cb) = cb {
                         cb(uci);
                     }
                 }
                 BoardAction::PromptPromotion { to, .. } => {
                     area.queue_draw();
-                    open_promotion_popover(&area, &model, &promo_popover, &promo_box, &on_move, to);
+                    open_promotion_popover(
+                        &area,
+                        &model,
+                        &assets,
+                        &promo_popover,
+                        &promo_box,
+                        &on_move,
+                        to,
+                    );
                 }
             })
         };
@@ -128,19 +256,33 @@ impl BoardWidget {
             let area = area.clone();
             let model = Rc::clone(&model);
             let drag_origin = Rc::clone(&drag_origin);
+            let cursor_name = Rc::clone(&cursor_name);
             let promo_popover = promo_popover.clone();
             left_drag.connect_drag_begin(move |_, x, y| {
+                unfocus_editable_in_window(&area);
                 promo_popover.popdown();
                 *drag_origin.borrow_mut() = (x, y);
                 let mut m = model.borrow_mut();
-                let geo =
-                    board_geometry(f64::from(area.width()), f64::from(area.height()), m.coords);
+                let geo = board_geometry(
+                    f64::from(area.width()),
+                    f64::from(area.height()),
+                    m.coords,
+                    m.show_eval_bar,
+                );
                 let Some(sq) = geo.point_to_square(x, y, m.orientation) else {
                     m.interaction.selected = None;
                     m.interaction.dragging = None;
+                    m.interaction.highlights.clear();
+                    m.interaction.arrows.clear();
                     area.queue_draw();
                     return;
                 };
+                if m.input_locked {
+                    m.interaction.highlights.clear();
+                    m.interaction.arrows.clear();
+                    area.queue_draw();
+                    return;
+                }
                 let pieces = parse_fen_pieces(&m.fen);
                 let has_moves = !m
                     .interaction
@@ -158,7 +300,7 @@ impl BoardWidget {
                         moved: false,
                     });
                     m.interaction.cursor = sq;
-                    area.set_cursor_from_name(Some("grabbing"));
+                    set_cursor_cached(&area, &cursor_name, Some("grabbing"));
                     area.queue_draw();
                 }
             });
@@ -172,13 +314,18 @@ impl BoardWidget {
                 let px = sx + dx;
                 let py = sy + dy;
                 let mut m = model.borrow_mut();
-                let geo =
-                    board_geometry(f64::from(area.width()), f64::from(area.height()), m.coords);
+                let geo = board_geometry(
+                    f64::from(area.width()),
+                    f64::from(area.height()),
+                    m.coords,
+                    m.show_eval_bar,
+                );
                 let hover = geo.point_to_square(px, py, m.orientation);
-                if let Some(ref mut drag) = m.interaction.dragging {
+                let inter = &mut m.interaction;
+                if let Some(ref mut drag) = inter.dragging {
                     if dx.hypot(dy) > 4.0 {
                         drag.moved = true;
-                        m.interaction.selected = Some(drag.from);
+                        inter.selected = Some(drag.from);
                     }
                     drag.pointer_x = px;
                     drag.pointer_y = py;
@@ -191,36 +338,57 @@ impl BoardWidget {
             let area = area.clone();
             let model = Rc::clone(&model);
             let drag_origin = Rc::clone(&drag_origin);
+            let cursor_name = Rc::clone(&cursor_name);
             let dispatch = Rc::clone(&dispatch_action);
             left_drag.connect_drag_end(move |_, dx, dy| {
                 let (sx, sy) = *drag_origin.borrow();
                 let end_x = sx + dx;
                 let end_y = sy + dy;
-                let action = {
+                let (action, next_cursor) = {
                     let mut m = model.borrow_mut();
-                    let geo =
-                        board_geometry(f64::from(area.width()), f64::from(area.height()), m.coords);
+                    let geo = board_geometry(
+                        f64::from(area.width()),
+                        f64::from(area.height()),
+                        m.coords,
+                        m.show_eval_bar,
+                    );
                     let target = geo.point_to_square(end_x, end_y, m.orientation);
-                    let legal = m.legal_moves.clone();
-                    if m.interaction.dragging.is_some() {
-                        m.interaction.finish_drag(target, &legal)
-                    } else if let Some(sq) = target {
-                        m.interaction.select_or_move(sq, &legal)
-                    } else {
+                    let action = if m.input_locked {
+                        m.interaction.dragging = None;
                         m.interaction.selected = None;
                         BoardAction::None
-                    }
+                    } else {
+                        let legal = m.legal_moves.clone();
+                        if m.interaction.dragging.is_some() {
+                            m.interaction.finish_drag(target, &legal)
+                        } else if let Some(sq) = target {
+                            m.interaction.select_or_move(sq, &legal)
+                        } else {
+                            m.interaction.selected = None;
+                            m.interaction.highlights.clear();
+                            m.interaction.arrows.clear();
+                            BoardAction::None
+                        }
+                    };
+                    let hovering_movable = !m.input_locked
+                        && target.is_some_and(|sq| {
+                            !m.interaction
+                                .legal_targets_from(sq, &m.legal_moves)
+                                .is_empty()
+                        });
+                    (action, hovering_movable.then_some("grab"))
                 };
-                area.set_cursor_from_name(None);
+                set_cursor_cached(&area, &cursor_name, next_cursor);
                 dispatch(action);
             });
         }
         {
             let area = area.clone();
             let model = Rc::clone(&model);
+            let cursor_name = Rc::clone(&cursor_name);
             left_drag.connect_cancel(move |_, _| {
-                area.set_cursor_from_name(None);
-                if model.borrow_mut().interaction.cancel_drag() {
+                set_cursor_cached(&area, &cursor_name, None);
+                if model.borrow_mut().interaction.cancel_left_drag() {
                     area.queue_draw();
                 }
             });
@@ -232,31 +400,41 @@ impl BoardWidget {
         {
             let area = area.clone();
             let model = Rc::clone(&model);
+            let cursor_name = Rc::clone(&cursor_name);
             motion_ctrl.connect_motion(move |_, x, y| {
                 let m = model.borrow();
                 if m.interaction.dragging.is_some() {
-                    area.set_cursor_from_name(Some("grabbing"));
+                    set_cursor_cached(&area, &cursor_name, Some("grabbing"));
                     return;
                 }
-                let geo =
-                    board_geometry(f64::from(area.width()), f64::from(area.height()), m.coords);
+                if m.input_locked {
+                    set_cursor_cached(&area, &cursor_name, None);
+                    return;
+                }
+                let geo = board_geometry(
+                    f64::from(area.width()),
+                    f64::from(area.height()),
+                    m.coords,
+                    m.show_eval_bar,
+                );
                 let movable = geo.point_to_square(x, y, m.orientation).is_some_and(|sq| {
                     !m.interaction
                         .legal_targets_from(sq, &m.legal_moves)
                         .is_empty()
                 });
-                area.set_cursor_from_name(if movable { Some("grab") } else { None });
+                set_cursor_cached(&area, &cursor_name, movable.then_some("grab"));
             });
         }
         {
             let area = area.clone();
+            let cursor_name = Rc::clone(&cursor_name);
             motion_ctrl.connect_leave(move |_| {
-                area.set_cursor_from_name(None);
+                set_cursor_cached(&area, &cursor_name, None);
             });
         }
         area.add_controller(motion_ctrl);
 
-        // Right-button square highlight & arrow drawing
+        // Right-button square highlight & live arrow drawing
         let right_drag = gtk::GestureDrag::builder().button(3).build();
         let right_origin = Rc::new(RefCell::new((0.0f64, 0.0f64)));
         {
@@ -264,11 +442,57 @@ impl BoardWidget {
             let model = Rc::clone(&model);
             let right_origin = Rc::clone(&right_origin);
             right_drag.connect_drag_begin(move |_, x, y| {
+                unfocus_editable_in_window(&area);
                 *right_origin.borrow_mut() = (x, y);
                 let mut m = model.borrow_mut();
-                let geo =
-                    board_geometry(f64::from(area.width()), f64::from(area.height()), m.coords);
+                let geo = board_geometry(
+                    f64::from(area.width()),
+                    f64::from(area.height()),
+                    m.coords,
+                    m.show_eval_bar,
+                );
                 m.interaction.right_drag_start = geo.point_to_square(x, y, m.orientation);
+                m.right_preview = None;
+            });
+        }
+        {
+            let area = area.clone();
+            let model = Rc::clone(&model);
+            let right_origin = Rc::clone(&right_origin);
+            right_drag.connect_drag_update(move |gesture, dx, dy| {
+                let (sx, sy) = *right_origin.borrow();
+                let secondary = gesture
+                    .current_event_state()
+                    .contains(gdk::ModifierType::SHIFT_MASK);
+                let mut m = model.borrow_mut();
+                let Some(from) = m.interaction.right_drag_start else {
+                    return;
+                };
+                let geo = board_geometry(
+                    f64::from(area.width()),
+                    f64::from(area.height()),
+                    m.coords,
+                    m.show_eval_bar,
+                );
+                let next = geo
+                    .point_to_square(sx + dx, sy + dy, m.orientation)
+                    .filter(|&to| to != from)
+                    .map(|to| RightPreview {
+                        from,
+                        to,
+                        secondary,
+                    });
+                let changed = match (m.right_preview, next) {
+                    (None, None) => false,
+                    (Some(a), Some(b)) => {
+                        a.from != b.from || a.to != b.to || a.secondary != b.secondary
+                    }
+                    _ => true,
+                };
+                if changed {
+                    m.right_preview = next;
+                    area.queue_draw();
+                }
             });
         }
         {
@@ -281,8 +505,13 @@ impl BoardWidget {
                     .current_event_state()
                     .contains(gdk::ModifierType::SHIFT_MASK);
                 let mut m = model.borrow_mut();
-                let geo =
-                    board_geometry(f64::from(area.width()), f64::from(area.height()), m.coords);
+                m.right_preview = None;
+                let geo = board_geometry(
+                    f64::from(area.width()),
+                    f64::from(area.height()),
+                    m.coords,
+                    m.show_eval_bar,
+                );
                 if let Some(end) = geo.point_to_square(sx + dx, sy + dy, m.orientation) {
                     m.interaction.finish_right_drag(end, secondary);
                 } else {
@@ -295,13 +524,10 @@ impl BoardWidget {
             let area = area.clone();
             let model = Rc::clone(&model);
             right_drag.connect_cancel(move |_, _| {
-                if model
-                    .borrow_mut()
-                    .interaction
-                    .right_drag_start
-                    .take()
-                    .is_some()
-                {
+                let mut m = model.borrow_mut();
+                let had_preview = m.right_preview.take().is_some();
+                let had_drag = m.interaction.cancel_right_drag();
+                if had_preview || had_drag {
                     area.queue_draw();
                 }
             });
@@ -363,6 +589,9 @@ impl BoardWidget {
                         glib::Propagation::Stop
                     }
                     gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter => {
+                        if m.input_locked {
+                            return glib::Propagation::Stop;
+                        }
                         let sq = m.interaction.cursor;
                         let legal = m.legal_moves.clone();
                         let action = m.interaction.select_or_move(sq, &legal);
@@ -371,8 +600,13 @@ impl BoardWidget {
                         glib::Propagation::Stop
                     }
                     gdk::Key::Escape => {
-                        promo_popover.popdown();
+                        let had_promo = m.interaction.pending_promotion.is_some();
+                        m.right_preview = None;
                         let consumed = m.interaction.escape_layer();
+                        drop(m);
+                        if had_promo || promo_popover.is_visible() {
+                            promo_popover.popdown();
+                        }
                         area.queue_draw();
                         if consumed {
                             glib::Propagation::Stop
@@ -390,8 +624,10 @@ impl BoardWidget {
             area,
             model,
             promo_popover,
-            promo_box,
+            cursor_name,
             on_move,
+            on_stage_width,
+            last_stage_width,
         }
     }
 
@@ -410,94 +646,232 @@ impl BoardWidget {
         *self.on_move.borrow_mut() = Some(Rc::new(callback));
     }
 
-    pub fn update<F>(&self, f: F)
+    /// Notifies the parent layout of the total pixel width of the centered
+    /// `(eval bar + board)` stage so `adw::Clamp` aligns banners and nav bars
+    /// flush with the board without EVER inflating the window's minimum width.
+    pub fn connect_stage_width<F>(&self, callback: F)
+    where
+        F: Fn(i32) + 'static,
+    {
+        *self.on_stage_width.borrow_mut() = Some(Rc::new(callback));
+    }
+
+    /// Updates visual/model fields. When `reset_interaction` is `false` (e.g.
+    /// background engine/explorer/theme ticks), active drags, selections,
+    /// arrows, highlights, roving cursor, and any open promotion popover are
+    /// preserved intact.
+    pub fn update<F>(&self, reset_interaction: bool, f: F)
     where
         F: FnOnce(&mut BoardRenderModel),
     {
-        {
+        let has_focus = self.area.has_focus();
+        let (coords, show_eval) = {
             let mut m = self.model.borrow_mut();
             f(&mut m);
+            m.interaction.keyboard_focus = has_focus;
+            if reset_interaction {
+                m.right_preview = None;
+            }
+            (m.coords, m.show_eval_bar)
+        };
+        let w = self.area.width();
+        let h = self.area.height();
+        if w > 0 && h > 0 {
+            let sw = stage_total_width(f64::from(w), f64::from(h), coords, show_eval);
+            if sw > 0 && self.last_stage_width.get() != sw {
+                self.last_stage_width.set(sw);
+                if let Some(cb) = self.on_stage_width.borrow().as_ref().cloned() {
+                    cb(sw);
+                }
+            }
         }
-        self.promo_popover.popdown();
+        if reset_interaction {
+            set_cursor_cached(&self.area, &self.cursor_name, None);
+            if self.promo_popover.is_visible() {
+                self.promo_popover.popdown();
+            }
+        }
         self.area.queue_draw();
     }
 
     pub fn escape_layer(&self) -> bool {
-        self.promo_popover.popdown();
-        let consumed = self.model.borrow_mut().interaction.escape_layer();
+        let (consumed, had_promo) = {
+            let mut m = self.model.borrow_mut();
+            m.right_preview = None;
+            let had_promo = m.interaction.pending_promotion.is_some();
+            (m.interaction.escape_layer(), had_promo)
+        };
+        if had_promo || self.promo_popover.is_visible() {
+            self.promo_popover.popdown();
+        }
         if consumed {
             self.area.queue_draw();
         }
         consumed
     }
-
-    #[allow(dead_code)]
-    pub fn promo_box(&self) -> &gtk::Box {
-        &self.promo_box
-    }
 }
 
-fn board_geometry(width: f64, height: f64, coords: CoordMode) -> BoardGeometry {
-    let margin = match coords {
-        CoordMode::Outside => 18.0,
-        CoordMode::Inside | CoordMode::Off => 2.0,
+fn board_stage_layout(
+    width: f64,
+    height: f64,
+    coords: CoordMode,
+    show_eval_bar: bool,
+) -> (Option<f64>, BoardGeometry) {
+    let (pad_top, pad_right, pad_bottom, coord_left) = match coords {
+        CoordMode::Outside => (2.0, 2.0, 18.0, 18.0),
+        CoordMode::Inside | CoordMode::Off => (1.0, 1.0, 1.0, 0.0),
     };
-    BoardGeometry::fit(width, height, margin)
+    let pad_left = 1.0;
+    let eval_gutter = if show_eval_bar {
+        EVAL_BAR_WIDTH + EVAL_BAR_GAP
+    } else {
+        0.0
+    };
+    let left_chrome = eval_gutter + coord_left;
+    let usable_w = (width - pad_left - pad_right - left_chrome).max(0.0);
+    let usable_h = (height - pad_top - pad_bottom).max(0.0);
+    let size = usable_w.min(usable_h).floor();
+    let total_w = left_chrome + size;
+    let stage_left = ((width - total_w) * 0.5).floor().max(pad_left);
+    let origin_x = stage_left + left_chrome;
+    let total_h = size + pad_bottom;
+    let origin_y = ((height - total_h) * 0.5).floor().max(pad_top);
+    let eval_x = show_eval_bar.then_some(stage_left);
+    (
+        eval_x,
+        BoardGeometry {
+            origin_x,
+            origin_y,
+            size,
+            square_size: size / 8.0,
+        },
+    )
+}
+
+fn board_geometry(
+    width: f64,
+    height: f64,
+    coords: CoordMode,
+    show_eval_bar: bool,
+) -> BoardGeometry {
+    board_stage_layout(width, height, coords, show_eval_bar).1
+}
+
+fn stage_total_width(width: f64, height: f64, coords: CoordMode, show_eval_bar: bool) -> i32 {
+    let (eval_x, geo) = board_stage_layout(width, height, coords, show_eval_bar);
+    if geo.size < 16.0 {
+        return 0;
+    }
+    let coord_left = if coords == CoordMode::Outside {
+        18.0
+    } else {
+        0.0
+    };
+    let left = eval_x.unwrap_or(geo.origin_x - coord_left);
+    ((geo.origin_x + geo.size) - left).round().max(240.0) as i32
 }
 
 fn open_promotion_popover(
     area: &gtk::DrawingArea,
     model: &Rc<RefCell<BoardRenderModel>>,
+    assets: &Rc<RefCell<AssetCache>>,
     popover: &gtk::Popover,
     promo_box: &gtk::Box,
-    on_move: &Rc<RefCell<Option<Rc<dyn Fn(String)>>>>,
+    on_move: &MoveCallback,
     target: Square,
 ) {
     while let Some(child) = promo_box.first_child() {
         promo_box.remove(&child);
     }
-    let (rect, is_white) = {
+    let (rect, color, piece_set) = {
         let m = model.borrow();
-        let geo = board_geometry(f64::from(area.width()), f64::from(area.height()), m.coords);
+        let geo = board_geometry(
+            f64::from(area.width()),
+            f64::from(area.height()),
+            m.coords,
+            m.show_eval_bar,
+        );
         let (x, y, s) = geo.square_rect(target, m.orientation);
         (
             gdk::Rectangle::new(x as i32, y as i32, s.max(1.0) as i32, s.max(1.0) as i32),
-            m.turn != "black",
+            if m.turn == "black" {
+                PieceColor::Black
+            } else {
+                PieceColor::White
+            },
+            m.piece_set,
         )
     };
-    let glyphs = if is_white {
-        [
-            (PieceRole::Queen, "♕", "Queen"),
-            (PieceRole::Rook, "♖", "Rook"),
-            (PieceRole::Bishop, "♗", "Bishop"),
-            (PieceRole::Knight, "♘", "Knight"),
-        ]
-    } else {
-        [
-            (PieceRole::Queen, "♛", "Queen"),
-            (PieceRole::Rook, "♜", "Rook"),
-            (PieceRole::Bishop, "♝", "Bishop"),
-            (PieceRole::Knight, "♞", "Knight"),
-        ]
-    };
+    let choices = [
+        (
+            PieceRole::Queen,
+            if color == PieceColor::White {
+                "♕"
+            } else {
+                "♛"
+            },
+            "Promote to Queen",
+        ),
+        (
+            PieceRole::Rook,
+            if color == PieceColor::White {
+                "♖"
+            } else {
+                "♜"
+            },
+            "Promote to Rook",
+        ),
+        (
+            PieceRole::Bishop,
+            if color == PieceColor::White {
+                "♗"
+            } else {
+                "♝"
+            },
+            "Promote to Bishop",
+        ),
+        (
+            PieceRole::Knight,
+            if color == PieceColor::White {
+                "♘"
+            } else {
+                "♞"
+            },
+            "Promote to Knight",
+        ),
+    ];
 
-    for (role, glyph, tooltip) in glyphs {
-        let btn = gtk::Button::builder()
-            .label(glyph)
-            .tooltip_text(tooltip)
-            .css_classes(["flat", "title-2"])
-            .build();
+    let scale = area.scale_factor().max(1) as u32;
+    let icon_px = 42 * scale;
+    for (role, fallback_glyph, tooltip) in choices {
+        let piece = Piece { color, role };
+        let tex = assets.borrow_mut().piece_texture(piece_set, piece, icon_px);
+        let btn = if let Some(texture) = tex {
+            let pic = gtk::Picture::for_paintable(&texture);
+            pic.set_size_request(42, 42);
+            pic.set_can_shrink(true);
+            gtk::Button::builder()
+                .child(&pic)
+                .tooltip_text(tooltip)
+                .css_classes(["flat", "chess-promo-btn"])
+                .build()
+        } else {
+            gtk::Button::builder()
+                .label(fallback_glyph)
+                .tooltip_text(tooltip)
+                .css_classes(["flat", "title-2", "chess-promo-btn"])
+                .build()
+        };
         let model = Rc::clone(model);
         let popover = popover.clone();
         let on_move = Rc::clone(on_move);
         let area = area.clone();
         btn.connect_clicked(move |_| {
-            popover.popdown();
             let chosen = model.borrow_mut().interaction.choose_promotion(role);
+            popover.popdown();
             area.queue_draw();
-            if let Some(uci) = chosen
-                && let Some(cb) = on_move.borrow().as_ref().cloned()
-            {
+            let cb = on_move.borrow().as_ref().cloned();
+            if let (Some(uci), Some(cb)) = (chosen, cb) {
                 cb(uci);
             }
         });
@@ -516,15 +890,33 @@ fn draw_board(
     m: &BoardRenderModel,
     assets: &mut AssetCache,
 ) {
-    let geo = board_geometry(width, height, m.coords);
+    let (eval_x, geo) = board_stage_layout(width, height, m.coords, m.show_eval_bar);
     if geo.size < 16.0 {
         return;
+    }
+    if let Some(ex) = eval_x {
+        eval_bar::draw_eval_bar(
+            cr,
+            ex,
+            geo.origin_y,
+            EVAL_BAR_WIDTH,
+            geo.size,
+            m.eval_score,
+            m.orientation,
+            &m.palette,
+        );
     }
     let colors = m.preset.colors(&m.palette);
     let sq_size = geo.square_size;
     let pieces = parse_fen_pieces(&m.fen);
 
-    // 1. Squares
+    // 1. Subtle rounded clip around the board surface
+    let radius = 4.0_f64.min(geo.square_size * 0.14);
+    let _ = cr.save();
+    rounded_board_rect(cr, geo.origin_x, geo.origin_y, geo.size, geo.size, radius);
+    cr.clip();
+
+    // Squares
     for idx in 0..64 {
         let sq = Square::from_index(idx).expect("valid index");
         let (x, y, s) = geo.square_rect(sq, m.orientation);
@@ -642,8 +1034,10 @@ fn draw_board(
         }
     }
 
-    // 5. Coordinates
-    draw_coordinates(cr, geo, m.orientation, m.coords, colors, &m.palette);
+    // 5. Inside coordinates (drawn inside board clip)
+    if m.coords == CoordMode::Inside {
+        draw_coordinates(cr, geo, m.orientation, m.coords, colors, &m.palette);
+    }
 
     // 6. Pieces (render a subtle ghost on the origin square while dragging)
     let dragged_from = m.interaction.dragging.filter(|d| d.moved).map(|d| d.from);
@@ -656,21 +1050,10 @@ fn draw_board(
         let sq = Square::from_index(idx).expect("valid index");
         let (x, y, s) = geo.square_rect(sq, m.orientation);
         let alpha = if dragged_from == Some(sq) { 0.26 } else { 1.0 };
-        draw_piece(
-            cr,
-            assets,
-            m.piece_set,
-            piece,
-            x,
-            y,
-            s,
-            phys_px,
-            scale,
-            alpha,
-        );
+        draw_piece(cr, assets, m.piece_set, piece, x, y, s, phys_px, alpha);
     }
 
-    // 7. Engine best-move hint arrow & user right-click arrows
+    // 7. Engine best-move hint arrow, user right-click arrows, and live right-drag preview
     if let Some((from, to)) = m.engine_arrow {
         draw_arrow(cr, geo, m.orientation, from, to, colors.arrow_primary, 0.52);
     }
@@ -682,25 +1065,13 @@ fn draw_board(
         };
         draw_arrow(cr, geo, m.orientation, arrow.from, arrow.to, col, 0.72);
     }
-
-    // 8. Slightly lifted floating dragged piece under cursor
-    if let Some(drag) = m.interaction.dragging.filter(|d| d.moved) {
-        let lift = sq_size * 1.12;
-        let lift_px = (lift * scale).round().max(16.0) as u32;
-        let x = drag.pointer_x - lift * 0.5;
-        let y = drag.pointer_y - lift * 0.5;
-        draw_piece(
-            cr,
-            assets,
-            m.piece_set,
-            drag.piece,
-            x,
-            y,
-            lift,
-            lift_px,
-            scale,
-            0.96,
-        );
+    if let Some(prev) = m.right_preview {
+        let col = if prev.secondary {
+            colors.arrow_secondary
+        } else {
+            colors.arrow_primary
+        };
+        draw_arrow(cr, geo, m.orientation, prev.from, prev.to, col, 0.44);
     }
 
     // 9. Crisp roving keyboard focus indicator
@@ -719,17 +1090,55 @@ fn draw_board(
         let _ = cr.stroke();
     }
 
+    // Release rounded board clip before drawing outside coordinates, frame, and lifted dragged piece
+    let _ = cr.restore();
+
+    if m.coords == CoordMode::Outside {
+        draw_coordinates(cr, geo, m.orientation, m.coords, colors, &m.palette);
+    }
+
     // 10. Subtle hairline outer frame
     let (fr, fg, fb) = m.palette.foreground.to_floats();
-    cr.set_source_rgba(fr, fg, fb, 0.18);
+    cr.set_source_rgba(fr, fg, fb, 0.22);
     cr.set_line_width(1.0);
-    cr.rectangle(
+    rounded_board_rect(
+        cr,
         geo.origin_x + 0.5,
         geo.origin_y + 0.5,
         geo.size - 1.0,
         geo.size - 1.0,
+        radius,
     );
     let _ = cr.stroke();
+
+    // 8. Slightly lifted floating dragged piece under cursor (allowed to cross board edge)
+    if let Some(drag) = m.interaction.dragging.filter(|d| d.moved) {
+        let lift = sq_size * 1.12;
+        let lift_px = (lift * scale).round().max(16.0) as u32;
+        let x = drag.pointer_x - lift * 0.5;
+        let y = drag.pointer_y - lift * 0.5;
+        draw_piece(
+            cr,
+            assets,
+            m.piece_set,
+            drag.piece,
+            x,
+            y,
+            lift,
+            lift_px,
+            0.97,
+        );
+    }
+}
+
+fn rounded_board_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let pi = std::f64::consts::PI;
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -pi * 0.5, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, pi * 0.5);
+    cr.arc(x + r, y + h - r, r, pi * 0.5, pi);
+    cr.arc(x + r, y + r, r, pi, pi * 1.5);
+    cr.close_path();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -742,13 +1151,14 @@ fn draw_piece(
     y: f64,
     sq_size: f64,
     phys_px: u32,
-    scale: f64,
     alpha: f64,
 ) {
     if let Some(surface) = assets.piece_surface(set, piece, phys_px) {
+        let sw = f64::from(surface.width()).max(1.0);
+        let sh = f64::from(surface.height()).max(1.0);
         let _ = cr.save();
         cr.translate(x, y);
-        cr.scale(1.0 / scale, 1.0 / scale);
+        cr.scale(sq_size / sw, sq_size / sh);
         let _ = cr.set_source_surface(surface, 0.0, 0.0);
         if (alpha - 1.0).abs() < 1e-3 {
             let _ = cr.paint();
@@ -820,7 +1230,11 @@ fn draw_coordinates(
                 cr.set_source_rgba(r, g, b, 0.85);
                 let label = sq.file_char().to_string();
                 if let Ok(ext) = cr.text_extents(&label) {
-                    cr.move_to(x + s - ext.width() - 3.0 - ext.x_bearing(), y + s - 3.0);
+                    let descender = (ext.height() + ext.y_bearing()).max(0.0);
+                    cr.move_to(
+                        x + s - ext.width() - 3.5 - ext.x_bearing(),
+                        y + s - 3.0 - descender,
+                    );
                     let _ = cr.show_text(&label);
                 }
             }
@@ -838,7 +1252,7 @@ fn draw_coordinates(
                 cr.set_source_rgba(r, g, b, 0.85);
                 let label = sq.rank_char().to_string();
                 if let Ok(ext) = cr.text_extents(&label) {
-                    cr.move_to(x + 3.0, y + 3.0 + ext.height());
+                    cr.move_to(x + 3.5 - ext.x_bearing(), y + 3.0 - ext.y_bearing());
                     let _ = cr.show_text(&label);
                 }
             }
@@ -855,7 +1269,7 @@ fn draw_coordinates(
                 if let Ok(ext) = cr.text_extents(&label) {
                     cr.move_to(
                         x + (s - ext.width()) * 0.5 - ext.x_bearing(),
-                        geo.origin_y + geo.size + 13.0,
+                        geo.origin_y + geo.size + 4.5 - ext.y_bearing(),
                     );
                     let _ = cr.show_text(&label);
                 }
@@ -869,7 +1283,7 @@ fn draw_coordinates(
                 if let Ok(ext) = cr.text_extents(&label) {
                     cr.move_to(
                         geo.origin_x - ext.width() - 6.0 - ext.x_bearing(),
-                        y + (s + ext.height()) * 0.5,
+                        y + (s - ext.height()) * 0.5 - ext.y_bearing(),
                     );
                     let _ = cr.show_text(&label);
                 }
@@ -911,7 +1325,8 @@ fn draw_arrow(
     let shaft_end_y = y2 - uy * head_len * 0.72;
 
     let (r, g, b) = color.to_floats();
-    cr.set_source_rgba(r, g, b, alpha);
+    cr.push_group();
+    cr.set_source_rgb(r, g, b);
     cr.set_line_width((s * 0.14).max(4.0));
     cr.set_line_cap(cairo::LineCap::Round);
     cr.move_to(x1 + ux * s * 0.12, y1 + uy * s * 0.12);
@@ -931,4 +1346,6 @@ fn draw_arrow(
     );
     cr.close_path();
     let _ = cr.fill();
+    let _ = cr.pop_group_to_source();
+    let _ = cr.paint_with_alpha(alpha);
 }

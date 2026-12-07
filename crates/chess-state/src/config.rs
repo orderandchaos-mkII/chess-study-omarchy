@@ -4,7 +4,7 @@ use crate::{CoordMode, PieceSet, ThemeMode};
 use chess_theme::BoardPreset;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs,
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -183,11 +183,15 @@ impl AppConfig {
             self.wood_grain = 0.45;
         }
         self.wood_grain = self.wood_grain.clamp(0.0, 1.0);
-        self.engine_nodes = self.engine_nodes.clamp(5_000, 10_000_000);
+        self.engine_nodes = self
+            .engine_nodes
+            .clamp(5_000, chess_core::engine::MAX_ENGINE_NODES);
         self.engine_multipv = self.engine_multipv.clamp(1, 3);
         let lang = self.whisper_language.trim();
         if lang.is_empty()
             || lang.len() > 16
+            || !lang.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || lang.ends_with('-')
             || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
             self.whisper_language = "en".into();
@@ -230,24 +234,52 @@ impl AppConfig {
         let clean = self.clone().sanitized();
         let encoded =
             toml::to_string_pretty(&clean).map_err(|e| format!("failed to encode config: {e}"))?;
-        let parent = path
+        // Preserve symlinks (e.g. stowed/chezmoi dotfiles) by replacing the resolved target.
+        let target = if fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        let parent = target
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|e| format!("failed to create config dir: {e}"))?;
         static SEQ: AtomicU64 = AtomicU64::new(1);
-        let tmp = parent.join(format!(
-            ".config-{}-{}.tmp",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let mut opened = None;
+        for _ in 0..32 {
+            let candidate = parent.join(format!(
+                ".config-{}-{}.tmp",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    opened = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let (tmp, mut file) =
+            opened.ok_or_else(|| "failed to allocate unique temp config file".to_string())?;
         let res = (|| -> Result<(), String> {
-            let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
             file.write_all(encoded.as_bytes())
                 .map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
             drop(file);
-            fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+            fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
             Ok(())
         })();
         if res.is_err() {

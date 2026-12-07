@@ -30,6 +30,8 @@ CREATE TRIGGER IF NOT EXISTS database_game_added AFTER INSERT ON games BEGIN
 END;
 CREATE TRIGGER IF NOT EXISTS database_game_removed AFTER DELETE ON games BEGIN
  UPDATE databases SET game_count=game_count-1 WHERE name=OLD.collection;
+ DELETE FROM explorer_summaries WHERE collection=OLD.collection;
+ DELETE FROM filtered_summaries WHERE collection=OLD.collection;
 END;
 CREATE TRIGGER IF NOT EXISTS database_game_moved AFTER UPDATE OF collection ON games WHEN NEW.collection<>OLD.collection BEGIN
  UPDATE databases SET game_count=game_count-1 WHERE name=OLD.collection;

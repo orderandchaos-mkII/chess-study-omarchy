@@ -182,17 +182,15 @@ fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
         return Some(0);
     }
     let h: Vec<char> = haystack.chars().flat_map(char::to_lowercase).collect();
-    let h_str: String = h.iter().collect();
-    let q_str: String = q.iter().collect();
-    if h_str == q_str {
+    if h == q {
         return Some(2_000);
     }
-    if h_str.starts_with(&q_str) {
-        return Some(1_200 - (h.len() as i32));
+    if h.starts_with(&q) {
+        return Some((1_200 - (h.len() as i32)).max(1));
     }
-    if let Some(pos) = h_str.find(&q_str) {
+    if let Some(pos) = h.windows(q.len()).position(|w| w == q.as_slice()) {
         let boundary = pos == 0 || !h[pos - 1].is_alphanumeric();
-        return Some(if boundary { 850 } else { 600 } - pos as i32);
+        return Some((if boundary { 850 } else { 600 } - pos as i32).max(1));
     }
     let mut qi = 0usize;
     let mut score = 0i32;
@@ -200,11 +198,11 @@ fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
     for (hi, &ch) in h.iter().enumerate() {
         if ch == q[qi] {
             let boundary = hi == 0 || !h[hi - 1].is_alphanumeric();
-            score += 20 + streak * 15 + if boundary { 30 } else { 0 };
-            streak += 1;
+            score = score.saturating_add(20 + streak * 15 + if boundary { 30 } else { 0 });
+            streak = streak.saturating_add(1);
             qi += 1;
             if qi == q.len() {
-                return Some(score - (h.len() as i32) / 4);
+                return Some((score - (h.len() as i32) / 4).max(1));
             }
         } else {
             streak = 0;
@@ -220,7 +218,7 @@ pub fn search_commands(query: &str) -> Vec<&'static CommandEntry> {
     if trimmed.is_empty() {
         return COMMANDS.iter().collect();
     }
-    let terms: Vec<&str> = trimmed.split_whitespace().collect();
+    let terms: Vec<&str> = trimmed.split_whitespace().take(16).collect();
     let mut scored: Vec<(i32, usize, &'static CommandEntry)> = COMMANDS
         .iter()
         .enumerate()
@@ -228,14 +226,14 @@ pub fn search_commands(query: &str) -> Vec<&'static CommandEntry> {
             let mut total = 0i32;
             for term in &terms {
                 let best = [
-                    fuzzy_score(term, cmd.title).map(|s| s * 3),
-                    fuzzy_score(term, cmd.keywords).map(|s| s * 2),
+                    fuzzy_score(term, cmd.title).map(|s| s.saturating_mul(3)),
+                    fuzzy_score(term, cmd.keywords).map(|s| s.saturating_mul(2)),
                     fuzzy_score(term, cmd.subtitle),
                 ]
                 .into_iter()
                 .flatten()
                 .max()?;
-                total += best;
+                total = total.saturating_add(best);
             }
             Some((total, idx, cmd))
         })
@@ -262,5 +260,12 @@ mod tests {
         assert!(fen.iter().any(|c| c.id == CommandId::CopyFen));
 
         assert!(search_commands("zzzznotacommand").is_empty());
+    }
+
+    #[test]
+    fn fuzzy_score_handles_multibyte_characters_without_panicking() {
+        assert!(fuzzy_score("board", "ééé board flip").is_some());
+        assert!(fuzzy_score("café", "Open Café Mode").is_some());
+        assert!(fuzzy_score("—", "Study — Moves").is_some());
     }
 }

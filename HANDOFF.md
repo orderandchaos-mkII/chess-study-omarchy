@@ -1,6 +1,6 @@
 # Omarchy Machine Handoff Notes
 
-This repository was scaffolded and tested offline on macOS arm64 through **Milestones 1 and 2** of [`docs/SPEC.md`](docs/SPEC.md). All non-GTK Rust crates pass `rustfmt`, `clippy --all-targets -- -D warnings`, and unit/integration tests (`172 passed, 0 failed, 10 ignored`). The GTK 4 / Libadwaita desktop binary (`crates/chess-app`) has been formatted and syntax-checked with `rustfmt --edition 2024`, and now needs its **first native Linux compile & visual smoke test on Omarchy**.
+This repository implements **Milestones 1 and 2** of [`docs/SPEC.md`](docs/SPEC.md) and has been built, audited, hardened, and visually verified natively on Arch/Omarchy (GTK 4.24, Libadwaita 1.10, Rust 1.100, Stockfish 19). All 5 crates compile cleanly with `rustfmt` and `clippy --all-targets -- -D warnings`, with zero GTK/GLib/Pango/Adwaita runtime warnings.
 
 ---
 
@@ -9,7 +9,7 @@ This repository was scaffolded and tested offline on macOS arm64 through **Miles
 | Milestone | Status | Notes |
 | --- | --- | --- |
 | **M1** — Repo scaffold, `chess-core` (v16 + Insights + openings), `chess-theme`, `chess-audio` | **Done & verified** | Schema upgrades `v1..v15` → `v16` atomically (`master_sessions`, `repertoire_progress`, `chesscom_accounts.aliases`). |
-| **M2** — `chess-state` + GTK 4 / Libadwaita `chess-app` shell + board + `Study` hub | **Implemented** | Core state tested offline; `crates/chess-app` awaits first Linux `cargo build` / `clippy` (GTK 4 headers weren't installed on macOS). |
+| **M2** — `chess-state` + GTK 4 / Libadwaita `chess-app` shell + board + `Study` hub | **Done & verified** | Compiled, clippy-clean, tested with Stockfish 19, and visually verified across dark/light Omarchy themes and Hyprland tiling widths (`1280×800`, `860×860`, `560×920`). |
 | **M3** — `Games` hub (`Games` / `Overview` / `Openings` / `Insights` / `Scout`) | **Pending** | Placeholder stub in `crates/chess-app/src/views/stubs.rs`. Backend queries already exist in `chess-core` (`store`, `chesscom`, `analytics`, `insights`, `scouting`). |
 | **M4** — `Train` hub (`Gym` / `Guess the Move` / `History`), `Repertoire` hub, live `cpal` audio | **Pending** | Placeholder stubs in `stubs.rs`. `chess-audio` exposes `CaptureBackend` trait ready for `cpal` PipeWire/ALSA wiring; `store` already has v16 persistence for `master_sessions` and `repertoire_progress`. |
 | **M5** — Arch packaging & Omarchy live verification | **Files ready** | `packaging/arch/{PKGBUILD,dev.orderandchaos.ChessStudy.desktop,omarchy-theme-set.hook,hyprland.conf.example}` + `.github/workflows/ci.yml`. |
@@ -29,7 +29,9 @@ Root `Cargo.toml` sets `exclude = ["crates/chess-app"]` and `crates/chess-app/Ca
 ### Install Arch dependencies
 
 ```sh
-sudo pacman -S --needed gtk4 libadwaita pkgconf curl stockfish
+sudo pacman -S --needed gtk4 libadwaita pkgconf curl
+# Stockfish is not in official Arch repos — install from AUR or upstream GitHub release
+# (official-stockfish/Stockfish) into ~/.local/bin/stockfish or /usr/local/bin/stockfish.
 # Optional on-device voice note transcription (whisper-cli):
 # yay -S whisper.cpp   # or your preferred AUR helper
 ```
@@ -47,7 +49,7 @@ cargo test --workspace
 *(Optional real-Stockfish integration tests — 8 `#[ignore]`d tests):*
 
 ```sh
-CHESS_STUDY_TEST_ENGINE=/usr/bin/stockfish cargo test --workspace -- --ignored engine gym
+CHESS_STUDY_TEST_ENGINE="$HOME/.local/bin/stockfish" cargo test --workspace -- --ignored engine gym native_review
 ```
 
 ### First Linux compile & launch of `chess-study`
@@ -68,12 +70,11 @@ cd packaging/arch && makepkg -si
 ### Optional: Install instant Omarchy theme-switch hook (`SIGUSR1`)
 
 ```sh
-mkdir -p ~/.config/omarchy/hooks
-cp packaging/arch/omarchy-theme-set.hook ~/.config/omarchy/hooks/theme-set
-chmod +x ~/.config/omarchy/hooks/theme-set
+install -Dm755 packaging/arch/omarchy-theme-set.hook \
+  ~/.config/omarchy/hooks/theme-set.d/chess-study
 ```
 
-*(Even without the hook, `chess-theme` polls `colors.toml`, symlink swaps, and sibling `light.mode` every 250 ms.)*
+*(Even without the hook, `chess-theme` polls `~/.local/state/omarchy/current/theme/colors.toml` — falling back to legacy `~/.config/omarchy/current/theme/` — inode/generation swaps, `mode = "light"`, and sibling `light.mode` every 250 ms.)*
 
 ---
 

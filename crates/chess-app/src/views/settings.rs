@@ -45,8 +45,8 @@ pub fn show_preferences<F, G>(
         .build();
 
     let theme_group = adw::PreferencesGroup::builder()
-        .title("Theme & Board")
-        .description("Follows ~/.config/omarchy/current/theme/colors.toml and SIGUSR1 live.")
+        .title("Theme &amp; Board")
+        .description("Follows Omarchy's active colors.toml (~/.local/state/omarchy/current/theme) and SIGUSR1 live.")
         .build();
 
     let theme_modes =
@@ -86,16 +86,6 @@ pub fn show_preferences<F, G>(
         .model(&preset_model)
         .selected(current_preset_idx)
         .build();
-    {
-        let config = Rc::clone(&config);
-        let on_changed = Rc::clone(&on_changed);
-        preset_row.connect_selected_notify(move |row| {
-            if let Some((preset, _)) = PRESETS.get(row.selected() as usize) {
-                config.borrow_mut().board_preset = *preset;
-                on_changed();
-            }
-        });
-    }
     theme_group.add(&preset_row);
 
     let piece_labels: Vec<&str> = PieceSet::ALL.iter().map(|s| s.label()).collect();
@@ -121,9 +111,16 @@ pub fn show_preferences<F, G>(
     }
     theme_group.add(&piece_row);
 
+    let is_textured = |preset: BoardPreset| {
+        matches!(
+            preset,
+            BoardPreset::Oak | BoardPreset::Walnut | BoardPreset::Table
+        )
+    };
     let grain_row = adw::ActionRow::builder()
         .title("Wood grain texture")
         .subtitle("Applies to Oak, Walnut, and Table board finishes")
+        .sensitive(is_textured(config.borrow().board_preset))
         .build();
     let grain_scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, 1.0, 0.05);
     grain_scale.set_width_request(150);
@@ -135,6 +132,18 @@ pub fn show_preferences<F, G>(
         grain_scale.connect_value_changed(move |scale| {
             config.borrow_mut().wood_grain = scale.value();
             on_changed();
+        });
+    }
+    {
+        let config = Rc::clone(&config);
+        let on_changed = Rc::clone(&on_changed);
+        let grain_row_ref = grain_row.clone();
+        preset_row.connect_selected_notify(move |row| {
+            if let Some((preset, _)) = PRESETS.get(row.selected() as usize) {
+                config.borrow_mut().board_preset = *preset;
+                grain_row_ref.set_sensitive(is_textured(*preset));
+                on_changed();
+            }
         });
     }
     grain_row.add_suffix(&grain_scale);
@@ -177,10 +186,11 @@ pub fn show_preferences<F, G>(
 
     let detected_text = chess_core::engine::detect_stockfish()
         .map(|p| format!("Detected: {}", p.display()))
-        .unwrap_or_else(|| "Not found (install package: stockfish)".into());
+        .unwrap_or_else(|| "Not found (install stockfish on PATH or pick a binary below)".into());
     let auto_row = adw::SwitchRow::builder()
         .title("Auto-detect Stockfish")
-        .subtitle(&detected_text)
+        .subtitle(detected_text)
+        .use_markup(false)
         .active(config.borrow().engine_auto_detect)
         .build();
     {
@@ -201,7 +211,8 @@ pub fn show_preferences<F, G>(
         .unwrap_or_else(|| "None selected".into());
     let custom_row = adw::ActionRow::builder()
         .title("Custom UCI executable")
-        .subtitle(&current_custom)
+        .subtitle(current_custom)
+        .use_markup(false)
         .build();
     let choose_btn = gtk::Button::builder()
         .label("Choose…")
@@ -254,7 +265,11 @@ pub fn show_preferences<F, G>(
     custom_row.add_suffix(&clear_btn);
     engine_group.add(&custom_row);
 
-    let nodes_row = adw::SpinRow::with_range(10_000.0, 2_000_000.0, 10_000.0);
+    let nodes_row = adw::SpinRow::with_range(
+        5_000.0,
+        chess_core::engine::MAX_ENGINE_NODES as f64,
+        10_000.0,
+    );
     nodes_row.set_title("Interactive search nodes");
     nodes_row.set_subtitle("Higher values analyze deeper before settling");
     nodes_row.set_value(config.borrow().engine_nodes as f64);
@@ -277,13 +292,13 @@ pub fn show_preferences<F, G>(
         .icon_name("audio-input-microphone-symbolic")
         .build();
     let audio_group = adw::PreferencesGroup::builder()
-        .title("Sound & Voice Notes")
+        .title("Sound &amp; Voice Notes")
         .description("Local whisper-cli transcription is strictly optional.")
         .build();
 
     let sound_row = adw::SwitchRow::builder()
         .title("Move placement sound")
-        .subtitle("Soft synthesized wood tap")
+        .subtitle("Soft synthesized wood tap (live playback planned for Milestone 4)")
         .active(config.borrow().move_sound)
         .build();
     {
@@ -316,7 +331,8 @@ pub fn show_preferences<F, G>(
         .unwrap_or_else(|| "Not installed (optional: whisper.cpp)".into());
     let whisper_row = adw::ActionRow::builder()
         .title("whisper-cli")
-        .subtitle(&whisper_status)
+        .subtitle(whisper_status)
+        .use_markup(false)
         .build();
     audio_group.add(&whisper_row);
 
@@ -334,7 +350,8 @@ pub fn show_preferences<F, G>(
         .build();
     let db_path_row = adw::ActionRow::builder()
         .title("SQLite database")
-        .subtitle(&paths.database.display().to_string())
+        .subtitle(paths.database.display().to_string())
+        .use_markup(false)
         .build();
     let import_btn = gtk::Button::builder()
         .label("Import PGN…")
@@ -361,7 +378,10 @@ pub fn show_preferences<F, G>(
         );
     } else {
         for (name, count) in collections {
-            let row = adw::ActionRow::builder().title(&name).build();
+            let row = adw::ActionRow::builder()
+                .title(name)
+                .use_markup(false)
+                .build();
             let count_lbl = gtk::Label::builder()
                 .label(format!("{count} games"))
                 .css_classes(["dim-label", "tabular-nums"])

@@ -5,11 +5,9 @@ use crate::{
     widgets::{
         board::{BoardRenderModel, BoardWidget},
         charts::EvalChartWidget,
-        eval_bar::EvalBarWidget,
         moves::MovesWidget,
     },
 };
-use adw::prelude::*;
 use chess_state::{
     EngineWorkerState, ExplorerScope, StudyTab,
     board::{PieceColor, parse_uci_squares},
@@ -18,12 +16,43 @@ use chess_state::{
     study::{PlayVsEngine, StudyState},
 };
 use chess_theme::OmarchyPalette;
-use gtk4::{self as gtk, cairo};
+use gtk4::{self as gtk, cairo, prelude::*};
 use libadwaita as adw;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SyncFlags {
+    pub rebuild_moves: bool,
+    pub explorer: bool,
+    pub engine: bool,
+    pub review: bool,
+}
+
+impl SyncFlags {
+    pub const ALL: Self = Self {
+        rebuild_moves: true,
+        explorer: true,
+        engine: true,
+        review: true,
+    };
+
+    pub const THEME: Self = Self {
+        rebuild_moves: false,
+        explorer: true,
+        engine: false,
+        review: true,
+    };
+
+    pub const BOARD_ONLY: Self = Self {
+        rebuild_moves: false,
+        explorer: false,
+        engine: false,
+        review: false,
+    };
+}
 
 #[derive(Clone, Debug)]
 pub enum StudyAction {
@@ -61,11 +90,16 @@ pub struct StudyView {
     board_col: gtk::Box,
     tool_col: gtk::Box,
     back_btn: gtk::Button,
+    top_dot: gtk::Box,
     top_player: gtk::Label,
     top_result: gtk::Label,
+    bottom_dot: gtk::Box,
     bottom_player: gtk::Label,
-    eval_bar: EvalBarWidget,
     board: BoardWidget,
+    nav_first: gtk::Button,
+    nav_prev: gtk::Button,
+    nav_next: gtk::Button,
+    nav_last: gtk::Button,
     eval_toggle: gtk::ToggleButton,
     tab_stack: gtk::Stack,
     tab_buttons: [(StudyTab, gtk::ToggleButton); 4],
@@ -94,6 +128,8 @@ pub struct StudyView {
     engine_lines_box: gtk::Box,
     play_btn: gtk::Button,
     play_side_white: gtk::ToggleButton,
+    play_side_black: gtk::ToggleButton,
+    play_active: Rc<Cell<bool>>,
     play_elo_spin: gtk::SpinButton,
     play_elo_check: gtk::CheckButton,
     play_status_label: gtk::Label,
@@ -106,6 +142,12 @@ pub struct StudyView {
     eval_chart: EvalChartWidget,
     key_moments_box: gtk::Box,
     review_details_box: gtk::Box,
+
+    // Change tracking to preserve live board interaction and tab scroll positions
+    last_position: RefCell<(usize, String)>,
+    dirty_explorer: Cell<bool>,
+    dirty_engine: Cell<bool>,
+    dirty_review: Cell<bool>,
 
     syncing_ui: Rc<Cell<bool>>,
     on_action: Rc<dyn Fn(StudyAction)>,
@@ -123,15 +165,16 @@ impl StudyView {
         F: Fn(StudyAction) + 'static,
     {
         let on_action: Rc<dyn Fn(StudyAction)> = Rc::new(on_action);
-        let syncing_ui = Rc::new(Cell::new(false));
+        // Suppress widget signal callbacks while constructing initial state.
+        let syncing_ui = Rc::new(Cell::new(true));
 
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(14)
-            .margin_start(12)
-            .margin_end(12)
+            .spacing(16)
+            .margin_start(14)
+            .margin_end(14)
             .margin_top(10)
-            .margin_bottom(10)
+            .margin_bottom(12)
             .hexpand(true)
             .vexpand(true)
             .build();
@@ -154,11 +197,33 @@ impl StudyView {
             let cb = Rc::clone(&on_action);
             back_btn.connect_clicked(move |_| cb(StudyAction::BackClicked));
         }
-        board_col.append(&back_btn);
+        let wrap_clamp = |child: &gtk::Widget| -> adw::Clamp {
+            adw::Clamp::builder()
+                .maximum_size(680)
+                .tightening_threshold(680)
+                .unit(adw::LengthUnit::Px)
+                .hexpand(true)
+                .child(child)
+                .build()
+        };
+        let back_clamp = wrap_clamp(back_btn.upcast_ref());
+        back_btn
+            .bind_property("visible", &back_clamp, "visible")
+            .sync_create()
+            .build();
+        board_col.append(&back_clamp);
 
-        let top_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let top_bar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .css_classes(["chess-player-bar"])
+            .build();
+        let top_dot = gtk::Box::builder()
+            .valign(gtk::Align::Center)
+            .css_classes(["chess-side-dot", "black"])
+            .build();
         let top_player = gtk::Label::builder()
-            .label("○ Black")
+            .label("Black")
             .xalign(0.0)
             .hexpand(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -168,47 +233,46 @@ impl StudyView {
             .label("*")
             .css_classes(["chess-pill", "tabular-nums", "dim-label"])
             .build();
+        top_bar.append(&top_dot);
         top_bar.append(&top_player);
         top_bar.append(&top_result);
-        board_col.append(&top_bar);
-
-        let board_row = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
-            .hexpand(true)
-            .vexpand(true)
-            .build();
-        let eval_bar = EvalBarWidget::new(palette.clone());
-        eval_bar.set_visible(initial.show_eval_bar);
+        let top_clamp = wrap_clamp(top_bar.upcast_ref());
+        board_col.append(&top_clamp);
 
         let board = BoardWidget::new(
-            BoardRenderModel {
-                fen: initial.current_fen().to_string(),
-                turn: initial.board_state.turn.clone(),
-                in_check: initial.board_state.check,
-                legal_moves: initial.board_state.legal_moves.clone(),
-                orientation: initial.orientation,
-                interaction: initial.interaction.clone(),
-                palette: palette.clone(),
-                preset: config.board_preset,
-                piece_set: config.piece_set,
-                wood_grain: config.wood_grain,
-                coords: config.coords,
-                engine_arrow: None,
-            },
+            BoardRenderModel::with_defaults(
+                initial.current_fen().to_string(),
+                initial.board_state.turn.clone(),
+                initial.board_state.check,
+                initial.board_state.legal_moves.clone(),
+                initial.orientation,
+                initial.interaction.clone(),
+                palette.clone(),
+                config.board_preset,
+                config.piece_set,
+                config.wood_grain,
+                config.coords,
+                initial.show_eval_bar,
+            ),
             assets,
         );
         {
             let cb = Rc::clone(&on_action);
             board.connect_move(move |uci| cb(StudyAction::PlayUci(uci)));
         }
-        board_row.append(eval_bar.widget());
-        board_row.append(board.widget());
-        board_col.append(&board_row);
+        board_col.append(board.widget());
 
-        let bottom_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let bottom_bar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .css_classes(["chess-player-bar"])
+            .build();
+        let bottom_dot = gtk::Box::builder()
+            .valign(gtk::Align::Center)
+            .css_classes(["chess-side-dot", "white", "turn"])
+            .build();
         let bottom_player = gtk::Label::builder()
-            .label("● White")
+            .label("White")
             .xalign(0.0)
             .hexpand(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -217,61 +281,66 @@ impl StudyView {
         let flip_btn = gtk::Button::builder()
             .icon_name("object-flip-vertical-symbolic")
             .tooltip_text("Flip board (F)")
+            .can_focus(false)
             .css_classes(["flat"])
             .build();
         {
             let cb = Rc::clone(&on_action);
             flip_btn.connect_clicked(move |_| cb(StudyAction::FlipBoard));
         }
+        bottom_bar.append(&bottom_dot);
         bottom_bar.append(&bottom_player);
         bottom_bar.append(&flip_btn);
-        board_col.append(&bottom_bar);
+        let bottom_clamp = wrap_clamp(bottom_bar.upcast_ref());
+        board_col.append(&bottom_clamp);
 
         // Single-row compact controls below board
         let nav_bar = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(4)
+            .spacing(6)
             .build();
         let nav_group = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .css_classes(["linked"])
             .build();
-        for (icon, tip, action) in [
-            (
-                "go-first-symbolic",
-                "First position (Home)",
-                StudyAction::StepFirst,
-            ),
-            (
-                "go-previous-symbolic",
-                "Previous move (← / h)",
-                StudyAction::StepPrev,
-            ),
-            (
-                "go-next-symbolic",
-                "Next move (→ / l)",
-                StudyAction::StepNext,
-            ),
-            (
-                "go-last-symbolic",
-                "Last position (End)",
-                StudyAction::StepLast,
-            ),
-        ] {
+        let make_nav_btn = |icon: &str, tip: &str, action: StudyAction| {
             let btn = gtk::Button::builder()
                 .icon_name(icon)
                 .tooltip_text(tip)
+                .can_focus(false)
                 .build();
             let cb = Rc::clone(&on_action);
             btn.connect_clicked(move |_| cb(action.clone()));
             nav_group.append(&btn);
-        }
+            btn
+        };
+        let nav_first = make_nav_btn(
+            "go-first-symbolic",
+            "First position (Home)",
+            StudyAction::StepFirst,
+        );
+        let nav_prev = make_nav_btn(
+            "go-previous-symbolic",
+            "Previous move (← / h)",
+            StudyAction::StepPrev,
+        );
+        let nav_next = make_nav_btn(
+            "go-next-symbolic",
+            "Next move (→ / l)",
+            StudyAction::StepNext,
+        );
+        let nav_last = make_nav_btn(
+            "go-last-symbolic",
+            "Last position (End)",
+            StudyAction::StepLast,
+        );
         nav_bar.append(&nav_group);
         nav_bar.append(&gtk::Box::builder().hexpand(true).build());
 
         let eval_toggle = gtk::ToggleButton::builder()
             .label("Eval")
             .tooltip_text("Show/hide evaluation bar")
+            .can_focus(false)
             .active(initial.show_eval_bar)
             .build();
         {
@@ -290,16 +359,30 @@ impl StudyView {
         let more_btn = gtk::MenuButton::builder()
             .icon_name("view-more-symbolic")
             .tooltip_text("Board & PGN actions")
+            .can_focus(false)
             .popover(&more_popover)
             .build();
         nav_bar.append(&more_btn);
-        board_col.append(&nav_bar);
+        let nav_clamp = wrap_clamp(nav_bar.upcast_ref());
+        board_col.append(&nav_clamp);
+
+        // Clamp banners & nav controls to the centered (eval bar + board) stage width.
+        // Unlike dynamic margins, `adw::Clamp` never inflates the window's minimum width.
+        {
+            let clamps = [back_clamp, top_clamp, bottom_clamp, nav_clamp];
+            board.connect_stage_width(move |stage_w| {
+                for clamp in &clamps {
+                    clamp.set_maximum_size(stage_w);
+                    clamp.set_tightening_threshold(stage_w);
+                }
+            });
+        }
 
         // ── Right Column: Tabbed Tool Pane ───────────────────────────────────
         let tool_col = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(8)
-            .width_request(330)
+            .width_request(420)
             .hexpand(false)
             .vexpand(true)
             .css_classes(["chess-surface"])
@@ -311,12 +394,12 @@ impl StudyView {
             .margin_start(8)
             .margin_end(8)
             .margin_top(8)
-            .css_classes(["linked"])
+            .css_classes(["linked", "chess-tab-strip"])
             .build();
-        let make_tab_btn = |tab: StudyTab, active: bool| {
+        let make_tab_btn = |tab: StudyTab| {
             let btn = gtk::ToggleButton::builder()
                 .label(tab.title())
-                .active(active)
+                .can_focus(false)
                 .build();
             let cb = Rc::clone(&on_action);
             let guard = Rc::clone(&syncing_ui);
@@ -327,13 +410,21 @@ impl StudyView {
             });
             btn
         };
-        let b_moves = make_tab_btn(StudyTab::Moves, initial.active_tab == StudyTab::Moves);
-        let b_explorer = make_tab_btn(StudyTab::Explorer, initial.active_tab == StudyTab::Explorer);
-        let b_engine = make_tab_btn(StudyTab::Engine, initial.active_tab == StudyTab::Engine);
-        let b_review = make_tab_btn(StudyTab::Review, initial.active_tab == StudyTab::Review);
+        let b_moves = make_tab_btn(StudyTab::Moves);
+        let b_explorer = make_tab_btn(StudyTab::Explorer);
+        let b_engine = make_tab_btn(StudyTab::Engine);
+        let b_review = make_tab_btn(StudyTab::Review);
         b_explorer.set_group(Some(&b_moves));
         b_engine.set_group(Some(&b_moves));
         b_review.set_group(Some(&b_moves));
+        syncing_ui.set(true);
+        match initial.active_tab {
+            StudyTab::Moves => b_moves.set_active(true),
+            StudyTab::Explorer => b_explorer.set_active(true),
+            StudyTab::Engine => b_engine.set_active(true),
+            StudyTab::Review => b_review.set_active(true),
+        }
+        syncing_ui.set(false);
         for b in [&b_moves, &b_explorer, &b_engine, &b_review] {
             tab_bar.append(b);
         }
@@ -342,6 +433,7 @@ impl StudyView {
         let tab_stack = gtk::Stack::builder()
             .transition_type(gtk::StackTransitionType::Crossfade)
             .transition_duration(120)
+            .hhomogeneous(false)
             .vexpand(true)
             .hexpand(true)
             .build();
@@ -375,6 +467,8 @@ impl StudyView {
         moves_page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let comment_entry = gtk::Entry::builder()
             .placeholder_text("Add a note at current move…")
+            .primary_icon_name("document-edit-symbolic")
+            .margin_top(2)
             .build();
         {
             let cb = Rc::clone(&on_action);
@@ -415,8 +509,9 @@ impl StudyView {
                 if guard.get() {
                     return;
                 }
-                if let Some(name) = names.borrow().get(dd.selected() as usize) {
-                    cb(StudyAction::ExplorerSelectDb(name.clone()));
+                let selected_name = names.borrow().get(dd.selected() as usize).cloned();
+                if let Some(name) = selected_name {
+                    cb(StudyAction::ExplorerSelectDb(name));
                 }
             });
         }
@@ -489,9 +584,9 @@ impl StudyView {
             .spacing(3)
             .build();
         let explorer_games_heading = gtk::Label::builder()
-            .label("Matching games")
+            .label("MATCHING GAMES")
             .xalign(0.0)
-            .css_classes(["caption", "dim-label"])
+            .css_classes(["chess-section-label"])
             .build();
         let explorer_games_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -567,6 +662,12 @@ impl StudyView {
         for b in [&m1, &m2, &m3] {
             mpv_group.append(b);
         }
+        engine_top.append(
+            &gtk::Label::builder()
+                .label("Lines")
+                .css_classes(["caption", "dim-label"])
+                .build(),
+        );
         engine_top.append(&mpv_group);
         engine_page.append(&engine_top);
 
@@ -602,51 +703,60 @@ impl StudyView {
             .build();
         play_card.append(&play_head);
 
-        let play_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        // Split side & Elo onto two compact rows so narrow Hyprland splits never overflow.
         let side_group = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
+            .homogeneous(true)
             .css_classes(["linked"])
             .build();
         let play_side_white = gtk::ToggleButton::builder()
-            .label("White")
+            .label("Play White")
             .active(true)
             .build();
-        let play_side_black = gtk::ToggleButton::builder().label("Black").build();
+        let play_side_black = gtk::ToggleButton::builder().label("Play Black").build();
         play_side_black.set_group(Some(&play_side_white));
         side_group.append(&play_side_white);
         side_group.append(&play_side_black);
-        play_row.append(&side_group);
+        play_card.append(&side_group);
 
+        let elo_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let play_elo_check = gtk::CheckButton::builder()
-            .label("Elo")
+            .label("Limit Elo")
             .active(true)
+            .hexpand(true)
             .build();
         let play_elo_spin = gtk::SpinButton::with_range(1320.0, 3190.0, 50.0);
         play_elo_spin.set_value(1600.0);
-        play_elo_spin.set_width_chars(5);
+        play_elo_spin.set_width_chars(4);
         {
             let spin = play_elo_spin.clone();
             play_elo_check.connect_toggled(move |c| spin.set_sensitive(c.is_active()));
         }
-        play_row.append(&play_elo_check);
-        play_row.append(&play_elo_spin);
-        play_card.append(&play_row);
+        elo_row.append(&play_elo_check);
+        elo_row.append(&play_elo_spin);
+        play_card.append(&elo_row);
 
+        let play_active = Rc::new(Cell::new(false));
         let play_footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let play_status_label = gtk::Label::builder()
             .label("Spar against local Stockfish")
             .xalign(0.0)
             .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["caption", "dim-label"])
             .build();
-        let play_btn = gtk::Button::builder().label("Play").build();
+        let play_btn = gtk::Button::builder()
+            .label("Play")
+            .css_classes(["suggested-action"])
+            .build();
         {
             let cb = Rc::clone(&on_action);
             let white_btn = play_side_white.clone();
             let elo_chk = play_elo_check.clone();
             let elo_sp = play_elo_spin.clone();
-            play_btn.connect_clicked(move |btn| {
-                if btn.label().as_deref() == Some("Stop") {
+            let is_active = Rc::clone(&play_active);
+            play_btn.connect_clicked(move |_| {
+                if is_active.get() {
                     cb(StudyAction::PlayVsEngineStop);
                 } else {
                     let human_side = if white_btn.is_active() {
@@ -780,16 +890,24 @@ impl StudyView {
         root.append(&board_col);
         root.append(&tool_col);
 
+        syncing_ui.set(false);
+        let initial_pos = (initial.current_node, initial.current_fen().to_string());
+
         Self {
             root,
             board_col,
             tool_col,
             back_btn,
+            top_dot,
             top_player,
             top_result,
+            bottom_dot,
             bottom_player,
-            eval_bar,
             board,
+            nav_first,
+            nav_prev,
+            nav_next,
+            nav_last,
             eval_toggle,
             tab_stack,
             tab_buttons: [
@@ -817,6 +935,8 @@ impl StudyView {
             engine_lines_box,
             play_btn,
             play_side_white,
+            play_side_black,
+            play_active,
             play_elo_spin,
             play_elo_check,
             play_status_label,
@@ -827,6 +947,10 @@ impl StudyView {
             eval_chart,
             key_moments_box,
             review_details_box,
+            last_position: RefCell::new(initial_pos),
+            dirty_explorer: Cell::new(true),
+            dirty_engine: Cell::new(true),
+            dirty_review: Cell::new(true),
             syncing_ui,
             on_action,
         }
@@ -844,18 +968,31 @@ impl StudyView {
         self.board.escape_layer()
     }
 
-    /// Switches between side-by-side (`>= 760px`) and vertical Hyprland narrow
-    /// tile layout (`< 760px`).
-    pub fn set_stacked(&self, stacked: bool) {
+    pub fn disable_transitions_for_capture(&self) {
+        self.tab_stack
+            .set_transition_type(gtk::StackTransitionType::None);
+    }
+
+    /// Switches between wide (`>= 1100px`), compact side-by-side (`760..1099px`),
+    /// and vertical Hyprland narrow tile layout (`< 760px`).
+    pub fn set_layout_width(&self, stacked: bool, compact_pane: bool) {
         if stacked {
             self.root.set_orientation(gtk::Orientation::Vertical);
+            self.root.set_spacing(10);
+            self.root.set_margin_start(10);
+            self.root.set_margin_end(10);
             self.tool_col.set_width_request(-1);
             self.tool_col.set_hexpand(true);
-            self.tool_col.set_height_request(240);
+            self.tool_col.set_height_request(280);
             self.board_col.set_vexpand(true);
         } else {
             self.root.set_orientation(gtk::Orientation::Horizontal);
-            self.tool_col.set_width_request(330);
+            self.root.set_spacing(if compact_pane { 12 } else { 18 });
+            self.root
+                .set_margin_start(if compact_pane { 10 } else { 18 });
+            self.root.set_margin_end(if compact_pane { 10 } else { 18 });
+            self.tool_col
+                .set_width_request(if compact_pane { 336 } else { 420 });
             self.tool_col.set_hexpand(false);
             self.tool_col.set_height_request(-1);
             self.board_col.set_vexpand(true);
@@ -864,24 +1001,27 @@ impl StudyView {
 
     pub fn set_databases(&self, dbs: &[(String, u64)], selected: Option<&str>) {
         self.syncing_ui.set(true);
-        let mut names = self.explorer_db_names.borrow_mut();
-        names.clear();
-        let labels: Vec<String> = if dbs.is_empty() {
-            vec!["No database (import PGN)".into()]
-        } else {
-            dbs.iter()
-                .map(|(n, count)| {
-                    names.push(n.clone());
-                    format!("{n} ({count})")
-                })
-                .collect()
+        let (labels, idx) = {
+            let mut names = self.explorer_db_names.borrow_mut();
+            names.clear();
+            let labels: Vec<String> = if dbs.is_empty() {
+                vec!["No database (import PGN)".into()]
+            } else {
+                dbs.iter()
+                    .map(|(n, count)| {
+                        names.push(n.clone());
+                        format!("{n} ({count})")
+                    })
+                    .collect()
+            };
+            let idx = selected
+                .and_then(|s| names.iter().position(|n| n == s))
+                .unwrap_or(0) as u32;
+            (labels, idx)
         };
         let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
         let model = gtk::StringList::new(&refs);
         self.explorer_db_dropdown.set_model(Some(&model));
-        let idx = selected
-            .and_then(|s| names.iter().position(|n| n == s))
-            .unwrap_or(0) as u32;
         self.explorer_db_dropdown.set_selected(idx);
         self.explorer_db_dropdown.set_sensitive(!dbs.is_empty());
         self.syncing_ui.set(false);
@@ -892,9 +1032,20 @@ impl StudyView {
         st: &StudyState,
         config: &AppConfig,
         palette: &OmarchyPalette,
-        rebuild_moves: bool,
+        review_running: bool,
+        flags: SyncFlags,
     ) {
         self.syncing_ui.set(true);
+
+        if flags.explorer {
+            self.dirty_explorer.set(true);
+        }
+        if flags.engine {
+            self.dirty_engine.set(true);
+        }
+        if flags.review {
+            self.dirty_review.set(true);
+        }
 
         // Back pill
         if let Some(ref link) = st.back_link {
@@ -904,30 +1055,92 @@ impl StudyView {
             self.back_btn.set_visible(false);
         }
 
-        // Player banners
+        // Player banners + true-color piece dots + crisp status/result pill
         let (top, bottom) = st.player_banners();
-        let format_banner = |b: &chess_state::study::PlayerBanner| {
-            let dot = if b.side == PieceColor::White {
-                "●"
+        let turn_side = if st.board_state.turn == "black" {
+            PieceColor::Black
+        } else {
+            PieceColor::White
+        };
+        let is_over = st.board_state.checkmate || st.board_state.stalemate;
+        let style_dot = |dot: &gtk::Box, side: PieceColor| {
+            dot.remove_css_class("white");
+            dot.remove_css_class("black");
+            dot.remove_css_class("turn");
+            dot.add_css_class(if side == PieceColor::White {
+                "white"
             } else {
-                "○"
-            };
-            match &b.elo {
-                Some(elo) => format!("{dot} {} ({elo})", b.name),
-                None => format!("{dot} {}", b.name),
+                "black"
+            });
+            if !is_over && side == turn_side {
+                dot.add_css_class("turn");
             }
+        };
+        style_dot(&self.top_dot, top.side);
+        style_dot(&self.bottom_dot, bottom.side);
+        let format_banner = |b: &chess_state::study::PlayerBanner| match &b.elo {
+            Some(elo) => format!("{} ({elo})", b.name),
+            None => b.name.clone(),
         };
         self.top_player.set_label(&format_banner(&top));
         self.bottom_player.set_label(&format_banner(&bottom));
-        self.top_result.set_label(st.result_tag());
+        let status_pill = if st.board_state.checkmate {
+            if st.board_state.turn == "white" {
+                "Mate · 0-1"
+            } else {
+                "Mate · 1-0"
+            }
+        } else if st.board_state.stalemate {
+            "Stalemate · ½-½"
+        } else if st.board_state.check {
+            "Check"
+        } else {
+            match st.result_tag() {
+                "1/2-1/2" => "½-½",
+                "*" => {
+                    if st.board_state.turn == "white" {
+                        "White to move"
+                    } else {
+                        "Black to move"
+                    }
+                }
+                other => other,
+            }
+        };
+        self.top_result.set_label(status_pill);
+        self.top_result.remove_css_class("active");
+        if st.board_state.check || st.board_state.checkmate {
+            self.top_result.add_css_class("active");
+        }
 
-        // Eval bar
+        // Navigation button availability
+        let can_back = st.current_node > 0;
+        let can_forward = st
+            .game
+            .nodes
+            .get(st.current_node)
+            .is_some_and(|n| !n.children.is_empty());
+        self.nav_first.set_sensitive(can_back);
+        self.nav_prev.set_sensitive(can_back);
+        self.nav_next.set_sensitive(can_forward);
+        self.nav_last.set_sensitive(can_forward);
+
+        // Eval bar toggle state (bar renders directly hugged beside the chessboard)
         self.eval_toggle.set_active(st.show_eval_bar);
-        self.eval_bar.set_visible(st.show_eval_bar);
-        self.eval_bar
-            .update(st.displayed_eval(), st.orientation, palette);
+        let displayed_eval = st.displayed_eval();
 
-        // Board widget
+        // Board widget — preserve live drag, selection, arrows, focus cursor & promotion popover
+        // across background engine/explorer/theme updates; only reset when position changes.
+        let current_fen = st.current_fen();
+        let position_changed = {
+            let mut prev = self.last_position.borrow_mut();
+            if prev.0 != st.current_node || prev.1 != current_fen {
+                *prev = (st.current_node, current_fen.to_string());
+                true
+            } else {
+                false
+            }
+        };
         let engine_arrow = if st.engine_enabled {
             st.engine_result
                 .as_ref()
@@ -935,19 +1148,29 @@ impl StudyView {
         } else {
             None
         };
-        self.board.update(|m| {
-            m.fen = st.current_fen().to_string();
+        let input_locked = st.is_engine_turn_to_play();
+        self.board.update(position_changed, |m| {
+            m.fen = current_fen.to_string();
             m.turn = st.board_state.turn.clone();
             m.in_check = st.board_state.check;
             m.legal_moves = st.board_state.legal_moves.clone();
             m.orientation = st.orientation;
-            m.interaction = st.interaction.clone();
+            if position_changed {
+                let saved_cursor = m.interaction.cursor;
+                m.interaction = st.interaction.clone();
+                m.interaction.cursor = saved_cursor;
+            } else {
+                m.interaction.last_move = st.interaction.last_move;
+            }
             m.palette = palette.clone();
             m.preset = config.board_preset;
             m.piece_set = config.piece_set;
             m.wood_grain = config.wood_grain;
             m.coords = config.coords;
             m.engine_arrow = engine_arrow;
+            m.show_eval_bar = st.show_eval_bar;
+            m.eval_score = displayed_eval;
+            m.input_locked = input_locked;
         });
 
         // Active right-pane tab
@@ -975,7 +1198,7 @@ impl StudyView {
             self.personal_record_label.set_visible(false);
         }
 
-        if rebuild_moves {
+        if flags.rebuild_moves {
             let rows = st.move_rows();
             let cb = Rc::clone(&self.on_action);
             self.moves_widget.render(
@@ -983,28 +1206,54 @@ impl StudyView {
                 st.current_node,
                 Rc::new(move |node_id| cb(StudyAction::SelectNode(node_id))),
             );
+        } else if position_changed {
+            self.moves_widget.set_active_node(st.current_node);
         }
 
-        // Explorer tab
-        self.explorer_scope_pos
-            .set_active(st.explorer_scope == ExplorerScope::Position);
-        self.explorer_scope_eco
-            .set_active(st.explorer_scope == ExplorerScope::OpeningEco);
-        self.explorer_vars_check.set_active(st.explorer_variations);
-        self.render_explorer(st, palette);
-
-        // Engine tab
-        self.engine_switch.set_active(st.engine_enabled);
-        for (n, btn) in &self.multipv_buttons {
-            if *n == st.multipv {
-                btn.set_active(true);
+        // Only rebuild visible right-pane tab when dirty (preserves scroll positions & CPU).
+        match st.active_tab {
+            StudyTab::Moves => {}
+            StudyTab::Explorer => {
+                self.explorer_scope_pos
+                    .set_active(st.explorer_scope == ExplorerScope::Position);
+                self.explorer_scope_eco
+                    .set_active(st.explorer_scope == ExplorerScope::OpeningEco);
+                self.explorer_vars_check.set_active(st.explorer_variations);
+                if self.dirty_explorer.replace(false) {
+                    self.render_explorer(st, palette);
+                }
+            }
+            StudyTab::Engine => {
+                self.engine_switch.set_active(st.engine_enabled);
+                for (n, btn) in &self.multipv_buttons {
+                    if *n == st.multipv {
+                        btn.set_active(true);
+                    }
+                }
+                if self.dirty_engine.replace(false) {
+                    self.render_engine(st);
+                }
+                self.sync_play_controls(st);
+            }
+            StudyTab::Review => {
+                if self.dirty_review.replace(false) {
+                    self.render_review(st, palette, review_running);
+                } else if position_changed && let Some(ref summary) = st.review_summary {
+                    self.eval_chart
+                        .update(summary.points.clone(), st.current_node, palette);
+                }
             }
         }
-        self.render_engine(st);
 
-        // Play vs engine controls
+        self.syncing_ui.set(false);
+    }
+
+    fn sync_play_controls(&self, st: &StudyState) {
         if let Some(mode) = st.play_vs_engine {
+            self.play_active.set(true);
             self.play_btn.set_label("Stop");
+            self.play_btn.remove_css_class("suggested-action");
+            self.play_btn.add_css_class("destructive-action");
             let side_str = if mode.human_side == PieceColor::White {
                 "White"
             } else {
@@ -1014,25 +1263,30 @@ impl StudyView {
                 .elo
                 .map(|e| format!(" · {e} Elo"))
                 .unwrap_or_else(|| " · full strength".into());
+            let turn_hint = if st.is_engine_turn_to_play() {
+                " · thinking…"
+            } else {
+                " · your turn"
+            };
             self.play_status_label
-                .set_label(&format!("Playing as {side_str}{elo_str}"));
+                .set_label(&format!("Playing {side_str}{elo_str}{turn_hint}"));
             self.play_side_white.set_sensitive(false);
+            self.play_side_black.set_sensitive(false);
             self.play_elo_check.set_sensitive(false);
             self.play_elo_spin.set_sensitive(false);
         } else {
+            self.play_active.set(false);
             self.play_btn.set_label("Play");
+            self.play_btn.remove_css_class("destructive-action");
+            self.play_btn.add_css_class("suggested-action");
             self.play_status_label
                 .set_label("Spar against local Stockfish");
             self.play_side_white.set_sensitive(true);
+            self.play_side_black.set_sensitive(true);
             self.play_elo_check.set_sensitive(true);
             self.play_elo_spin
                 .set_sensitive(self.play_elo_check.is_active());
         }
-
-        // Review tab
-        self.render_review(st, palette);
-
-        self.syncing_ui.set(false);
     }
 
     fn render_explorer(&self, st: &StudyState, palette: &OmarchyPalette) {
@@ -1054,8 +1308,13 @@ impl StudyView {
         };
 
         let total = res.total;
+        let unfinished_part = if res.outcomes.unfinished > 0 {
+            format!(" · * {}", res.outcomes.unfinished)
+        } else {
+            String::new()
+        };
         self.explorer_summary.set_label(&format!(
-            "{total} games · W {} · D {} · B {} ({:.0} ms)",
+            "{total} games · W {} · D {} · B {}{unfinished_part} ({:.0} ms)",
             res.outcomes.white, res.outcomes.draws, res.outcomes.black, res.elapsed_ms
         ));
 
@@ -1068,6 +1327,39 @@ impl StudyView {
                     .build(),
             );
         } else {
+            let hdr = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(8)
+                .margin_start(8)
+                .margin_end(8)
+                .margin_bottom(2)
+                .build();
+            hdr.append(
+                &gtk::Label::builder()
+                    .label("MOVE")
+                    .width_chars(6)
+                    .xalign(0.0)
+                    .css_classes(["chess-section-label"])
+                    .build(),
+            );
+            hdr.append(
+                &gtk::Label::builder()
+                    .label("GAMES")
+                    .width_chars(6)
+                    .xalign(1.0)
+                    .css_classes(["chess-section-label"])
+                    .build(),
+            );
+            hdr.append(
+                &gtk::Label::builder()
+                    .label("W / D / B")
+                    .hexpand(true)
+                    .xalign(0.5)
+                    .css_classes(["chess-section-label"])
+                    .build(),
+            );
+            self.explorer_cont_box.append(&hdr);
+
             for cont in res.continuations.iter().take(12) {
                 let row_box = gtk::Box::builder()
                     .orientation(gtk::Orientation::Horizontal)
@@ -1083,7 +1375,7 @@ impl StudyView {
                     .label(cont.games.to_string())
                     .width_chars(6)
                     .xalign(1.0)
-                    .css_classes(["chess-wdl-label", "dim-label"])
+                    .css_classes(["chess-wdl-label"])
                     .build();
                 let bar = make_wdl_bar(cont.white, cont.draws, cont.black, palette.clone());
                 row_box.append(&san);
@@ -1091,7 +1383,8 @@ impl StudyView {
                 row_box.append(&bar);
 
                 let btn = gtk::Button::builder()
-                    .css_classes(["flat"])
+                    .can_focus(false)
+                    .css_classes(["flat", "chess-row-btn"])
                     .child(&row_box)
                     .build();
                 let uci = cont.uci.clone();
@@ -1126,10 +1419,14 @@ impl StudyView {
                     .hexpand(true)
                     .ellipsize(gtk::pango::EllipsizeMode::End)
                     .build();
+                let pretty_result = if g.result == "1/2-1/2" {
+                    "½-½"
+                } else {
+                    g.result.as_str()
+                };
                 let meta = gtk::Label::builder()
                     .label(format!(
-                        "{} · {}",
-                        g.result,
+                        "{pretty_result} · {}",
                         g.date.get(..4).unwrap_or(&g.date)
                     ))
                     .css_classes(["caption", "dim-label", "tabular-nums"])
@@ -1138,7 +1435,8 @@ impl StudyView {
                 line.append(&meta);
 
                 let btn = gtk::Button::builder()
-                    .css_classes(["flat"])
+                    .can_focus(false)
+                    .css_classes(["flat", "chess-row-btn"])
                     .child(&line)
                     .build();
                 let gid = g.id;
@@ -1166,14 +1464,30 @@ impl StudyView {
             }
             EngineWorkerState::Analyzing { .. } => {
                 self.engine_status_label.set_label("Analyzing position…");
+                return;
             }
             EngineWorkerState::Stopping { .. } => {
                 self.engine_status_label.set_label("Stopping…");
+                return;
             }
             EngineWorkerState::Idle => {
                 if !st.engine_enabled {
                     self.engine_status_label
                         .set_label("Engine off · toggle switch or press E");
+                    return;
+                }
+                if st.board_state.checkmate {
+                    self.engine_status_label
+                        .set_label("Checkmate — no legal moves");
+                    return;
+                }
+                if st.board_state.stalemate {
+                    self.engine_status_label.set_label("Stalemate — draw");
+                    return;
+                }
+                if st.board_state.legal_moves.is_empty() {
+                    self.engine_status_label
+                        .set_label("No legal moves in this position");
                     return;
                 }
             }
@@ -1203,7 +1517,8 @@ impl StudyView {
 
         for var in variations.iter().take(st.multipv) {
             let score = EvalScore::from_turn_score(var.score_cp, var.mate, &st.board_state.turn);
-            let san_line = st.format_pv_san(&var.pv, 8);
+            // Non-breaking hyphen keeps castling notation (`O‑O‑O`) intact when lines wrap.
+            let san_line = st.format_pv_san(&var.pv, 8).replace('-', "\u{2011}");
             let row = gtk::Box::builder()
                 .orientation(gtk::Orientation::Horizontal)
                 .spacing(8)
@@ -1212,16 +1527,18 @@ impl StudyView {
             let badge = gtk::Label::builder()
                 .label(score.format_label())
                 .width_chars(6)
+                .margin_top(4)
                 .valign(gtk::Align::Start)
                 .css_classes(["chess-pill", "tabular-nums"])
                 .build();
             let pv_btn = gtk::Button::builder()
                 .hexpand(true)
+                .can_focus(false)
                 .css_classes(["flat"])
                 .tooltip_text("Click to play first move")
                 .child(
                     &gtk::Label::builder()
-                        .label(&san_line)
+                        .label(san_line)
                         .xalign(0.0)
                         .wrap(true)
                         .css_classes(["tabular-nums"])
@@ -1249,14 +1566,22 @@ impl StudyView {
         }
     }
 
-    fn render_review(&self, st: &StudyState, palette: &OmarchyPalette) {
+    fn render_review(&self, st: &StudyState, palette: &OmarchyPalette, review_running: bool) {
         let Some(ref summary) = st.review_summary else {
             self.review_empty_box.set_visible(true);
             self.review_content_box.set_visible(false);
-            let can_review =
-                st.game_id.is_some() && !matches!(st.engine_state, EngineWorkerState::Unset);
+            let can_review = !review_running
+                && st.game_id.is_some()
+                && !matches!(st.engine_state, EngineWorkerState::Unset);
             self.review_start_btn.set_sensitive(can_review);
-            self.review_hint_label.set_label(if st.game_id.is_none() {
+            self.review_start_btn.set_label(if review_running {
+                "Reviewing…"
+            } else {
+                "Review this game"
+            });
+            self.review_hint_label.set_label(if review_running {
+                "Analyzing with local Stockfish — you can keep browsing moves while it finishes."
+            } else if st.game_id.is_none() {
                 "Open a saved database game from Explorer to run and store a full-game review."
             } else if matches!(st.engine_state, EngineWorkerState::Unset) {
                 "Configure Stockfish in Preferences (Ctrl+,) to review this game."
@@ -1328,6 +1653,33 @@ impl StudyView {
         }
 
         clear_box(&self.review_details_box);
+        let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        hdr.append(
+            &gtk::Label::builder()
+                .label("WHITE")
+                .width_chars(8)
+                .xalign(0.0)
+                .css_classes(["chess-section-label"])
+                .build(),
+        );
+        hdr.append(
+            &gtk::Label::builder()
+                .label("METRIC")
+                .hexpand(true)
+                .css_classes(["chess-section-label"])
+                .build(),
+        );
+        hdr.append(
+            &gtk::Label::builder()
+                .label("BLACK")
+                .width_chars(8)
+                .xalign(1.0)
+                .css_classes(["chess-section-label"])
+                .build(),
+        );
+        self.review_details_box.append(&hdr);
+        self.review_details_box
+            .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let fmt_cp = |v: Option<f64>| {
             v.map(|n| format!("{n:.1} cp"))
                 .unwrap_or_else(|| "—".into())
@@ -1337,7 +1689,8 @@ impl StudyView {
             &fmt_cp(summary.white_avg_cp_loss),
             &fmt_cp(summary.black_avg_cp_loss),
         ));
-        let rows: &[(&str, fn(&GradeCounts) -> usize)] = &[
+        type GradeRow = (&'static str, fn(&GradeCounts) -> usize);
+        let rows: &[GradeRow] = &[
             ("Brilliant", |c| c.brilliant),
             ("Great", |c| c.great),
             ("Best", |c| c.best),
@@ -1452,43 +1805,85 @@ fn help_popover_button(text: &str) -> gtk::MenuButton {
 fn make_wdl_bar(white: u64, draws: u64, black: u64, palette: OmarchyPalette) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::builder()
         .hexpand(true)
-        .content_height(12)
-        .height_request(12)
+        .content_height(13)
+        .height_request(13)
         .valign(gtk::Align::Center)
         .build();
-    let total = (white + draws + black).max(1) as f64;
-    let wf = white as f64 / total;
-    let df = draws as f64 / total;
-    area.set_tooltip_text(Some(&format!(
-        "White {:.0}% · Draw {:.0}% · Black {:.0}%",
-        wf * 100.0,
-        df * 100.0,
-        (black as f64 / total) * 100.0
-    )));
+    let decided = white + draws + black;
+    let (wf, df, bf) = if decided == 0 {
+        (0.0, 0.0, 0.0)
+    } else {
+        let total = decided as f64;
+        (
+            white as f64 / total,
+            draws as f64 / total,
+            black as f64 / total,
+        )
+    };
+    let tooltip = if decided == 0 {
+        "All games unfinished (*)".to_string()
+    } else {
+        format!(
+            "White {:.0}% · Draw {:.0}% · Black {:.0}%",
+            wf * 100.0,
+            df * 100.0,
+            bf * 100.0
+        )
+    };
+    area.set_tooltip_text(Some(&tooltip));
     area.set_draw_func(move |_, cr: &cairo::Context, w, h| {
-        let wf_px = f64::from(w) * wf;
-        let df_px = f64::from(w) * df;
-        let bf_px = (f64::from(w) - wf_px - df_px).max(0.0);
+        let fw = f64::from(w);
+        let fh = f64::from(h);
+        if fw < 2.0 || fh < 2.0 {
+            return;
+        }
         let tokens = palette.semantic();
-        let (wr, wg, wb) = tokens.eval_bar.white_fill.to_floats();
-        cr.set_source_rgb(wr, wg, wb);
-        cr.rectangle(0.0, 0.0, wf_px, f64::from(h));
-        let _ = cr.fill();
+        let r = 3.0_f64.min(fh * 0.45);
+        let pi = std::f64::consts::PI;
+        let clip_rounded = |cr: &cairo::Context, x: f64, y: f64, rw: f64, rh: f64, rad: f64| {
+            cr.new_sub_path();
+            cr.arc(x + rw - rad, y + rad, rad, -pi * 0.5, 0.0);
+            cr.arc(x + rw - rad, y + rh - rad, rad, 0.0, pi * 0.5);
+            cr.arc(x + rad, y + rh - rad, rad, pi * 0.5, pi);
+            cr.arc(x + rad, y + rad, rad, pi, pi * 1.5);
+            cr.close_path();
+        };
 
-        let (dr, dg, db) = tokens.text_muted.to_floats();
-        cr.set_source_rgba(dr, dg, db, 0.55);
-        cr.rectangle(wf_px, 0.0, df_px, f64::from(h));
-        let _ = cr.fill();
+        let _ = cr.save();
+        clip_rounded(cr, 0.5, 0.5, fw - 1.0, fh - 1.0, r);
+        cr.clip();
 
-        let (br, bg, bb) = tokens.eval_bar.black_fill.to_floats();
-        cr.set_source_rgb(br, bg, bb);
-        cr.rectangle(wf_px + df_px, 0.0, bf_px, f64::from(h));
-        let _ = cr.fill();
+        if decided == 0 {
+            let (mr, mg, mb) = tokens.text_muted.to_floats();
+            cr.set_source_rgba(mr, mg, mb, 0.30);
+            cr.rectangle(0.0, 0.0, fw, fh);
+            let _ = cr.fill();
+        } else {
+            let wf_px = fw * wf;
+            let df_px = fw * df;
+            let bf_px = (fw - wf_px - df_px).max(0.0);
+
+            let (wr, wg, wb) = tokens.eval_bar.white_fill.to_floats();
+            cr.set_source_rgb(wr, wg, wb);
+            cr.rectangle(0.0, 0.0, wf_px, fh);
+            let _ = cr.fill();
+
+            let (dr, dg, db) = tokens.text_muted.to_floats();
+            cr.set_source_rgba(dr, dg, db, 0.55);
+            cr.rectangle(wf_px, 0.0, df_px, fh);
+            let _ = cr.fill();
+
+            let (br, bg, bb) = tokens.eval_bar.black_fill.to_floats();
+            cr.set_source_rgb(br, bg, bb);
+            cr.rectangle(wf_px + df_px, 0.0, bf_px, fh);
+            let _ = cr.fill();
+        }
+        let _ = cr.restore();
 
         let (fr, fg, fb) = palette.foreground.to_floats();
-        cr.set_source_rgba(fr, fg, fb, 0.18);
+        cr.set_source_rgba(fr, fg, fb, 0.28);
         cr.set_line_width(1.0);
-        cr.rectangle(0.5, 0.5, f64::from(w) - 1.0, f64::from(h) - 1.0);
+        clip_rounded(cr, 0.5, 0.5, fw - 1.0, fh - 1.0, r);
         let _ = cr.stroke();
     });
     area

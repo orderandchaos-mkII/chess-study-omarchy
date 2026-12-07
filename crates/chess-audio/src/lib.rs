@@ -12,7 +12,9 @@ pub use capture::{
 };
 pub use sound::{synthesize_capture_tap, synthesize_move_tap};
 pub use wav::{WavData, decode_wav_bytes, encode_wav_bytes, read_wav, write_wav_atomic};
-pub use whisper::{Transcript, WhisperConfig, compute_timeout, detect_whisper, transcribe};
+pub use whisper::{
+    Transcript, WhisperConfig, compute_timeout, detect_whisper, is_valid_language, transcribe,
+};
 
 /// Target sample rate for stored voice notes (matches Whisper's native rate).
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
@@ -30,6 +32,7 @@ pub fn is_valid_recording_id(id: &str) -> bool {
         && id.len() <= 128
         && id.ends_with(".wav")
         && !id.starts_with('.')
+        && !id.starts_with('-')
         && !id.contains("..")
         && !id.contains('/')
         && !id.contains('\\')
@@ -47,6 +50,7 @@ mod tests {
         assert!(is_valid_recording_id("note-0001_a.wav"));
         assert!(!is_valid_recording_id(""));
         assert!(!is_valid_recording_id(".hidden.wav"));
+        assert!(!is_valid_recording_id("-flag.wav"));
         assert!(!is_valid_recording_id("../escape.wav"));
         assert!(!is_valid_recording_id("dir/note.wav"));
         assert!(!is_valid_recording_id("note.mp3"));

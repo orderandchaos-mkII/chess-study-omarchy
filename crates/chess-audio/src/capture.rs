@@ -82,6 +82,17 @@ pub fn resample_to_16k_mono(interleaved: &[f32], sample_rate: u32, channels: u16
     }
 
     let ratio = f64::from(sample_rate) / f64::from(TARGET_SAMPLE_RATE);
+    // Boxcar-average integer downsampling (e.g. 48 kHz -> 16 kHz) to attenuate aliasing.
+    if sample_rate > TARGET_SAMPLE_RATE && sample_rate.is_multiple_of(TARGET_SAMPLE_RATE) {
+        let factor = (sample_rate / TARGET_SAMPLE_RATE) as usize;
+        let out_len = frames.div_ceil(factor);
+        let mut out = Vec::with_capacity(out_len);
+        for chunk in mono.chunks(factor) {
+            let avg = chunk.iter().copied().sum::<f32>() / chunk.len() as f32;
+            out.push(to_i16(avg));
+        }
+        return out;
+    }
     let out_len = ((frames as f64) / ratio).round().max(1.0) as usize;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
@@ -177,6 +188,25 @@ impl AudioRecorder {
         sample_rate: u32,
         channels: u16,
     ) -> Result<f32, String> {
+        if !matches!(self.state, RecorderState::Recording { .. }) {
+            return Err("Recorder is not active.".into());
+        }
+        let ch = usize::from(channels);
+        if interleaved.is_empty() || sample_rate == 0 || ch == 0 {
+            return self.push_pcm16(&[]);
+        }
+        let frames = interleaved.len() / ch;
+        let estimated =
+            ((frames as f64) * f64::from(TARGET_SAMPLE_RATE) / f64::from(sample_rate)).ceil();
+        let remaining = self.max_samples.saturating_sub(self.buffer.len());
+        if !estimated.is_finite() || estimated > (remaining as f64) + 1.0 {
+            self.buffer = Vec::new();
+            let msg = "Recording exceeded the 32 MiB safety limit.".to_string();
+            self.state = RecorderState::Error {
+                message: msg.clone(),
+            };
+            return Err(msg);
+        }
         let converted = resample_to_16k_mono(interleaved, sample_rate, channels);
         self.push_pcm16(&converted)
     }
@@ -186,8 +216,14 @@ impl AudioRecorder {
         if !matches!(self.state, RecorderState::Recording { .. }) {
             return Err("Recorder is not active.".into());
         }
+        if samples.is_empty() {
+            return Ok(match self.state {
+                RecorderState::Recording { level, .. } => level,
+                _ => 0.0,
+            });
+        }
         if self.buffer.len().saturating_add(samples.len()) > self.max_samples {
-            self.buffer.clear();
+            self.buffer = Vec::new();
             let msg = "Recording exceeded the 32 MiB safety limit.".to_string();
             self.state = RecorderState::Error {
                 message: msg.clone(),
@@ -227,15 +263,16 @@ impl AudioRecorder {
             };
             return Err(msg);
         }
-        let samples = std::mem::take(&mut self.buffer);
-        match wav::write_wav_atomic(&path, TARGET_SAMPLE_RATE, 1, &samples) {
+        match wav::write_wav_atomic(&path, TARGET_SAMPLE_RATE, 1, &self.buffer) {
             Ok(bytes) => {
+                let sample_count = self.buffer.len();
+                self.buffer = Vec::new();
                 if let Some(old) = self.unrevealed.replace(path.clone())
                     && old != path
                 {
                     let _ = fs::remove_file(old);
                 }
-                let duration_secs = samples.len() as f64 / f64::from(TARGET_SAMPLE_RATE);
+                let duration_secs = sample_count as f64 / f64::from(TARGET_SAMPLE_RATE);
                 let ready = RecorderState::Ready {
                     recording_id,
                     path,
@@ -246,6 +283,7 @@ impl AudioRecorder {
                 Ok(ready)
             }
             Err(message) => {
+                // Keep `self.buffer` intact on transient write failure so the caller can retry or inspect.
                 self.state = RecorderState::Error {
                     message: message.clone(),
                 };
@@ -256,7 +294,7 @@ impl AudioRecorder {
 
     /// Cancels an active recording without writing a WAV file.
     pub fn cancel(&mut self) {
-        self.buffer.clear();
+        self.buffer = Vec::new();
         if matches!(
             self.state,
             RecorderState::Recording { .. } | RecorderState::Error { .. }
@@ -268,8 +306,10 @@ impl AudioRecorder {
     /// Marks the current ready WAV as permanently attached/revealed so future
     /// recordings will not delete it.
     pub fn commit_revealed(&mut self) {
-        self.unrevealed = None;
-        self.state = RecorderState::Idle;
+        if matches!(self.state, RecorderState::Ready { .. }) {
+            self.unrevealed = None;
+            self.state = RecorderState::Idle;
+        }
     }
 
     /// Deletes any unrevealed WAV left over (e.g. if the user cancels a turn).
@@ -277,7 +317,7 @@ impl AudioRecorder {
         if let Some(old) = self.unrevealed.take() {
             let _ = fs::remove_file(old);
         }
-        self.buffer.clear();
+        self.buffer = Vec::new();
         self.state = RecorderState::Idle;
     }
 }
@@ -362,6 +402,36 @@ mod tests {
         assert!(rec.stop().is_err());
         rec.cancel();
         assert_eq!(rec.state(), &RecorderState::Idle);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn commit_revealed_ignored_while_recording_and_empty_push_preserves_rms() {
+        let dir = temp_dir("reveal_guard");
+        let mut rec = AudioRecorder::new(dir.clone());
+        let p1 = rec.start("first.wav").unwrap();
+        rec.push_pcm16(&[4000i16; 400]).unwrap();
+        let level_of = |r: &AudioRecorder| match r.state() {
+            RecorderState::Recording { level, .. } => *level,
+            other => panic!("expected Recording state, got {other:?}"),
+        };
+        let rms_before = level_of(&rec);
+        rec.push_pcm16(&[]).unwrap();
+        assert_eq!(level_of(&rec), rms_before);
+        rec.stop().unwrap();
+        assert!(p1.exists());
+
+        // Start a second recording and call commit_revealed() *during* Recording —
+        // must NOT protect `first.wav` from cleanup when second recording finishes.
+        let p2 = rec.start("second.wav").unwrap();
+        rec.commit_revealed();
+        rec.push_pcm16(&[500i16; 400]).unwrap();
+        rec.stop().unwrap();
+        assert!(
+            !p1.exists(),
+            "commit_revealed must only apply in Ready state"
+        );
+        assert!(p2.exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
