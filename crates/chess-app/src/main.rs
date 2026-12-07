@@ -2,6 +2,7 @@
 
 mod app;
 mod assets;
+mod audio;
 mod theme;
 mod views;
 mod widgets;

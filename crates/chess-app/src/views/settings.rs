@@ -301,7 +301,7 @@ pub fn show_preferences<F, G, H>(
 
     let sound_row = adw::SwitchRow::builder()
         .title("Move placement sound")
-        .subtitle("Soft synthesized wood tap (live playback planned for Milestone 4)")
+        .subtitle("Soft synthesized muted-wood tap on move and capture")
         .active(config.borrow().move_sound)
         .build();
     {
@@ -329,6 +329,13 @@ pub fn show_preferences<F, G, H>(
     }
     audio_group.add(&rec_row);
 
+    let backend_row = adw::ActionRow::builder()
+        .title("Audio backend")
+        .subtitle(crate::audio::audio_backend_summary())
+        .use_markup(false)
+        .build();
+    audio_group.add(&backend_row);
+
     let whisper_status = chess_audio::detect_whisper()
         .map(|p| format!("Detected: {}", p.display()))
         .unwrap_or_else(|| "Not installed (optional: whisper.cpp)".into());
@@ -338,6 +345,86 @@ pub fn show_preferences<F, G, H>(
         .use_markup(false)
         .build();
     audio_group.add(&whisper_row);
+
+    let model_sub = config
+        .borrow()
+        .whisper_model
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "None selected (e.g. ggml-tiny.en.bin)".into());
+    let model_row = adw::ActionRow::builder()
+        .title("Whisper model file")
+        .subtitle(model_sub)
+        .use_markup(false)
+        .build();
+    let pick_model_btn = gtk::Button::builder()
+        .label("Choose…")
+        .valign(gtk::Align::Center)
+        .build();
+    let clear_model_btn = gtk::Button::builder()
+        .label("Clear")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat"])
+        .build();
+    {
+        let parent_ref = parent.clone();
+        let config = Rc::clone(&config);
+        let on_changed = Rc::clone(&on_changed);
+        let row_ref = model_row.clone();
+        pick_model_btn.connect_clicked(move |_| {
+            let filter = gtk::FileFilter::new();
+            filter.set_name(Some("Whisper GGML models (*.bin)"));
+            filter.add_suffix("bin");
+            let filters = gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&filter);
+            let fd = gtk::FileDialog::builder()
+                .title("Select Whisper GGML model")
+                .filters(&filters)
+                .build();
+            let config = Rc::clone(&config);
+            let on_changed = Rc::clone(&on_changed);
+            let row_ref = row_ref.clone();
+            fd.open(Some(&parent_ref), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                {
+                    row_ref.set_subtitle(&path.display().to_string());
+                    config.borrow_mut().whisper_model = Some(path);
+                    on_changed();
+                }
+            });
+        });
+    }
+    {
+        let config = Rc::clone(&config);
+        let on_changed = Rc::clone(&on_changed);
+        let row_ref = model_row.clone();
+        clear_model_btn.connect_clicked(move |_| {
+            config.borrow_mut().whisper_model = None;
+            row_ref.set_subtitle("None selected (e.g. ggml-tiny.en.bin)");
+            on_changed();
+        });
+    }
+    model_row.add_suffix(&pick_model_btn);
+    model_row.add_suffix(&clear_model_btn);
+    audio_group.add(&model_row);
+
+    let lang_row = adw::EntryRow::builder()
+        .title("Transcription language (e.g. en, auto, es)")
+        .text(config.borrow().whisper_language.clone())
+        .build();
+    {
+        let config = Rc::clone(&config);
+        let on_changed = Rc::clone(&on_changed);
+        lang_row.connect_changed(move |row| {
+            let v = row.text().trim().to_string();
+            if chess_audio::is_valid_language(&v) {
+                config.borrow_mut().whisper_language = v;
+                on_changed();
+            }
+        });
+    }
+    audio_group.add(&lang_row);
 
     audio_page.add(&audio_group);
     dialog.add(&audio_page);

@@ -1,4 +1,5 @@
 pub mod games;
+pub mod repertoire;
 pub mod settings;
-pub mod stubs;
 pub mod study;
+pub mod train;

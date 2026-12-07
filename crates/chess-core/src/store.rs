@@ -1786,6 +1786,29 @@ pub fn save_chapter(
         Ok(db.last_insert_rowid())
     }
 }
+
+/// Deletes a saved repertoire chapter (cascading to `repertoire_progress`).
+pub fn delete_chapter(path: &Path, id: i64) -> Result<bool> {
+    let mut db = pooled(path)?;
+    let tx = write_transaction(&mut db)?;
+    let changed = tx
+        .execute("DELETE FROM chapters WHERE id=?", [id])
+        .map_err(err)?;
+    tx.commit().map_err(err)?;
+    Ok(changed > 0)
+}
+
+/// Deletes a saved training review session from `reviews`.
+pub fn delete_review(path: &Path, id: &str) -> Result<bool> {
+    let mut db = pooled(path)?;
+    let tx = write_transaction(&mut db)?;
+    let changed = tx
+        .execute("DELETE FROM reviews WHERE id=?", [id])
+        .map_err(err)?;
+    tx.commit().map_err(err)?;
+    Ok(changed > 0)
+}
+
 pub fn save_review(path: &Path, id: &str, data: &str) -> Result<()> {
     serde_json::from_str::<serde_json::Value>(data).map_err(err)?;
     open(path)?.execute("INSERT INTO reviews(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",params![id,data]).map_err(err)?;
@@ -2134,6 +2157,26 @@ mod delete_tests {
         assert!(!delete_game(&db, id).unwrap());
         assert_eq!(collections(&db).unwrap(), vec![("Test".into(), 0)]);
         assert!(load_game(&db, id).is_err());
+
+        // Deleting a chapter cascades to `repertoire_progress`.
+        let cid = save_chapter(
+            &db,
+            None,
+            "Ruy Lopez",
+            "white",
+            "1. e4 e5 2. Nf3 Nc6 3. Bb5 *",
+        )
+        .unwrap();
+        record_repertoire_attempt(&db, cid, "line-0", 1, 0, true, 1_700_000_000).unwrap();
+        assert_eq!(chapter_progress(&db, cid, Some(1)).unwrap().len(), 1);
+        assert!(delete_chapter(&db, cid).unwrap());
+        assert!(!delete_chapter(&db, cid).unwrap());
+        assert!(chapter_progress(&db, cid, None).unwrap().is_empty());
+
+        save_review(&db, "rev-1", r#"{"id":"rev-1","entries":[]}"#).unwrap();
+        assert!(delete_review(&db, "rev-1").unwrap());
+        assert!(!delete_review(&db, "rev-1").unwrap());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

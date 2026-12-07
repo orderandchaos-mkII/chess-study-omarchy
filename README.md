@@ -14,9 +14,9 @@ See [docs/SPEC.md](docs/SPEC.md) for the full architecture spec, wireframes, and
 | `crates/chess-theme` | Omarchy `colors.toml` parser (flat, `[colors]`, and Alacritty-style nested tables), `light.mode` detection, semantic surface/grade/board derivation, GTK 4 CSS overlay generator, live theme watcher (mtime/symlink polling + Unix `SIGUSR1`) |
 | `crates/chess-audio` | Pure-Rust 16 kHz mono WAV reader/writer (32 MiB cap, atomic rename), stereo/sample-rate resampler + RMS peak meter, synthesized muted-wood move/capture taps, typed `AudioRecorder` state machine, cancellable/timeout-guarded `whisper-cli` wrapper |
 | `crates/chess-state` | Toolkit-independent UI state machines, XDG paths & atomic `config.toml`, board geometry/interaction (click, drag, roving keyboard focus, arrows, promotion), move-list row builder, eval/Key Moments summary, `Ctrl+K` fuzzy command palette, and isolated warm-UCI background channels |
-| `crates/chess-app` | Native GTK 4 + Libadwaita desktop binary (`chess-study`) with top `AdwViewSwitcher`, responsive Hyprland breakpoints (`960px` / `760px`), `Ctrl+K` command palette, `resvg` HiDPI chessboard, vertical eval bar, Cairo eval chart, full **Study** hub (`Moves` · `Explorer` · `Engine` · `Review`), and `AdwPreferencesDialog` |
+| `crates/chess-app` | Native GTK 4 + Libadwaita desktop binary (`chess-study`) with top `AdwViewSwitcher`, responsive Hyprland breakpoints (`960px` / `760px`), `Ctrl+K` command palette, `resvg` HiDPI chessboard, vertical eval bar, Cairo eval/trend charts, full **Study** (`Moves` · `Explorer` · `Engine` · `Review`), **Games** (`Games` · `Overview` · `Openings` · `Insights` · `Scout`), **Train** (`Gym` · `Guess the Move` · `History`), and **Repertoire** hubs, live PipeWire/PulseAudio/ALSA audio & voice recording, and `AdwPreferencesDialog` |
 
-*(Milestone 4 fills in the full **Train** and **Repertoire** hub views and live `cpal` capture/playback backend.)*
+*(Audio playback and 16 kHz mono voice capture use native PipeWire `pw-play`/`pw-record`, falling back to PulseAudio `paplay`/`parecord` or ALSA `aplay`/`arecord`, with optional on-device transcription via `whisper-cli`.)*
 
 ## Build & Test
 

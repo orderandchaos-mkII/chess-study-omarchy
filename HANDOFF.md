@@ -1,6 +1,6 @@
 # Omarchy Machine Handoff Notes
 
-This repository implements **Milestones 1, 2, and 3** of [`docs/SPEC.md`](docs/SPEC.md) and has been built, audited, hardened, and visually verified natively on Arch/Omarchy (GTK 4.24, Libadwaita 1.10, Rust 1.100, Stockfish 19). All 5 crates compile cleanly with `rustfmt` and `clippy --all-targets -- -D warnings`, with zero GTK/GLib/Pango/Adwaita runtime warnings.
+This repository implements **Milestones 1, 2, 3, and 4** of [`docs/SPEC.md`](docs/SPEC.md) (all 4 hubs complete, zero stub views remaining) and has been built, audited, hardened, and visually verified natively on Arch/Omarchy (GTK 4.24, Libadwaita 1.10, Rust 1.100, Stockfish 19). All 5 crates compile cleanly with `rustfmt` and `clippy --all-targets -- -D warnings`, with zero GTK/GLib/Pango/Adwaita runtime warnings.
 
 ---
 
@@ -11,7 +11,7 @@ This repository implements **Milestones 1, 2, and 3** of [`docs/SPEC.md`](docs/S
 | **M1** — Repo scaffold, `chess-core` (v16 + Insights + openings), `chess-theme`, `chess-audio` | **Done & verified** | Schema upgrades `v1..v15` → `v16` atomically (`master_sessions`, `repertoire_progress`, `chesscom_accounts.aliases`). |
 | **M2** — `chess-state` + GTK 4 / Libadwaita `chess-app` shell + board + `Study` hub | **Done & verified** | Compiled, clippy-clean, tested with Stockfish 19, and visually verified across dark/light Omarchy themes and Hyprland tiling widths (`1280×800`, `860×860`, `560×920`). |
 | **M3** — `Games` hub (`Games` / `Overview` / `Openings` / `Insights` / `Scout`) | **Done & verified** | Full `chess_state::games` + `crates/chess-app/src/views/games.rs`: 50-row paged Games table, single-click open in Study (`← Back to Games`, auto-flip when playing Black), `[•••]` menu, batch Stockfish review (up to 10 / 40), 4-KPI Overview + Cairo trend/bar chart + breakdown switcher, family-grouped sortable Openings, Wilson 95% LB Insights + transposition mistake jumps, latest-40 Scout reports, and Chess.com connect/sync/rename-alias manager. |
-| **M4** — `Train` hub (`Gym` / `Guess the Move` / `History`), `Repertoire` hub, live `cpal` audio | **Pending** | Placeholder stubs in `stubs.rs`. `chess-audio` exposes `CaptureBackend` trait ready for `cpal` PipeWire/ALSA wiring; `store` already has v16 persistence for `master_sessions` and `repertoire_progress`. |
+| **M4** — `Train` hub (`Gym` / `Guess the Move` / `History`), `Repertoire` hub, live Linux audio | **Done & verified** | Full `chess_state::{repertoire, train}`, `views/{repertoire, train}.rs`, and `audio.rs` (`stubs.rs` removed): two-pane White/Black Repertoire with mastery bars, PGN editor/importer & persisted `repertoire_progress` drilling; Train Gym (Tactics & Blunder Avoidance 2-card home, latest-40 discovery with Stop banner, focus mode hiding eval bar until answered, unscored replays, Open in Study stripping hidden moves), Guess the Move (resumable SQLite `master_sessions`, live 16 kHz mono recorder + RMS meter + optional `whisper-cli` transcript chip, Stockfish reveal), History (WAV playback, on-demand transcription, annotated PGN export); native PipeWire (`pw-play`/`pw-record`), PulseAudio (`paplay`/`parecord`), or ALSA (`aplay`/`arecord`) audio with zero extra Cargo/system deps; Preferences → Audio Whisper model picker & validated language. |
 | **M5** — Arch packaging & Omarchy live verification | **Files ready** | `packaging/arch/{PKGBUILD,dev.orderandchaos.ChessStudy.desktop,omarchy-theme-set.hook,hyprland.conf.example}` + `.github/workflows/ci.yml`. |
 
 ### Architectural Choice Note (`gtk4` + `libadwaita` vs `relm4`)
@@ -122,21 +122,12 @@ Default paths when unset:
 
 ---
 
-## 6. Next Session Roadmap (Milestones 3 & 4)
+## 6. Milestone History (Completed)
 
-1. **First:** Get `cargo clippy --manifest-path crates/chess-app/Cargo.toml --all-targets -- -D warnings` and `cargo run --release` green on Omarchy, run through the checklist above, and commit any fixes + lockfile.
-2. **Milestone 3 — `Games` hub (`crates/chess-app/src/views/games.rs`):**
-   - Virtualized `gtk::ColumnView` / `ListView` game list, 1-line filter bar + `Filters ▾` popover with removable chips, single-click opens directly in `Study` (`Review` if analyzed, else `Moves`), `[•••]` row menu, batch review (up to 10).
-   - `Overview` (4 KPI cards + 1 toggleable Cairo chart: Rating / Accuracy / Activity + single breakdown switcher below).
-   - `Openings` (White/Black grouped via `chess_core::openings::family`, sortable, W/D/L bars, min-games spinner).
-   - `Insights` (wired to `chess_core::insights::compute` & `unreviewed_ids` — Wilson 95% LB verdict pills, `?` threshold popover, transposition mistake cards jumping straight to `Study → Review` at pre-move ply).
-   - `Scout` (saved latest-40 snapshot selector + `New scout report`, concise strength/leak lead cards, collapsed detail tables).
-   - Public Chess.com profile connect/sync/disconnect + rename alias editor in Preferences / Games header.
-3. **Milestone 4 — `Train` & `Repertoire` hubs + live `cpal` audio:**
-   - `Gym` (2-card home: Tactics & Blunder Avoidance; active focus mode hiding eval bar until answered; discovery banner; unscored replays; `← Back to Gym` pill in `Study` with hidden exercise moves stripped).
-   - `Guess the Move` (resumes persisted `master_sessions` across restarts; inline `cpal` PipeWire/ALSA recorder wired into `chess_audio::CaptureBackend` with 20 Hz RMS level meter; optional `whisper-cli` transcript chip; `History` tab with WAV playback & annotated PGN export).
-   - Move placement sound playback using `chess_audio::{synthesize_move_tap, synthesize_capture_tap}` over `cpal` output stream.
-   - `Repertoire` two-pane master-detail (White/Black grouped chapters, mastery bars, edit/import PGN, cross-run line drilling persisted via `store::record_repertoire_attempt` / `store::chapter_progress`).
+1. **M1 & M2 — Core, Theme, Audio & `Study` hub:** Completed, clippy-clean, lockfile committed (`crates/chess-app/Cargo.lock`), visually verified across dark/light Omarchy themes and Hyprland tiling widths.
+2. **M3 — `Games` hub (`crates/chess-app/src/views/games.rs`):** Completed (`Games` · `Overview` · `Openings` · `Insights` · `Scout` + Chess.com connect/sync/rename-alias dialog).
+3. **M4 — `Train` & `Repertoire` hubs + live Linux audio (`views/{train,repertoire}.rs`, `audio.rs`):** Completed with native PipeWire/PulseAudio/ALSA playback & capture (keeping zero extra Cargo/CI dependencies), removing `views/stubs.rs`.
+4. **M5 — Arch packaging:** Ready in `packaging/arch/` (`cd packaging/arch && makepkg -si`).
 
 ---
 

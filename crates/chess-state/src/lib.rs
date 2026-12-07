@@ -11,7 +11,9 @@ pub mod eval;
 pub mod games;
 pub mod moves;
 pub mod palette;
+pub mod repertoire;
 pub mod study;
+pub mod train;
 pub mod worker;
 
 use serde::{Deserialize, Serialize};
