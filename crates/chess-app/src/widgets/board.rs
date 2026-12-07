@@ -154,9 +154,11 @@ impl BoardWidget {
                         piece,
                         pointer_x: x,
                         pointer_y: y,
+                        hover: Some(sq),
                         moved: false,
                     });
                     m.interaction.cursor = sq;
+                    area.set_cursor_from_name(Some("grabbing"));
                     area.queue_draw();
                 }
             });
@@ -167,14 +169,20 @@ impl BoardWidget {
             let drag_origin = Rc::clone(&drag_origin);
             left_drag.connect_drag_update(move |_, dx, dy| {
                 let (sx, sy) = *drag_origin.borrow();
+                let px = sx + dx;
+                let py = sy + dy;
                 let mut m = model.borrow_mut();
+                let geo =
+                    board_geometry(f64::from(area.width()), f64::from(area.height()), m.coords);
+                let hover = geo.point_to_square(px, py, m.orientation);
                 if let Some(ref mut drag) = m.interaction.dragging {
                     if dx.hypot(dy) > 4.0 {
                         drag.moved = true;
                         m.interaction.selected = Some(drag.from);
                     }
-                    drag.pointer_x = sx + dx;
-                    drag.pointer_y = sy + dy;
+                    drag.pointer_x = px;
+                    drag.pointer_y = py;
+                    drag.hover = hover;
                     area.queue_draw();
                 }
             });
@@ -203,10 +211,50 @@ impl BoardWidget {
                         BoardAction::None
                     }
                 };
+                area.set_cursor_from_name(None);
                 dispatch(action);
             });
         }
+        {
+            let area = area.clone();
+            let model = Rc::clone(&model);
+            left_drag.connect_cancel(move |_, _| {
+                area.set_cursor_from_name(None);
+                if model.borrow_mut().interaction.cancel_drag() {
+                    area.queue_draw();
+                }
+            });
+        }
         area.add_controller(left_drag);
+
+        // Hover cursor feedback over movable pieces
+        let motion_ctrl = gtk::EventControllerMotion::new();
+        {
+            let area = area.clone();
+            let model = Rc::clone(&model);
+            motion_ctrl.connect_motion(move |_, x, y| {
+                let m = model.borrow();
+                if m.interaction.dragging.is_some() {
+                    area.set_cursor_from_name(Some("grabbing"));
+                    return;
+                }
+                let geo =
+                    board_geometry(f64::from(area.width()), f64::from(area.height()), m.coords);
+                let movable = geo.point_to_square(x, y, m.orientation).is_some_and(|sq| {
+                    !m.interaction
+                        .legal_targets_from(sq, &m.legal_moves)
+                        .is_empty()
+                });
+                area.set_cursor_from_name(if movable { Some("grab") } else { None });
+            });
+        }
+        {
+            let area = area.clone();
+            motion_ctrl.connect_leave(move |_| {
+                area.set_cursor_from_name(None);
+            });
+        }
+        area.add_controller(motion_ctrl);
 
         // Right-button square highlight & arrow drawing
         let right_drag = gtk::GestureDrag::builder().button(3).build();
@@ -241,6 +289,21 @@ impl BoardWidget {
                     m.interaction.right_drag_start = None;
                 }
                 area.queue_draw();
+            });
+        }
+        {
+            let area = area.clone();
+            let model = Rc::clone(&model);
+            right_drag.connect_cancel(move |_, _| {
+                if model
+                    .borrow_mut()
+                    .interaction
+                    .right_drag_start
+                    .take()
+                    .is_some()
+                {
+                    area.queue_draw();
+                }
             });
         }
         area.add_controller(right_drag);
@@ -537,12 +600,33 @@ fn draw_board(
         }
     }
 
-    // 4. Legal move targets for active selection
+    // 4. Legal move targets for active selection + drag hover ring
     if let Some(sel) = m.interaction.selected {
         let targets = m.interaction.legal_targets_from(sel, &m.legal_moves);
+        let drag_hover = m
+            .interaction
+            .dragging
+            .filter(|d| d.moved)
+            .and_then(|d| d.hover);
         let (r, g, b) = colors.selected.to_floats();
         for target in targets {
             let (x, y, s) = geo.square_rect(target, m.orientation);
+            if drag_hover == Some(target) {
+                cr.set_source_rgba(r, g, b, 0.34);
+                cr.rectangle(x, y, s, s);
+                let _ = cr.fill();
+                let inset = (s * 0.04).max(2.0);
+                cr.set_source_rgba(r, g, b, 0.85);
+                cr.set_line_width(inset * 1.3);
+                cr.rectangle(
+                    x + inset,
+                    y + inset,
+                    (s - inset * 2.0).max(1.0),
+                    (s - inset * 2.0).max(1.0),
+                );
+                let _ = cr.stroke();
+                continue;
+            }
             let cx = x + s * 0.5;
             let cy = y + s * 0.5;
             if pieces[target.index()].is_some() {
@@ -561,7 +645,7 @@ fn draw_board(
     // 5. Coordinates
     draw_coordinates(cr, geo, m.orientation, m.coords, colors, &m.palette);
 
-    // 6. Pieces (skip dragged piece while actively dragging)
+    // 6. Pieces (render a subtle ghost on the origin square while dragging)
     let dragged_from = m.interaction.dragging.filter(|d| d.moved).map(|d| d.from);
     let phys_px = (sq_size * scale).round().max(16.0) as u32;
 
@@ -570,11 +654,20 @@ fn draw_board(
             continue;
         };
         let sq = Square::from_index(idx).expect("valid index");
-        if dragged_from == Some(sq) {
-            continue;
-        }
         let (x, y, s) = geo.square_rect(sq, m.orientation);
-        draw_piece(cr, assets, m.piece_set, piece, x, y, s, phys_px, scale);
+        let alpha = if dragged_from == Some(sq) { 0.26 } else { 1.0 };
+        draw_piece(
+            cr,
+            assets,
+            m.piece_set,
+            piece,
+            x,
+            y,
+            s,
+            phys_px,
+            scale,
+            alpha,
+        );
     }
 
     // 7. Engine best-move hint arrow & user right-click arrows
@@ -590,10 +683,12 @@ fn draw_board(
         draw_arrow(cr, geo, m.orientation, arrow.from, arrow.to, col, 0.72);
     }
 
-    // 8. Floating dragged piece on top
+    // 8. Slightly lifted floating dragged piece under cursor
     if let Some(drag) = m.interaction.dragging.filter(|d| d.moved) {
-        let x = drag.pointer_x - sq_size * 0.5;
-        let y = drag.pointer_y - sq_size * 0.5;
+        let lift = sq_size * 1.12;
+        let lift_px = (lift * scale).round().max(16.0) as u32;
+        let x = drag.pointer_x - lift * 0.5;
+        let y = drag.pointer_y - lift * 0.5;
         draw_piece(
             cr,
             assets,
@@ -601,9 +696,10 @@ fn draw_board(
             drag.piece,
             x,
             y,
-            sq_size,
-            phys_px,
+            lift,
+            lift_px,
             scale,
+            0.96,
         );
     }
 
@@ -647,13 +743,18 @@ fn draw_piece(
     sq_size: f64,
     phys_px: u32,
     scale: f64,
+    alpha: f64,
 ) {
     if let Some(surface) = assets.piece_surface(set, piece, phys_px) {
         let _ = cr.save();
         cr.translate(x, y);
         cr.scale(1.0 / scale, 1.0 / scale);
         let _ = cr.set_source_surface(surface, 0.0, 0.0);
-        let _ = cr.paint();
+        if (alpha - 1.0).abs() < 1e-3 {
+            let _ = cr.paint();
+        } else {
+            let _ = cr.paint_with_alpha(alpha);
+        }
         let _ = cr.restore();
         return;
     }
@@ -679,9 +780,9 @@ fn draw_piece(
         let tx = x + (sq_size - ext.width()) * 0.5 - ext.x_bearing();
         let ty = y + (sq_size - ext.height()) * 0.5 - ext.y_bearing();
         if piece.color == PieceColor::White {
-            cr.set_source_rgb(0.98, 0.98, 0.98);
+            cr.set_source_rgba(0.98, 0.98, 0.98, alpha);
         } else {
-            cr.set_source_rgb(0.10, 0.10, 0.12);
+            cr.set_source_rgba(0.10, 0.10, 0.12, alpha);
         }
         cr.move_to(tx, ty);
         let _ = cr.show_text(glyph);

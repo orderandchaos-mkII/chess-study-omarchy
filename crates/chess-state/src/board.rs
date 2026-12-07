@@ -281,6 +281,7 @@ pub struct DragState {
     pub piece: Piece,
     pub pointer_x: f64,
     pub pointer_y: f64,
+    pub hover: Option<Square>,
     pub moved: bool,
 }
 
@@ -389,6 +390,12 @@ impl BoardInteraction {
             self.selected = None;
         }
         BoardAction::None
+    }
+
+    pub fn cancel_drag(&mut self) -> bool {
+        let had_left = self.dragging.take().is_some();
+        let had_right = self.right_drag_start.take().is_some();
+        had_left || had_right
     }
 
     /// Completes a drag-and-drop release on `target`.
@@ -577,5 +584,118 @@ mod tests {
         bi.right_drag_start = Some(e4);
         bi.finish_right_drag(d5, false);
         assert!(bi.arrows.is_empty());
+    }
+
+    #[test]
+    fn drag_and_drop_covers_click_move_snapback_and_promotion() {
+        let start = chess::board_state(chess::START_FEN).unwrap();
+        let e2 = Square::from_algebraic("e2").unwrap();
+        let e4 = Square::from_algebraic("e4").unwrap();
+        let e5 = Square::from_algebraic("e5").unwrap();
+        let wp = Piece {
+            color: PieceColor::White,
+            role: PieceRole::Pawn,
+        };
+
+        // Sub-threshold press behaves like click-to-select.
+        let mut bi = BoardInteraction {
+            dragging: Some(DragState {
+                from: e2,
+                piece: wp,
+                pointer_x: 0.0,
+                pointer_y: 0.0,
+                hover: Some(e2),
+                moved: false,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            bi.finish_drag(Some(e2), &start.legal_moves),
+            BoardAction::None
+        );
+        assert_eq!(bi.selected, Some(e2));
+
+        // Dragging onto origin keeps selection.
+        bi.dragging = Some(DragState {
+            from: e2,
+            piece: wp,
+            pointer_x: 10.0,
+            pointer_y: 10.0,
+            hover: Some(e2),
+            moved: true,
+        });
+        assert_eq!(
+            bi.finish_drag(Some(e2), &start.legal_moves),
+            BoardAction::None
+        );
+        assert_eq!(bi.selected, Some(e2));
+
+        // Legal drag-drop plays the move.
+        bi.dragging = Some(DragState {
+            from: e2,
+            piece: wp,
+            pointer_x: 10.0,
+            pointer_y: 90.0,
+            hover: Some(e4),
+            moved: true,
+        });
+        assert_eq!(
+            bi.finish_drag(Some(e4), &start.legal_moves),
+            BoardAction::PlayMove("e2e4".into())
+        );
+        assert_eq!(bi.selected, None);
+
+        // Illegal or off-board drop snaps back cleanly.
+        bi.dragging = Some(DragState {
+            from: e2,
+            piece: wp,
+            pointer_x: 10.0,
+            pointer_y: 140.0,
+            hover: Some(e5),
+            moved: true,
+        });
+        assert_eq!(
+            bi.finish_drag(Some(e5), &start.legal_moves),
+            BoardAction::None
+        );
+        assert_eq!(bi.selected, None);
+        bi.dragging = Some(DragState {
+            from: e2,
+            piece: wp,
+            pointer_x: -20.0,
+            pointer_y: -20.0,
+            hover: None,
+            moved: true,
+        });
+        assert_eq!(bi.finish_drag(None, &start.legal_moves), BoardAction::None);
+
+        // Interrupted gesture clears drag safely.
+        bi.dragging = Some(DragState {
+            from: e2,
+            piece: wp,
+            pointer_x: 20.0,
+            pointer_y: 20.0,
+            hover: Some(e4),
+            moved: true,
+        });
+        assert!(bi.cancel_drag());
+        assert!(bi.dragging.is_none());
+
+        // Dragging pawn onto last rank prompts for promotion.
+        let promo = chess::board_state("7k/P7/8/8/8/8/8/K7 w - - 0 1").unwrap();
+        let a7 = Square::from_algebraic("a7").unwrap();
+        let a8 = Square::from_algebraic("a8").unwrap();
+        bi.dragging = Some(DragState {
+            from: a7,
+            piece: wp,
+            pointer_x: 0.0,
+            pointer_y: 0.0,
+            hover: Some(a8),
+            moved: true,
+        });
+        assert_eq!(
+            bi.finish_drag(Some(a8), &promo.legal_moves),
+            BoardAction::PromptPromotion { from: a7, to: a8 }
+        );
     }
 }

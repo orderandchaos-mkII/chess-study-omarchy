@@ -896,6 +896,38 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths) {
     }
     window.add_controller(key_ctrl);
 
+    // Drag-and-drop external `.pgn` files onto the window to import immediately
+    let pgn_drop = gtk::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
+    {
+        let rt = Rc::clone(&rt);
+        pgn_drop.connect_drop(move |_, value, _, _| {
+            let Ok(file) = value.get::<gio::File>() else {
+                return false;
+            };
+            let Some(path) = file.path() else {
+                return false;
+            };
+            let is_pgn = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pgn"));
+            if !is_pgn {
+                rt.borrow()
+                    .show_toast("Drop a .pgn file to import games into a database.");
+                return false;
+            }
+            let collection = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Imported")
+                .to_string();
+            rt.borrow_mut().start_pgn_import(path, collection);
+            true
+        });
+    }
+    window.add_controller(pgn_drop);
+
     // Cancel warm engine workers cleanly on close
     {
         let rt = Rc::clone(&rt);
