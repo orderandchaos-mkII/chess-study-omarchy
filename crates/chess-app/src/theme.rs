@@ -377,18 +377,29 @@ fn apply_to_gtk(provider: &gtk::CssProvider, palette: &OmarchyPalette) {
 .chess-note-view text {{
   background-color: transparent;
 }}
-.chess-nag-btn {{
-  min-width: 24px;
+button.flat.chess-nag-btn,
+button.chess-nag-btn,
+menubutton.chess-nag-btn > button {{
+  min-width: 18px;
   min-height: 22px;
-  padding: 0 5px;
+  padding: 0 3px;
   border-radius: 5px;
-  font-size: 0.78em;
+  font-size: 0.76em;
   font-weight: 700;
   color: {muted_ref};
+  transition: none;
 }}
-.chess-nag-btn:checked,
-.chess-nag-btn.active,
-.chess-nag-btn.active > button {{
+menubutton.chess-nag-btn {{
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  min-height: 0;
+  background-color: transparent;
+}}
+button.flat.chess-nag-btn:checked,
+button.chess-nag-btn:checked,
+menubutton.chess-nag-btn.active > button,
+menubutton.chess-nag-btn.active > button.flat {{
   background-color: {accent_soft_ref};
   color: {accent_ref};
 }}

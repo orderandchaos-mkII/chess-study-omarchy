@@ -29,9 +29,17 @@ pub struct PlayerBanner {
     pub side: PieceColor,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChapterSource {
+    pub id: i64,
+    pub title: String,
+    pub side: String,
+}
+
 pub struct StudyState {
     pub game: Game,
     pub game_id: Option<i64>,
+    pub chapter_source: Option<ChapterSource>,
     pub collection: Option<String>,
     pub current_node: usize,
     pub board_state: BoardState,
@@ -74,6 +82,7 @@ impl Default for StudyState {
         Self {
             game,
             game_id: None,
+            chapter_source: None,
             collection: None,
             current_node: 0,
             board_state,
@@ -729,6 +738,7 @@ impl StudyState {
     pub fn new_board(&mut self) {
         self.game = Game::new(chess::START_FEN).expect("valid start FEN");
         self.game_id = None;
+        self.chapter_source = None;
         self.collection = None;
         self.current_node = 0;
         self.review_json = None;
@@ -743,6 +753,7 @@ impl StudyState {
         let game = Game::new(fen.trim())?;
         self.game = game;
         self.game_id = None;
+        self.chapter_source = None;
         self.collection = None;
         self.current_node = 0;
         self.review_json = None;
@@ -771,6 +782,7 @@ impl StudyState {
         let clamped = target_node.min(game.nodes.len().saturating_sub(1));
         self.game = game;
         self.game_id = game_id;
+        self.chapter_source = None;
         self.collection = collection;
         self.current_node = clamped;
         self.personal_record = None;

@@ -243,11 +243,18 @@ impl AppRuntime {
         self.pending_game_save_at = None;
         if let Some(gid) = self.study.game_id {
             let _ = store::update_game_pgn(&self.paths.database, gid, &self.study.game);
+        } else if let Some(ch) = self.study.chapter_source.clone() {
+            let pgn = self.study.game.to_pgn();
+            if store::save_chapter(&self.paths.database, Some(ch.id), &ch.title, &ch.side, &pgn)
+                .is_ok()
+            {
+                self.refresh_repertoire();
+            }
         }
     }
 
     fn schedule_game_save(&mut self) {
-        if self.study.game_id.is_some() {
+        if self.study.game_id.is_some() || self.study.chapter_source.is_some() {
             self.pending_game_save_at = Some(Instant::now() + Duration::from_millis(350));
         }
     }
@@ -475,7 +482,7 @@ impl AppRuntime {
         let filters = Filters {
             collection: col.clone(),
             games_only: true,
-            player: (!q.is_empty()).then(|| q.to_string()),
+            query: (!q.is_empty()).then(|| q.to_string()),
             min_plies: Some(12),
             ..Default::default()
         };
@@ -3054,6 +3061,9 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
                         .is_some_and(|n| n.san.contains('x'));
                     let added_node = r.study.game.nodes.len() != prev_len;
                     r.play_move_sound(is_cap);
+                    if added_node && r.study.chapter_source.is_some() {
+                        r.schedule_game_save();
+                    }
                     r.on_position_changed(added_node, true);
                 }
                 Err(err) => r.show_toast(&err),
@@ -3411,6 +3421,9 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
         StudyAction::EngineAppendPv(pv) => {
             let mut r = rt.borrow_mut();
             if let Ok(Some(_)) = r.study.append_pv(&pv, 6) {
+                if r.study.chapter_source.is_some() {
+                    r.schedule_game_save();
+                }
                 r.on_position_changed(true, false);
             }
         }
@@ -3449,7 +3462,13 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             rt.borrow_mut().start_game_review();
         }
         StudyAction::BackClicked => {
-            let target = rt.borrow_mut().study.back_link.take();
+            let target = {
+                let mut r = rt.borrow_mut();
+                if r.pending_game_save_at.is_some() {
+                    r.flush_game_save();
+                }
+                r.study.back_link.take()
+            };
             if let Some(link) = target {
                 rt.borrow().switch_hub(link.hub);
                 rt.borrow().sync_study(SyncFlags::BOARD_ONLY);
@@ -4366,7 +4385,13 @@ fn handle_repertoire_action(rt: &Rc<RefCell<AppRuntime>>, action: RepertoireActi
         }
         RepertoireAction::NewChapter => open_chapter_editor(rt, None),
         RepertoireAction::EditSelectedChapter => {
-            let existing = rt.borrow().repertoire.selected_chapter().cloned();
+            let existing = {
+                let mut r = rt.borrow_mut();
+                if r.pending_game_save_at.is_some() {
+                    r.flush_game_save();
+                }
+                r.repertoire.selected_chapter().cloned()
+            };
             if let Some(ch) = existing {
                 open_chapter_editor(rt, Some(ch));
             }
@@ -4395,6 +4420,14 @@ fn handle_repertoire_action(rt: &Rc<RefCell<AppRuntime>>, action: RepertoireActi
                     match store::delete_chapter(&db, ch.id) {
                         Ok(_) => {
                             let mut r = rt_cb.borrow_mut();
+                            if r.study
+                                .chapter_source
+                                .as_ref()
+                                .is_some_and(|s| s.id == ch.id)
+                            {
+                                r.study.chapter_source = None;
+                                r.pending_game_save_at = None;
+                            }
                             r.repertoire.drill = None;
                             r.refresh_repertoire();
                             r.show_toast(&format!("Deleted chapter \"{}\".", ch.title));
@@ -4409,9 +4442,20 @@ fn handle_repertoire_action(rt: &Rc<RefCell<AppRuntime>>, action: RepertoireActi
         }
         RepertoireAction::OpenSelectedInStudy => {
             let mut r = rt.borrow_mut();
+            if r.pending_game_save_at.is_some() {
+                r.flush_game_save();
+            }
             let Some(game) = r.repertoire.active_game().cloned() else {
                 return;
             };
+            let ch_source =
+                r.repertoire
+                    .selected_chapter()
+                    .map(|c| chess_state::study::ChapterSource {
+                        id: c.id,
+                        title: c.title.clone(),
+                        side: c.side.clone(),
+                    });
             let node = r.repertoire.current_node;
             let orient = r.repertoire.orientation;
             r.study.load_game(
@@ -4425,6 +4469,7 @@ fn handle_repertoire_action(rt: &Rc<RefCell<AppRuntime>>, action: RepertoireActi
                     hub: Hub::Repertoire,
                 }),
             );
+            r.study.chapter_source = ch_source;
             r.study.orientation = orient;
             r.study.active_tab = StudyTab::Moves;
             r.switch_hub(Hub::Study);
@@ -4571,6 +4616,14 @@ fn open_chapter_editor(rt: &Rc<RefCell<AppRuntime>>, existing: Option<store::Sav
         let db = rt_cb.borrow().paths.database.clone();
         let saved_id = store::save_chapter(&db, id, &title, &side, &pgn)?;
         let mut r = rt_cb.borrow_mut();
+        if r.study
+            .chapter_source
+            .as_ref()
+            .is_some_and(|s| s.id == saved_id)
+        {
+            r.study.chapter_source = None;
+            r.pending_game_save_at = None;
+        }
         r.repertoire.selected_id = Some(saved_id);
         r.repertoire.drill = None;
         r.refresh_repertoire();

@@ -28,6 +28,9 @@ pub struct MovesWidget {
     inline_labels: InlineLabelMap,
     active_node: Rc<RefCell<Option<usize>>>,
     active_popover: Rc<RefCell<Option<gtk::Popover>>>,
+    pending_scroll: Rc<RefCell<Option<gtk::Button>>>,
+    user_scrolled: Rc<Cell<bool>>,
+    programmatic_scroll: Rc<Cell<bool>>,
     on_context: ContextCallback,
     show_clocks: Cell<bool>,
     show_inline_comments: Cell<bool>,
@@ -55,13 +58,94 @@ impl MovesWidget {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&rows_box)
             .build();
+        let buttons: Rc<RefCell<HashMap<usize, gtk::Button>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let active_node: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
+        let pending_scroll: Rc<RefCell<Option<gtk::Button>>> = Rc::new(RefCell::new(None));
+        let user_scrolled = Rc::new(Cell::new(false));
+        let programmatic_scroll = Rc::new(Cell::new(false));
+        let vadj = scroller.vadjustment();
+        {
+            let scrolled = Rc::clone(&user_scrolled);
+            let prog = Rc::clone(&programmatic_scroll);
+            vadj.connect_value_changed(move |_| {
+                if !prog.get() {
+                    scrolled.set(true);
+                }
+            });
+        }
+        {
+            let s = scroller.clone();
+            let c = rows_box.clone();
+            let slot = Rc::clone(&pending_scroll);
+            let prog = Rc::clone(&programmatic_scroll);
+            vadj.connect_upper_notify(move |_| {
+                let s = s.clone();
+                let c = c.clone();
+                let slot = Rc::clone(&slot);
+                let prog = Rc::clone(&prog);
+                glib::idle_add_local_once(move || {
+                    let Some(btn) = slot.borrow().clone() else {
+                        return;
+                    };
+                    if btn.parent().is_none() || !btn.has_css_class("move-current") {
+                        *slot.borrow_mut() = None;
+                        return;
+                    }
+                    if try_scroll_into_view(&s, &c, &btn, &prog) {
+                        *slot.borrow_mut() = None;
+                    }
+                });
+            });
+        }
+        {
+            let s = scroller.clone();
+            let c = rows_box.clone();
+            let slot = Rc::clone(&pending_scroll);
+            let btns = Rc::clone(&buttons);
+            let active = Rc::clone(&active_node);
+            let scrolled = Rc::clone(&user_scrolled);
+            let prog = Rc::clone(&programmatic_scroll);
+            let prev_page = Cell::new(0.0_f64);
+            vadj.connect_page_size_notify(move |adj| {
+                let new_page = adj.page_size();
+                let shrunk = prev_page.replace(new_page) > new_page + 1.0;
+                if slot.borrow().is_none()
+                    && shrunk
+                    && !scrolled.get()
+                    && let Some(id) = *active.borrow()
+                    && let Some(btn) = btns.borrow().get(&id).cloned()
+                {
+                    *slot.borrow_mut() = Some(btn);
+                }
+                let s = s.clone();
+                let c = c.clone();
+                let slot = Rc::clone(&slot);
+                let prog = Rc::clone(&prog);
+                glib::idle_add_local_once(move || {
+                    let Some(btn) = slot.borrow().clone() else {
+                        return;
+                    };
+                    if btn.parent().is_none() || !btn.has_css_class("move-current") {
+                        *slot.borrow_mut() = None;
+                        return;
+                    }
+                    if try_scroll_into_view(&s, &c, &btn, &prog) {
+                        *slot.borrow_mut() = None;
+                    }
+                });
+            });
+        }
         Self {
             scroller,
             rows_box,
-            buttons: Rc::new(RefCell::new(HashMap::new())),
+            buttons,
             inline_labels: Rc::new(RefCell::new(HashMap::new())),
-            active_node: Rc::new(RefCell::new(None)),
+            active_node,
             active_popover: Rc::new(RefCell::new(None)),
+            pending_scroll,
+            user_scrolled,
+            programmatic_scroll,
             on_context: Rc::new(RefCell::new(None)),
             show_clocks: Cell::new(true),
             show_inline_comments: Cell::new(false),
@@ -114,11 +198,35 @@ impl MovesWidget {
         if let Some(btn) = buttons.get(&current_node).cloned() {
             btn.add_css_class("move-current");
             drop(buttons);
-            scroll_widget_into_view(&self.scroller, &self.rows_box, &btn);
+            self.queue_scroll_to(&btn);
         } else if current_node == 0 {
-            let vadj = self.scroller.vadjustment();
-            vadj.set_value(0.0);
+            *self.pending_scroll.borrow_mut() = None;
+            self.user_scrolled.set(false);
+            self.programmatic_scroll.set(true);
+            self.scroller.vadjustment().set_value(0.0);
+            self.programmatic_scroll.set(false);
         }
+    }
+
+    fn queue_scroll_to(&self, target: &gtk::Button) {
+        self.user_scrolled.set(false);
+        *self.pending_scroll.borrow_mut() = Some(target.clone());
+        let scroller = self.scroller.clone();
+        let container = self.rows_box.clone();
+        let slot = Rc::clone(&self.pending_scroll);
+        let prog = Rc::clone(&self.programmatic_scroll);
+        let target = target.clone();
+        glib::idle_add_local_once(move || {
+            if target.parent().is_none() || !target.has_css_class("move-current") {
+                return;
+            }
+            if try_scroll_into_view(&scroller, &container, &target, &prog) {
+                let is_same = slot.borrow().as_ref().is_some_and(|b| b == &target);
+                if is_same {
+                    *slot.borrow_mut() = None;
+                }
+            }
+        });
     }
 
     pub fn render<F>(&self, rows: &[MoveRow], current_node: usize, on_select: Rc<F>)
@@ -376,10 +484,15 @@ impl MovesWidget {
             }
         }
         drop(btn_map);
+        *self.active_node.borrow_mut() = Some(current_node);
+        *self.pending_scroll.borrow_mut() = None;
         if let Some(btn) = active_btn {
-            scroll_widget_into_view(&self.scroller, &self.rows_box, &btn);
+            self.queue_scroll_to(&btn);
         } else if current_node == 0 {
+            self.user_scrolled.set(false);
+            self.programmatic_scroll.set(true);
             self.scroller.vadjustment().set_value(0.0);
+            self.programmatic_scroll.set(false);
         }
     }
 }
@@ -388,6 +501,7 @@ fn try_scroll_into_view(
     scroller: &gtk::ScrolledWindow,
     container: &gtk::Box,
     target: &gtk::Button,
+    programmatic: &Cell<bool>,
 ) -> bool {
     let Some(bounds) = target.compute_bounds(container) else {
         return false;
@@ -395,7 +509,11 @@ fn try_scroll_into_view(
     let vadj = scroller.vadjustment();
     let page = vadj.page_size();
     let upper = vadj.upper();
-    if page <= 0.0 || upper <= 0.0 {
+    if page <= 1.0 || upper <= 1.0 || bounds.height() <= 0.0 {
+        return false;
+    }
+    let container_h = f64::from(container.height());
+    if container_h <= 1.0 || (upper + 2.0 < container_h) {
         return false;
     }
     let top = f64::from(bounds.y());
@@ -406,35 +524,19 @@ fn try_scroll_into_view(
     let view_top = vadj.value();
     let margin = 20.0;
     if top < view_top + margin {
+        programmatic.set(true);
         vadj.set_value((top - margin).max(0.0));
+        programmatic.set(false);
     } else if bottom > view_top + page - margin {
         let max_val = (upper - page).max(0.0);
         if max_val <= 0.0 && bottom > page {
             return false;
         }
+        programmatic.set(true);
         vadj.set_value((bottom - page + margin).clamp(0.0, max_val));
+        programmatic.set(false);
     }
     true
-}
-
-fn scroll_widget_into_view(
-    scroller: &gtk::ScrolledWindow,
-    container: &gtk::Box,
-    target: &gtk::Button,
-) {
-    let scroller = scroller.clone();
-    let container = container.clone();
-    let target = target.clone();
-    glib::idle_add_local_once(move || {
-        if !try_scroll_into_view(&scroller, &container, &target) {
-            let s2 = scroller.clone();
-            let c2 = container.clone();
-            let t2 = target.clone();
-            glib::timeout_add_local_once(std::time::Duration::from_millis(60), move || {
-                let _ = try_scroll_into_view(&s2, &c2, &t2);
-            });
-        }
-    });
 }
 
 fn make_move_button<F>(

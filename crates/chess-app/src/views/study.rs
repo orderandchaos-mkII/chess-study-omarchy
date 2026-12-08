@@ -650,7 +650,7 @@ impl StudyView {
 
         let nag_row = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(2)
+            .spacing(1)
             .build();
         let make_nag_btn = |nag: u8, glyph: &str, tip: &str| {
             let btn = gtk::ToggleButton::builder()
@@ -2602,13 +2602,18 @@ fn draw_captured_pieces(
     if roles.is_empty() || w < 8.0 || h < 8.0 {
         return;
     }
-    // Soft mid-tone pill backdrop so black pieces remain crisp on dark Omarchy themes
-    // and white pieces remain clear on light themes.
-    let bg_alpha = if is_light { 0.09 } else { 0.24 };
+    // Soft mid-tone pill backdrop tuned per piece side so dark pieces pop cleanly
+    // on dark Omarchy themes and light pieces stay legible on light themes.
+    let bg_alpha = match (is_light, color) {
+        (true, PieceColor::White) => 0.16,
+        (true, PieceColor::Black) => 0.08,
+        (false, PieceColor::Black) => 0.44,
+        (false, PieceColor::White) => 0.18,
+    };
     if is_light {
         cr.set_source_rgba(0.18, 0.20, 0.26, bg_alpha);
     } else {
-        cr.set_source_rgba(0.76, 0.74, 0.68, bg_alpha);
+        cr.set_source_rgba(0.79, 0.77, 0.72, bg_alpha);
     }
     let rad = (h * 0.42).min(8.0).min(w * 0.5);
     let bh = (h - 1.0).max(2.0);

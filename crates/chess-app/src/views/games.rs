@@ -2257,7 +2257,12 @@ impl GamesView {
             return;
         }
 
-        let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let hdr = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(10)
+            .margin_start(8)
+            .margin_end(8)
+            .build();
         hdr.append(&col_header("SIDE", false, 0.0, 22));
         hdr.append(&col_header("OPENING", true, 0.0, 0));
         hdr.append(&col_header("GAMES", false, 1.0, 56));
@@ -2272,7 +2277,6 @@ impl GamesView {
             let line = gtk::Box::builder()
                 .orientation(gtk::Orientation::Horizontal)
                 .spacing(10)
-                .css_classes(["chess-games-row"])
                 .build();
             let dot = gtk::Box::builder()
                 .valign(gtk::Align::Center)

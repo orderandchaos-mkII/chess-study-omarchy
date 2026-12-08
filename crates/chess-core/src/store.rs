@@ -454,6 +454,8 @@ pub struct Filters {
     #[serde(default)]
     pub games_only: bool,
     pub player: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chesscom_account: Option<i64>,
     pub color: Option<String>,
@@ -516,6 +518,20 @@ fn conditions(f: &Filters, need_position: bool) -> Result<(String, Vec<Value>)> 
                 values.push(player.into());
             }
         }
+    }
+    if let Some(q) = f.query.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let needle = q.to_lowercase();
+        let needle_opening = needle.replace(['-', '_'], " ");
+        clauses.push(
+            "(instr(g.white_key,?)>0 OR instr(g.black_key,?)>0 OR instr(lower(g.eco),?)>0 OR instr(lower(g.event),?)>0 OR EXISTS(SELECT 1 FROM chesscom_games cg WHERE cg.game_id=g.id AND (instr(replace(replace(lower(cg.opening),'-',' '),'_',' '),?)>0 OR instr(lower(cg.opponent),?)>0)))"
+                .into(),
+        );
+        values.push(needle.clone().into());
+        values.push(needle.clone().into());
+        values.push(needle.clone().into());
+        values.push(needle.clone().into());
+        values.push(needle_opening.into());
+        values.push(needle.into());
     }
     for (field, op, value) in [
         ("eco", ">=", &f.eco_from),
@@ -739,6 +755,7 @@ pub fn search(
         && filters.chesscom_account.is_none()
         && [
             &filters.player,
+            &filters.query,
             &filters.eco_from,
             &filters.eco_to,
             &filters.date_from,
@@ -2210,6 +2227,69 @@ mod delete_tests {
         save_review(&db, "rev-1", r#"{"id":"rev-1","entries":[]}"#).unwrap();
         assert!(delete_review(&db, "rev-1").unwrap());
         assert!(!delete_review(&db, "rev-1").unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_filter_matches_partial_player_eco_and_opening() {
+        let dir = std::env::temp_dir().join(format!(
+            "chess-study-query-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("study.sqlite");
+        initialize(&db).unwrap();
+        create_database(&db, "Online").unwrap();
+        let pgn = b"[Event \"Live Chess\"]\n[White \"alice_chess\"]\n[Black \"tactic_shark\"]\n[ECO \"B12\"]\n[Result \"1-0\"]\n\n1. e4 c6 2. d4 d5 1-0\n\n[Event \"Opera House\"]\n[White \"Morphy, Paul\"]\n[Black \"Duke Karl\"]\n[ECO \"C41\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 d6 1-0\n";
+        let games = crate::chess::parse_games(&pgn[..]).unwrap();
+        let mut conn = open(&db).unwrap();
+        let gid1 = insert_online_game(&mut conn, "Online", &games[0]).unwrap();
+        let _gid2 = insert_online_game(&mut conn, "Online", &games[1]).unwrap();
+        conn.execute(
+            "INSERT INTO chesscom_accounts(username,collection,profile) VALUES('alice_chess','Online','{}')",
+            [],
+        )
+        .unwrap();
+        let acct_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chesscom_games(account,url,game_id,ended,time_class,rated,side,opponent,outcome,termination,opening,raw) VALUES(?1,'https://example/1',?2,1700000000,'rapid',1,'white','tactic_shark','win','win','Caro Kann Defense 2.d4 d5','{}')",
+            params![acct_id, gid1],
+        )
+        .unwrap();
+        drop(conn);
+
+        let run = |q: &str, acct: Option<i64>, color: Option<&str>| {
+            search(
+                &db,
+                &Filters {
+                    collection: "Online".into(),
+                    games_only: true,
+                    query: Some(q.into()),
+                    chesscom_account: acct,
+                    color: color.map(str::to_string),
+                    ..Default::default()
+                },
+                std::sync::Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap()
+            .games
+        };
+
+        // Partial username match
+        assert_eq!(run("morphy", None, None).len(), 1);
+        assert_eq!(run("shark", Some(acct_id), Some("white")).len(), 1);
+        // Side remains user's side on Chess.com accounts
+        assert_eq!(run("shark", Some(acct_id), Some("black")).len(), 0);
+        // Hyphen-insensitive opening name match
+        assert_eq!(run("caro-kann", Some(acct_id), None).len(), 1);
+        assert_eq!(run("caro kann", Some(acct_id), None).len(), 1);
+        // ECO and event substring match
+        assert_eq!(run("c41", None, None).len(), 1);
+        assert_eq!(run("opera", None, None).len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

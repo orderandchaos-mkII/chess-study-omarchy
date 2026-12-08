@@ -494,15 +494,13 @@ impl GameFilterState {
     pub fn to_store_filters(&self, account_id: Option<i64>, offset: i64) -> Option<Filters> {
         let collection = self.database.clone()?;
         let q = self.search_query.trim();
-        let has_player_search = !q.is_empty();
-        // `store::Filters` gives `chesscom_account` precedence over `player`, so when searching
-        // for a specific opponent inside a Chess.com collection, pass `player` instead.
-        let (chesscom_account, player, color) = if has_player_search {
-            (None, Some(q.to_string()), self.side.clone())
-        } else if let Some(aid) = account_id {
-            (Some(aid), None, self.side.clone())
+        let query = (!q.is_empty()).then(|| q.to_string());
+        // Preserve `chesscom_account` and user side when searching so filtering by
+        // opponent, opening name, or ECO keeps "As White" / "As Black" anchored to the account.
+        let (chesscom_account, color) = if let Some(aid) = account_id {
+            (Some(aid), self.side.clone())
         } else {
-            (None, None, None)
+            (None, None)
         };
         let store_speed = self.time_category.as_deref().and_then(|s| match s {
             "classical" | "rapid" | "blitz" | "bullet" | "unknown" => Some(s.to_string()),
@@ -526,7 +524,8 @@ impl GameFilterState {
             fen: None,
             variations: self.variations,
             games_only: true,
-            player,
+            player: None,
+            query,
             chesscom_account,
             color,
             eco_from: eco_clean(&self.eco_from),
@@ -1499,11 +1498,13 @@ mod tests {
         assert_eq!(sf.max_plies, Some(100));
         assert_eq!(sf.offset, 50);
 
-        // When player search is set, `player` takes over from `chesscom_account`.
+        // Free-text search preserves `chesscom_account` and user side while setting `query`.
         f.search_query = "bob".into();
         let sf2 = f.to_store_filters(Some(7), 0).unwrap();
-        assert_eq!(sf2.chesscom_account, None);
-        assert_eq!(sf2.player.as_deref(), Some("bob"));
+        assert_eq!(sf2.chesscom_account, Some(7));
+        assert_eq!(sf2.color.as_deref(), Some("white"));
+        assert_eq!(sf2.player, None);
+        assert_eq!(sf2.query.as_deref(), Some("bob"));
 
         f.remove_chip(FilterChipKey::Eco);
         assert!(f.eco_from.is_empty() && f.eco_to.is_empty());
