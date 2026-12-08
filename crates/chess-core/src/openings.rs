@@ -39,6 +39,39 @@ pub fn lookup(fen: &str) -> Option<OpeningRef> {
     table().get(short.as_str()).copied()
 }
 
+fn eco_table() -> &'static HashMap<&'static str, &'static str> {
+    static ECO_TABLE: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    ECO_TABLE.get_or_init(|| {
+        let mut map: HashMap<&'static str, &'static str> = HashMap::new();
+        for line in include_str!("openings.tsv").lines() {
+            let mut parts = line.splitn(3, '\t');
+            if let (Some(_), Some(eco), Some(name)) = (parts.next(), parts.next(), parts.next())
+                && !eco.is_empty()
+                && !name.is_empty()
+            {
+                map.entry(eco)
+                    .and_modify(|cur| {
+                        if name.len() < cur.len() || (name.len() == cur.len() && name < *cur) {
+                            *cur = name;
+                        }
+                    })
+                    .or_insert(name);
+            }
+        }
+        map
+    })
+}
+
+/// Returns a canonical opening name for a 3-character ECO code (e.g. `"C50"` -> `"Italian Game"`).
+pub fn name_for_eco(eco: &str) -> Option<&'static str> {
+    let clean = eco.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let upper = clean.to_ascii_uppercase();
+    eco_table().get(upper.as_str()).copied()
+}
+
 /// Returns a normalized comparison key for an opening label (ASCII-folded for
 /// common chess diacritics, lowercase, punctuation collapsed, `defence`/`defense` unified).
 pub fn normalize_key(name: &str) -> String {
@@ -211,5 +244,14 @@ mod tests {
         assert_eq!(family("Caro-Kann Defense: Advance"), "Caro-Kann Defence");
         assert_eq!(family("French Defense: Winawer"), "French Defence");
         assert_eq!(family("   "), "Unclassified opening");
+    }
+
+    #[test]
+    fn name_for_eco_resolves_canonical_names() {
+        assert_eq!(name_for_eco("C50"), Some("Giucco Piano"));
+        assert!(name_for_eco("b12").is_some_and(|n| n.contains("Caro-Kann")));
+        assert!(name_for_eco("C41").is_some_and(|n| n.contains("Philidor")));
+        assert!(name_for_eco("").is_none());
+        assert!(name_for_eco("ZZZ").is_none());
     }
 }

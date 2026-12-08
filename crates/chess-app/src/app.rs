@@ -3932,6 +3932,31 @@ fn handle_games_action(rt: &Rc<RefCell<AppRuntime>>, action: GamesAction) {
             r.games.insights_by_line = by_line;
             r.trigger_games_insights();
         }
+        GamesAction::FilterByBreakdown { drilldown, label } => {
+            let mut r = rt.borrow_mut();
+            match drilldown {
+                chess_state::games::BreakdownDrilldown::TimeClass(speed) => {
+                    r.games.filters.time_category = Some(speed);
+                }
+                chess_state::games::BreakdownDrilldown::Side(side) => {
+                    r.games.filters.side = Some(side);
+                }
+                chess_state::games::BreakdownDrilldown::MoveRange { min, max } => {
+                    r.games.filters.min_moves = min;
+                    r.games.filters.max_moves = max;
+                }
+            }
+            r.games.active_tab = GamesTab::Games;
+            r.games.reset_page_and_selection();
+            r.invalidate_games_caches();
+            r.sync_games(GamesSyncFlags {
+                filters: true,
+                list: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            r.trigger_games_list();
+            r.show_toast(&format!("Filtered games: {label}"));
+        }
         GamesAction::FilterByOpening {
             side,
             eco_from,
@@ -3940,8 +3965,14 @@ fn handle_games_action(rt: &Rc<RefCell<AppRuntime>>, action: GamesAction) {
         } => {
             let mut r = rt.borrow_mut();
             r.games.filters.side = Some(side);
-            r.games.filters.eco_from = eco_from.unwrap_or_default();
-            r.games.filters.eco_to = eco_to.unwrap_or_default();
+            if eco_from.is_none() && eco_to.is_none() {
+                r.games.filters.eco_from.clear();
+                r.games.filters.eco_to.clear();
+                r.games.filters.search_query = name.clone();
+            } else {
+                r.games.filters.eco_from = eco_from.unwrap_or_default();
+                r.games.filters.eco_to = eco_to.unwrap_or_default();
+            }
             r.games.active_tab = GamesTab::Games;
             r.games.reset_page_and_selection();
             r.invalidate_games_caches();

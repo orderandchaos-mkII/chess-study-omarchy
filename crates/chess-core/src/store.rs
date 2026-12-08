@@ -594,6 +594,8 @@ pub struct GameSummary {
     pub result: String,
     pub eco: String,
     #[serde(default)]
+    pub opening: String,
+    #[serde(default)]
     pub plies: u64,
     #[serde(default)]
     pub time_category: String,
@@ -899,6 +901,7 @@ pub fn search(
                         date: row.get(5)?,
                         result: row.get(6)?,
                         eco: row.get(7)?,
+                        opening: String::new(),
                         plies: 0,
                         reviewed: false,
                         time_category: String::new(),
@@ -921,7 +924,7 @@ pub fn search(
     };
     // Refresh even legacy cached pages from the small covering metadata index;
     // fall back to a live page query if a cached game ID was deleted/replaced.
-    let mut metadata=db.prepare("SELECT COALESCE(t.category,'unknown'),COALESCE(t.source,'unknown'),t.time_control,t.event_time_control,g.plies,EXISTS(SELECT 1 FROM game_analyses a WHERE a.game_id=g.id) FROM games g INDEXED BY game_summary LEFT JOIN game_time_controls t ON t.game_id=g.id WHERE g.id=?").map_err(err)?;
+    let mut metadata=db.prepare("SELECT COALESCE(t.category,'unknown'),COALESCE(t.source,'unknown'),t.time_control,t.event_time_control,g.plies,EXISTS(SELECT 1 FROM game_analyses a WHERE a.game_id=g.id),(SELECT cg.opening FROM chesscom_games cg WHERE cg.game_id=g.id LIMIT 1) FROM games g INDEXED BY game_summary LEFT JOIN game_time_controls t ON t.game_id=g.id WHERE g.id=?").map_err(err)?;
     loop {
         let mut missing = false;
         for game in &mut games {
@@ -934,11 +937,13 @@ pub fn search(
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get::<_, Option<String>>(6)?,
                     ))
                 })
                 .optional()
                 .map_err(err)?;
-            let Some((category, source, control, tournament, plies, reviewed)) = row else {
+            let Some((category, source, control, tournament, plies, reviewed, cg_opening)) = row
+            else {
                 missing = true;
                 break;
             };
@@ -948,6 +953,15 @@ pub fn search(
             game.event_time_control = tournament;
             game.plies = plies;
             game.reviewed = reviewed;
+            let raw_open = cg_opening.unwrap_or_default();
+            let trimmed = raw_open.trim();
+            game.opening = if !trimmed.is_empty() {
+                trimmed.to_string()
+            } else {
+                crate::openings::name_for_eco(&game.eco)
+                    .unwrap_or("")
+                    .to_string()
+            };
         }
         if missing && from_cache {
             from_cache = false;
@@ -2287,8 +2301,13 @@ mod delete_tests {
         // Hyphen-insensitive opening name match
         assert_eq!(run("caro-kann", Some(acct_id), None).len(), 1);
         assert_eq!(run("caro kann", Some(acct_id), None).len(), 1);
-        // ECO and event substring match
-        assert_eq!(run("c41", None, None).len(), 1);
+        // ECO and event substring match + opening name populated on GameSummary
+        let opera = run("c41", None, None);
+        assert_eq!(opera.len(), 1);
+        assert!(opera[0].opening.contains("Philidor"));
+        let caro = run("caro-kann", Some(acct_id), None);
+        assert_eq!(caro.len(), 1);
+        assert!(caro[0].opening.contains("Caro Kann"));
         assert_eq!(run("opera", None, None).len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);

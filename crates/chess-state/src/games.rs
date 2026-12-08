@@ -735,9 +735,18 @@ pub struct ChartSeriesPoint {
     pub detail: String,
 }
 
+/// Actionable `Games` filter produced by clicking a supported `Overview` breakdown row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BreakdownDrilldown {
+    TimeClass(String),
+    Side(String),
+    MoveRange { min: Option<i64>, max: Option<i64> },
+}
+
 /// One row in the `Games → Overview` secondary breakdown table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BreakdownRow {
+    pub key: String,
     pub label: String,
     pub games: u64,
     pub wins: u64,
@@ -749,6 +758,42 @@ pub struct BreakdownRow {
 impl BreakdownRow {
     pub fn score_pct(&self) -> f64 {
         score_percent(self.wins, self.draws, self.games)
+    }
+
+    pub fn drilldown(&self, kind: BreakdownKind) -> Option<BreakdownDrilldown> {
+        match kind {
+            BreakdownKind::TimeClass => {
+                let k = self.key.to_lowercase();
+                matches!(k.as_str(), "rapid" | "blitz" | "bullet" | "daily")
+                    .then_some(BreakdownDrilldown::TimeClass(k))
+            }
+            BreakdownKind::Color => {
+                let k = self.key.to_lowercase();
+                matches!(k.as_str(), "white" | "black").then_some(BreakdownDrilldown::Side(k))
+            }
+            BreakdownKind::Length => match self.key.as_str() {
+                "1–20 moves" => Some(BreakdownDrilldown::MoveRange {
+                    min: Some(1),
+                    max: Some(20),
+                }),
+                "21–40 moves" => Some(BreakdownDrilldown::MoveRange {
+                    min: Some(21),
+                    max: Some(40),
+                }),
+                "41–60 moves" => Some(BreakdownDrilldown::MoveRange {
+                    min: Some(41),
+                    max: Some(60),
+                }),
+                "61+ moves" => Some(BreakdownDrilldown::MoveRange {
+                    min: Some(61),
+                    max: None,
+                }),
+                _ => None,
+            },
+            BreakdownKind::Termination
+            | BreakdownKind::Weekday
+            | BreakdownKind::OpponentStrength => None,
+        }
     }
 }
 
@@ -928,6 +973,7 @@ pub fn parse_overview_stats(
             rows.push((
                 raw_key.clone(),
                 BreakdownRow {
+                    key: raw_key.clone(),
                     label,
                     games: g.games,
                     wins: g.wins,
@@ -1628,5 +1674,46 @@ mod tests {
         let cards = parse_scout_takeaways(&report);
         assert_eq!(cards.len(), 4);
         assert_eq!(cards[0].tone, TakeawayTone::Strength);
+    }
+
+    #[test]
+    fn breakdown_row_drilldown_maps_supported_kinds() {
+        let mk = |key: &str| BreakdownRow {
+            key: key.into(),
+            label: key.into(),
+            games: 5,
+            wins: 3,
+            draws: 1,
+            losses: 1,
+            accuracy: None,
+        };
+        assert_eq!(
+            mk("rapid").drilldown(BreakdownKind::TimeClass),
+            Some(BreakdownDrilldown::TimeClass("rapid".into()))
+        );
+        assert_eq!(
+            mk("black").drilldown(BreakdownKind::Color),
+            Some(BreakdownDrilldown::Side("black".into()))
+        );
+        assert_eq!(
+            mk("21–40 moves").drilldown(BreakdownKind::Length),
+            Some(BreakdownDrilldown::MoveRange {
+                min: Some(21),
+                max: Some(40)
+            })
+        );
+        assert_eq!(
+            mk("61+ moves").drilldown(BreakdownKind::Length),
+            Some(BreakdownDrilldown::MoveRange {
+                min: Some(61),
+                max: None
+            })
+        );
+        assert_eq!(mk("checkmate").drilldown(BreakdownKind::Termination), None);
+        assert_eq!(mk("1").drilldown(BreakdownKind::Weekday), None);
+        assert_eq!(
+            mk("Within 50").drilldown(BreakdownKind::OpponentStrength),
+            None
+        );
     }
 }

@@ -263,7 +263,7 @@ impl MovesWidget {
                 .css_classes(["heading"])
                 .build();
             let hint = gtk::Label::builder()
-                .label("Drag or click pieces on the board, drop a .pgn file here, set a FEN, or open a game from Explorer.")
+                .label("Drag or click pieces on the board, drop a .pgn file here, set a FEN, or open a game from Games or Explorer.")
                 .wrap(true)
                 .justify(gtk::Justification::Center)
                 .css_classes(["dim-label", "caption"])

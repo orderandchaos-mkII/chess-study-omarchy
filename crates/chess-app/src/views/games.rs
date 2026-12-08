@@ -7,8 +7,8 @@ use crate::widgets::charts::{TrendChartWidget, wdl_bar_widget};
 use adw::prelude::*;
 use chess_core::{insights::Opening as InsightOpening, store::GameSummary};
 use chess_state::games::{
-    BreakdownKind, ChesscomAccount, DateRangePreset, FilterChipKey, GamesState, GamesTab,
-    MAX_BATCH_SELECT, OpeningSort, OverviewChartMode, TakeawayTone, format_unix_date,
+    BreakdownDrilldown, BreakdownKind, ChesscomAccount, DateRangePreset, FilterChipKey, GamesState,
+    GamesTab, MAX_BATCH_SELECT, OpeningSort, OverviewChartMode, TakeawayTone, format_unix_date,
     parse_opening_rows, parse_overview_stats, parse_scout_moments, parse_scout_takeaways,
     score_percent, title_case,
 };
@@ -78,6 +78,10 @@ pub enum GamesAction {
     },
     SetChartMode(OverviewChartMode),
     SetBreakdown(BreakdownKind),
+    FilterByBreakdown {
+        drilldown: BreakdownDrilldown,
+        label: String,
+    },
     SetOpeningsByFamily(bool),
     SetOpeningsMinGames(u64),
     SetOpeningsSort(OpeningSort),
@@ -193,6 +197,11 @@ pub struct GamesView {
     clear_sel_btn: gtk::Button,
     prev_btn: gtk::Button,
     next_btn: gtk::Button,
+    games_hdr_speed: gtk::Label,
+    games_hdr_moves: gtk::Label,
+    games_hdr_eco: gtk::Label,
+    games_row_secondary: RefCell<Vec<gtk::Label>>,
+    is_narrow: Cell<bool>,
     games_rows_box: gtk::Box,
     games_scroller: gtk::ScrolledWindow,
 
@@ -713,11 +722,14 @@ impl GamesView {
             .margin_end(18)
             .margin_top(2)
             .build();
+        let games_hdr_speed = col_header("SPEED", false, 0.0, 74);
+        let games_hdr_moves = col_header("MOVES", false, 1.0, 48);
+        let games_hdr_eco = col_header("ECO", false, 0.5, 42);
         hdr.append(&col_header("PLAYERS", true, 0.0, 0));
-        hdr.append(&col_header("SPEED", false, 0.0, 74));
+        hdr.append(&games_hdr_speed);
         hdr.append(&col_header("RESULT", false, 0.5, 58));
-        hdr.append(&col_header("MOVES", false, 1.0, 48));
-        hdr.append(&col_header("ECO", false, 0.5, 42));
+        hdr.append(&games_hdr_moves);
+        hdr.append(&games_hdr_eco);
         hdr.append(&col_header("DATE", false, 1.0, 84));
         hdr.append(&gtk::Box::builder().width_request(34).build());
         games_page.append(&hdr);
@@ -1281,6 +1293,11 @@ impl GamesView {
             clear_sel_btn,
             prev_btn,
             next_btn,
+            games_hdr_speed,
+            games_hdr_moves,
+            games_hdr_eco,
+            games_row_secondary: RefCell::new(Vec::new()),
+            is_narrow: Cell::new(false),
             games_rows_box,
             games_scroller,
             overview_date_bar,
@@ -1340,6 +1357,14 @@ impl GamesView {
     }
 
     pub fn set_narrow(&self, narrow: bool) {
+        self.is_narrow.set(narrow);
+        let show_secondary = !narrow;
+        self.games_hdr_speed.set_visible(show_secondary);
+        self.games_hdr_moves.set_visible(show_secondary);
+        self.games_hdr_eco.set_visible(show_secondary);
+        for lbl in self.games_row_secondary.borrow().iter() {
+            lbl.set_visible(show_secondary);
+        }
         if narrow {
             self.root.set_margin_start(10);
             self.root.set_margin_end(10);
@@ -1616,6 +1641,7 @@ impl GamesView {
 
     fn render_games_list(&self, st: &GamesState, has_engine: bool, job_busy: bool) {
         clear_box(&self.games_rows_box);
+        self.games_row_secondary.borrow_mut().clear();
 
         let sel_count = st.selected_ids.len();
         self.batch_btn.set_visible(sel_count > 0);
@@ -1790,10 +1816,18 @@ impl GamesView {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
         title_col.append(&players_lbl);
-        if !g.event.is_empty() && g.event != "?" && g.event != "Live Chess" {
+        let has_event = !g.event.is_empty() && g.event != "?" && g.event != "Live Chess";
+        let has_opening = !g.opening.is_empty();
+        let subtitle = match (has_opening, has_event) {
+            (true, true) => Some(format!("{} · {}", g.opening, g.event)),
+            (true, false) => Some(g.opening.clone()),
+            (false, true) => Some(g.event.clone()),
+            (false, false) => None,
+        };
+        if let Some(sub) = subtitle {
             title_col.append(
                 &gtk::Label::builder()
-                    .label(&g.event)
+                    .label(sub)
                     .xalign(0.0)
                     .ellipsize(gtk::pango::EllipsizeMode::End)
                     .css_classes(["caption", "dim-label"])
@@ -1802,20 +1836,21 @@ impl GamesView {
         }
         open_inner.append(&title_col);
 
+        let show_secondary = !self.is_narrow.get();
         let speed_txt = if g.time_category == "unknown" || g.time_category.is_empty() {
             "—".into()
         } else {
             title_case(&g.time_category)
         };
-        open_inner.append(
-            &gtk::Label::builder()
-                .label(speed_txt)
-                .xalign(0.0)
-                .width_request(74)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .css_classes(["caption", "dim-label"])
-                .build(),
-        );
+        let speed_lbl = gtk::Label::builder()
+            .label(speed_txt)
+            .xalign(0.0)
+            .width_request(74)
+            .visible(show_secondary)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["caption", "dim-label"])
+            .build();
+        open_inner.append(&speed_lbl);
 
         let res_pretty = match g.result.as_str() {
             "1/2-1/2" => "½-½",
@@ -1832,27 +1867,36 @@ impl GamesView {
         );
 
         let moves_n = g.plies.div_ceil(2);
-        open_inner.append(
-            &gtk::Label::builder()
-                .label(format!("{moves_n}"))
-                .xalign(1.0)
-                .width_request(48)
-                .css_classes(["caption", "dim-label", "tabular-nums"])
-                .build(),
-        );
+        let moves_lbl = gtk::Label::builder()
+            .label(format!("{moves_n}"))
+            .xalign(1.0)
+            .width_request(48)
+            .visible(show_secondary)
+            .css_classes(["caption", "dim-label", "tabular-nums"])
+            .build();
+        open_inner.append(&moves_lbl);
 
-        open_inner.append(
-            &gtk::Label::builder()
-                .label(if g.eco.is_empty() {
-                    "—"
-                } else {
-                    g.eco.as_str()
-                })
-                .xalign(0.5)
-                .width_request(42)
-                .css_classes(["caption", "dim-label", "tabular-nums"])
-                .build(),
-        );
+        let eco_lbl = gtk::Label::builder()
+            .label(if g.eco.is_empty() {
+                "—"
+            } else {
+                g.eco.as_str()
+            })
+            .xalign(0.5)
+            .width_request(42)
+            .visible(show_secondary)
+            .css_classes(["caption", "dim-label", "tabular-nums"])
+            .build();
+        if !g.opening.is_empty() {
+            eco_lbl.set_tooltip_text(Some(&g.opening));
+        }
+        open_inner.append(&eco_lbl);
+        {
+            let mut sec = self.games_row_secondary.borrow_mut();
+            sec.push(speed_lbl);
+            sec.push(moves_lbl);
+            sec.push(eco_lbl);
+        }
 
         let clean_date = g.date.replace(".??", "").replace('.', "-");
         open_inner.append(
@@ -2151,7 +2195,16 @@ impl GamesView {
             );
             return;
         }
-        let hdr = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        let clickable = matches!(
+            st.breakdown,
+            BreakdownKind::TimeClass | BreakdownKind::Color | BreakdownKind::Length
+        );
+        let hdr = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(10)
+            .margin_start(if clickable { 8 } else { 0 })
+            .margin_end(if clickable { 8 } else { 0 })
+            .build();
         hdr.append(&col_header("GROUP", true, 0.0, 0));
         hdr.append(&col_header("GAMES", false, 1.0, 56));
         hdr.append(&col_header("W / D / L", false, 0.5, 118));
@@ -2162,11 +2215,12 @@ impl GamesView {
             .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
 
         for r in rows {
+            let drilldown = r.drilldown(st.breakdown);
             let line = gtk::Box::builder()
                 .orientation(gtk::Orientation::Horizontal)
                 .spacing(10)
-                .margin_top(2)
-                .margin_bottom(2)
+                .margin_top(if drilldown.is_some() { 0 } else { 2 })
+                .margin_bottom(if drilldown.is_some() { 0 } else { 2 })
                 .build();
             line.append(
                 &gtk::Label::builder()
@@ -2210,7 +2264,25 @@ impl GamesView {
                     .css_classes(["caption", "dim-label", "tabular-nums"])
                     .build(),
             );
-            self.overview_breakdown_box.append(&line);
+            if let Some(drill) = drilldown {
+                let btn = gtk::Button::builder()
+                    .child(&line)
+                    .can_focus(false)
+                    .tooltip_text(format!("Click to view your {} games", r.label))
+                    .css_classes(["flat", "chess-row-btn"])
+                    .build();
+                let label = r.label.clone();
+                let cb = Rc::clone(&self.on_action);
+                btn.connect_clicked(move |_| {
+                    cb(GamesAction::FilterByBreakdown {
+                        drilldown: drill.clone(),
+                        label: label.clone(),
+                    });
+                });
+                self.overview_breakdown_box.append(&btn);
+            } else {
+                self.overview_breakdown_box.append(&line);
+            }
         }
     }
 
