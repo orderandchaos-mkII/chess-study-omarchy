@@ -268,8 +268,8 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
             &[
                 ("Ctrl+K", "Open Command Palette"),
                 (
-                    "Ctrl+1 .. Ctrl+4",
-                    "Switch hub (Study, Games, Train, Repertoire)",
+                    "Ctrl+1 .. Ctrl+5",
+                    "Switch hub (Study, Studies, Games, Train, Repertoire)",
                 ),
                 ("Ctrl+,", "Open Preferences"),
                 ("?", "Show Keyboard Shortcuts"),
@@ -305,7 +305,7 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
                     "Right-click move",
                     "Promote variation, make mainline, delete, copy FEN",
                 ),
-                ("/", "Focus search box in Games hub"),
+                ("/", "Focus search box in Studies or Games"),
             ],
         ),
     ];

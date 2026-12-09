@@ -2,7 +2,7 @@
 //! with isolated monotonic generation IDs so async completions never collide.
 
 use crate::{
-    BackLink, EngineWorkerState, ExplorerScope, GenCounter, StudyTab,
+    BackLink, EngineWorkerState, ExplorerScope, ExplorerSource, GenCounter, StudyTab,
     board::{BoardInteraction, Orientation, PieceColor},
     eval::{EvalScore, ReviewSummary, summarize_review},
     moves::{MoveRow, build_move_rows},
@@ -10,6 +10,7 @@ use crate::{
 use chess_core::{
     chess::{self, BoardState, Game},
     engine::EngineResult,
+    lichess::MasterExplorerResult,
     openings::{self, OpeningRef},
     store::SearchResult,
 };
@@ -36,10 +37,20 @@ pub struct ChapterSource {
     pub side: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StudySource {
+    pub id: i64,
+    pub title: String,
+    pub source_game_id: Option<i64>,
+    pub is_draft: bool,
+}
+
 pub struct StudyState {
     pub game: Game,
     pub game_id: Option<i64>,
     pub chapter_source: Option<ChapterSource>,
+    pub study_source: Option<StudySource>,
+    pub linked_study: Option<(i64, String)>,
     pub collection: Option<String>,
     pub current_node: usize,
     pub board_state: BoardState,
@@ -59,10 +70,12 @@ pub struct StudyState {
     pub rail_eval: Option<EvalScore>,
     pub play_vs_engine: Option<PlayVsEngine>,
 
+    pub explorer_source: ExplorerSource,
     pub explorer_db: Option<String>,
     pub explorer_scope: ExplorerScope,
     pub explorer_variations: bool,
     pub explorer_result: Option<SearchResult>,
+    pub master_explorer_result: Option<MasterExplorerResult>,
     pub explorer_error: Option<String>,
 
     pub review_json: Option<Json>,
@@ -83,6 +96,8 @@ impl Default for StudyState {
             game,
             game_id: None,
             chapter_source: None,
+            study_source: None,
+            linked_study: None,
             collection: None,
             current_node: 0,
             board_state,
@@ -103,10 +118,12 @@ impl Default for StudyState {
             engine_result: None,
             rail_eval: None,
             play_vs_engine: None,
+            explorer_source: ExplorerSource::Local,
             explorer_db: None,
             explorer_scope: ExplorerScope::Position,
             explorer_variations: false,
             explorer_result: None,
+            master_explorer_result: None,
             explorer_error: None,
             review_json: None,
             review_summary: None,
@@ -292,8 +309,16 @@ impl StudyState {
     }
 
     /// Moves the nearest enclosing variation branch of `node_id` up one priority slot.
+    /// Returns `true` when an opened saved game's played mainline should be
+    /// protected from destructive structural edits (deleting mainline moves,
+    /// promoting a sideline into slot 0, or replacing the mainline).
+    pub fn is_mainline_locked(&self) -> bool {
+        self.game_id.is_some()
+    }
+
     pub fn promote_variation(&mut self, node_id: usize) -> bool {
         let len = self.game.nodes.len();
+        let locked = self.is_mainline_locked();
         let mut cur = node_id;
         let mut steps = 0usize;
         while cur > 0 && cur < len && steps < len {
@@ -304,11 +329,16 @@ impl StudyState {
             if parent >= len {
                 break;
             }
+            let min_pos = if locked && self.game.nodes[parent].mainline {
+                2
+            } else {
+                1
+            };
             if let Some(pos) = self.game.nodes[parent]
                 .children
                 .iter()
                 .position(|&c| c == cur)
-                && pos > 0
+                && pos >= min_pos
             {
                 self.game.nodes[parent].children.swap(pos, pos - 1);
                 self.recompute_mainline_flags();
@@ -321,6 +351,9 @@ impl StudyState {
 
     /// Promotes every ancestor branch of `node_id` so the line becomes the game's mainline.
     pub fn make_mainline(&mut self, node_id: usize) -> bool {
+        if self.is_mainline_locked() {
+            return false;
+        }
         let len = self.game.nodes.len();
         let mut cur = node_id;
         let mut steps = 0usize;
@@ -357,6 +390,9 @@ impl StudyState {
     pub fn delete_from_node(&mut self, node_id: usize) -> bool {
         let len = self.game.nodes.len();
         if node_id == 0 || node_id >= len {
+            return false;
+        }
+        if self.is_mainline_locked() && self.game.nodes[node_id].mainline {
             return false;
         }
         let Some(parent) = self.game.nodes[node_id].parent else {
@@ -735,10 +771,100 @@ impl StudyState {
         Ok(first_added)
     }
 
+    /// Resolves already-present node IDs along `pv` starting from `pre_node` without
+    /// mutating the game tree.
+    pub fn existing_pv_nodes(
+        &self,
+        pre_node: usize,
+        pv: &[String],
+        max_plies: usize,
+    ) -> Vec<usize> {
+        let mut cursor = pre_node;
+        let mut ids = Vec::new();
+        for uci in pv.iter().take(max_plies) {
+            let Some(node) = self.game.nodes.get(cursor) else {
+                break;
+            };
+            let Some(&next) = node.children.iter().find(|&&cid| {
+                self.game
+                    .nodes
+                    .get(cid)
+                    .is_some_and(|child| child.uci.eq_ignore_ascii_case(uci))
+            }) else {
+                break;
+            };
+            ids.push(next);
+            cursor = next;
+        }
+        ids
+    }
+
+    /// Steps through a Review Key Moment on repeated clicks:
+    /// - When `start_in_pv` is `false` (clicking the main card): first click jumps to
+    ///   `moment_node`; subsequent clicks step through `pv[0]`, `pv[1]`, ... from
+    ///   `pv_root`, then wrap back to `moment_node`.
+    /// - When `start_in_pv` is `true` (clicking a continuation line directly): jumps
+    ///   straight into `pv[0]` (or `pv[1]` if `current_node == pv[0]`) and steps
+    ///   forward through the continuation on each click, wrapping back to `pv[0]`.
+    ///
+    /// Returns `true` if new variation nodes were added to `self.game`.
+    pub fn step_review_moment(
+        &mut self,
+        moment_node: usize,
+        pv_root: usize,
+        pv: &[String],
+        max_plies: usize,
+        start_in_pv: bool,
+    ) -> bool {
+        let before_len = self.game.nodes.len();
+        let existing = self.existing_pv_nodes(pv_root, pv, max_plies);
+        let cur_pv_idx = existing.iter().position(|&id| id == self.current_node);
+
+        if !start_in_pv && self.current_node != moment_node && cur_pv_idx.is_none() {
+            self.select_node(moment_node);
+            return false;
+        }
+
+        if pv.is_empty() {
+            self.select_node(moment_node);
+            return false;
+        }
+
+        let mut cursor = pv_root;
+        let mut pv_nodes = Vec::new();
+        for uci in pv.iter().take(max_plies) {
+            let Ok(next) = self.game.add_move(cursor, uci) else {
+                break;
+            };
+            pv_nodes.push(next);
+            cursor = next;
+        }
+        let added = self.game.nodes.len() > before_len;
+
+        let target = if pv_nodes.is_empty() {
+            moment_node
+        } else if let Some(idx) = pv_nodes.iter().position(|&id| id == self.current_node) {
+            if idx + 1 < pv_nodes.len() {
+                pv_nodes[idx + 1]
+            } else if start_in_pv {
+                pv_nodes[0]
+            } else {
+                moment_node
+            }
+        } else {
+            pv_nodes[0]
+        };
+
+        self.select_node(target);
+        added
+    }
+
     pub fn new_board(&mut self) {
         self.game = Game::new(chess::START_FEN).expect("valid start FEN");
         self.game_id = None;
         self.chapter_source = None;
+        self.study_source = None;
+        self.linked_study = None;
         self.collection = None;
         self.current_node = 0;
         self.review_json = None;
@@ -754,6 +880,8 @@ impl StudyState {
         self.game = game;
         self.game_id = None;
         self.chapter_source = None;
+        self.study_source = None;
+        self.linked_study = None;
         self.collection = None;
         self.current_node = 0;
         self.review_json = None;
@@ -783,6 +911,8 @@ impl StudyState {
         self.game = game;
         self.game_id = game_id;
         self.chapter_source = None;
+        self.study_source = None;
+        self.linked_study = None;
         self.collection = collection;
         self.current_node = clamped;
         self.personal_record = None;
@@ -792,6 +922,33 @@ impl StudyState {
         if self.review_summary.is_some() {
             self.active_tab = StudyTab::Review;
         }
+        self.refresh_board();
+    }
+
+    pub fn load_study(
+        &mut self,
+        source: StudySource,
+        game: Game,
+        target_node: usize,
+        saved_review: Option<Json>,
+        back_link: Option<BackLink>,
+    ) {
+        self.review_summary = saved_review
+            .as_ref()
+            .map(|rev| summarize_review(&game, rev));
+        self.review_json = saved_review;
+        let clamped = target_node.min(game.nodes.len().saturating_sub(1));
+        self.game = game;
+        self.game_id = None;
+        self.chapter_source = None;
+        self.study_source = Some(source);
+        self.linked_study = None;
+        self.collection = None;
+        self.current_node = clamped;
+        self.personal_record = None;
+        self.explorer_error = None;
+        self.play_vs_engine = None;
+        self.back_link = back_link;
         self.refresh_board();
     }
 
@@ -836,6 +993,27 @@ impl StudyState {
             }
             Err(err) => {
                 self.explorer_result = None;
+                self.explorer_error = Some(err);
+            }
+        }
+        true
+    }
+
+    pub fn apply_master_explorer_result(
+        &mut self,
+        generation: u64,
+        result: Result<MasterExplorerResult, String>,
+    ) -> bool {
+        if !self.explorer_gen.is_current(generation) {
+            return false;
+        }
+        match result {
+            Ok(data) => {
+                self.master_explorer_result = Some(data);
+                self.explorer_error = None;
+            }
+            Err(err) => {
+                self.master_explorer_result = None;
                 self.explorer_error = Some(err);
             }
         }
@@ -902,6 +1080,78 @@ mod tests {
         assert_eq!(st.current_node, 0);
         assert!(st.step_last());
         assert_eq!(st.current_node, e5);
+    }
+
+    #[test]
+    fn step_review_moment_advances_through_best_pv_and_wraps() {
+        let mut st = StudyState::default();
+        let e4 = st.play_uci("e2e4").unwrap();
+        let e5 = st.play_uci("e7e5").unwrap();
+        let a3 = st.play_uci("a2a3").unwrap(); // blunder from e5
+        st.select_node(e4);
+
+        let pv = vec![
+            "g1f3".to_string(),
+            "b8c6".to_string(),
+            "f1b5".to_string(),
+        ];
+
+        // Click 1 on card: jumps to the blunder move without adding variation yet.
+        assert!(!st.step_review_moment(a3, e5, &pv, 6, false));
+        assert_eq!(st.current_node, a3);
+
+        // Click 2 on card: adds PV variation from e5 and shows pv[0] (Nf3).
+        assert!(st.step_review_moment(a3, e5, &pv, 6, false));
+        let nodes = st.existing_pv_nodes(e5, &pv, 6);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(st.current_node, nodes[0]);
+
+        // Click 3 & 4: steps through pv[1] (Nc6) and pv[2] (Bb5).
+        assert!(!st.step_review_moment(a3, e5, &pv, 6, false));
+        assert_eq!(st.current_node, nodes[1]);
+        assert!(!st.step_review_moment(a3, e5, &pv, 6, false));
+        assert_eq!(st.current_node, nodes[2]);
+
+        // Click 5: wraps cleanly back to the blunder (a3).
+        assert!(!st.step_review_moment(a3, e5, &pv, 6, false));
+        assert_eq!(st.current_node, a3);
+
+        // Direct click on PV line jumps straight to pv[0] and wraps to pv[0] at end.
+        assert!(!st.step_review_moment(a3, e5, &pv, 6, true));
+        assert_eq!(st.current_node, nodes[0]);
+    }
+
+    #[test]
+    fn opened_game_locks_mainline_while_allowing_variation_edits() {
+        let mut st = StudyState::default();
+        let e4 = st.play_uci("e2e4").unwrap();
+        let e5 = st.play_uci("e7e5").unwrap();
+        st.select_node(e4);
+        let c5 = st.play_uci("c7c5").unwrap();
+        st.select_node(e4);
+        let e6 = st.play_uci("e7e6").unwrap();
+
+        // Simulate an opened saved game.
+        st.game_id = Some(42);
+        assert!(st.is_mainline_locked());
+
+        // Mainline deletion and replacement are blocked.
+        assert!(!st.delete_from_node(e5));
+        assert!(!st.make_mainline(c5));
+        assert!(!st.promote_variation(c5)); // slot 1 cannot displace mainline slot 0
+        assert_eq!(st.game.nodes[e4].children, vec![e5, c5, e6]);
+
+        // Reordering among sidelines (slot 2 -> slot 1) and deleting sidelines still work.
+        assert!(st.promote_variation(e6));
+        assert_eq!(st.game.nodes[e4].children, vec![e5, e6, c5]);
+        assert!(st.delete_from_node(c5));
+        assert_eq!(st.game.nodes[e4].children, vec![e5, e6]);
+
+        // Blank board / scratch study has no mainline lock.
+        st.game_id = None;
+        assert!(!st.is_mainline_locked());
+        assert!(st.make_mainline(e6));
+        assert_eq!(st.game.nodes[e4].children[0], e6);
     }
 
     #[test]

@@ -189,7 +189,7 @@ pub fn write_transaction(conn: &mut Connection) -> Result<rusqlite::Transaction<
         .map_err(err)
 }
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 16;
+pub const CURRENT_SCHEMA_VERSION: u32 = 19;
 
 pub fn initialize(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -379,6 +379,77 @@ pub fn initialize(path: &Path) -> Result<()> {
                 .map_err(err)?;
             }
         }
+        if version < 17 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS studies (
+                   id INTEGER PRIMARY KEY,
+                   title TEXT NOT NULL,
+                   source_game_id INTEGER REFERENCES games(id) ON DELETE SET NULL,
+                   is_draft INTEGER NOT NULL DEFAULT 0,
+                   pgn TEXT NOT NULL,
+                   updated INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS studies_updated
+                   ON studies(updated DESC, id DESC);
+                 CREATE INDEX IF NOT EXISTS studies_source_game
+                   ON studies(source_game_id, updated DESC);",
+            )
+            .map_err(err)?;
+        }
+        if version < 18 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS lichess_broadcast_archives (
+                   url TEXT PRIMARY KEY,
+                   month TEXT NOT NULL,
+                   etag TEXT,
+                   last_modified TEXT,
+                   min_elo INTEGER NOT NULL,
+                   speeds TEXT NOT NULL DEFAULT '',
+                   complete INTEGER NOT NULL DEFAULT 0,
+                   imported INTEGER NOT NULL DEFAULT 0,
+                   synced_at INTEGER NOT NULL
+                 );",
+            )
+            .map_err(err)?;
+        }
+        if version < 19 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS lichess_puzzles (
+                   id TEXT PRIMARY KEY,
+                   fen TEXT NOT NULL,
+                   last_move TEXT NOT NULL,
+                   solution TEXT NOT NULL,
+                   rating INTEGER NOT NULL,
+                   popularity INTEGER NOT NULL DEFAULT 0,
+                   plays INTEGER NOT NULL DEFAULT 0,
+                   themes TEXT NOT NULL DEFAULT '',
+                   opening_tags TEXT NOT NULL DEFAULT '',
+                   game_url TEXT NOT NULL DEFAULT '',
+                   pgn TEXT NOT NULL DEFAULT '',
+                   daily_date TEXT
+                 );
+                 CREATE INDEX IF NOT EXISTS lichess_puzzles_rating
+                   ON lichess_puzzles(rating, popularity DESC);
+                 CREATE INDEX IF NOT EXISTS lichess_puzzles_daily
+                   ON lichess_puzzles(daily_date);
+                 CREATE TABLE IF NOT EXISTS lichess_puzzle_attempts (
+                   id INTEGER PRIMARY KEY,
+                   puzzle_id TEXT NOT NULL,
+                   rating INTEGER NOT NULL,
+                   solved INTEGER NOT NULL,
+                   rated INTEGER NOT NULL DEFAULT 1,
+                   rating_before INTEGER NOT NULL,
+                   rating_after INTEGER NOT NULL,
+                   themes TEXT NOT NULL DEFAULT '',
+                   attempted_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS lichess_puzzle_attempts_puzzle
+                   ON lichess_puzzle_attempts(puzzle_id, attempted_at DESC);
+                 CREATE INDEX IF NOT EXISTS lichess_puzzle_attempts_time
+                   ON lichess_puzzle_attempts(attempted_at DESC, id DESC);",
+            )
+            .map_err(err)?;
+        }
         tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
             .map_err(err)?;
         tx.commit().map_err(err)?;
@@ -466,6 +537,8 @@ pub struct Filters {
     pub event: Option<String>,
     pub result: Option<String>,
     pub time_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_categories: Vec<String>,
     pub min_elo: Option<i64>,
     pub max_elo: Option<i64>,
     pub min_plies: Option<i64>,
@@ -473,6 +546,35 @@ pub struct Filters {
     pub annotation: Option<String>,
     #[serde(default)]
     pub offset: i64,
+}
+
+impl Filters {
+    /// Returns validated, sorted, deduplicated time-control categories from
+    /// `time_category` and `time_categories`.
+    pub fn effective_time_categories(&self) -> Result<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |raw: &str| -> Result<()> {
+            let cat = raw.trim();
+            if cat.is_empty() {
+                return Ok(());
+            }
+            if !time_control::CATEGORIES.contains(&cat) {
+                return Err("Unknown time-control category".into());
+            }
+            if !out.iter().any(|c| c == cat) {
+                out.push(cat.to_string());
+            }
+            Ok(())
+        };
+        if let Some(cat) = self.time_category.as_deref() {
+            push(cat)?;
+        }
+        for cat in &self.time_categories {
+            push(cat)?;
+        }
+        out.sort();
+        Ok(out)
+    }
 }
 
 fn conditions(f: &Filters, need_position: bool) -> Result<(String, Vec<Value>)> {
@@ -553,10 +655,8 @@ fn conditions(f: &Filters, need_position: bool) -> Result<(String, Vec<Value>)> 
         clauses.push("instr(lower(g.annotations),?)>0".into());
         values.push(value.to_lowercase().into());
     }
-    if let Some(category) = f.time_category.as_ref().filter(|s| !s.is_empty()) {
-        if !time_control::CATEGORIES.contains(&category.as_str()) {
-            return Err("Unknown time-control category".into());
-        }
+    let categories = f.effective_time_categories()?;
+    if categories.len() == 1 {
         clauses.push(
             if need_position {
                 "EXISTS(SELECT 1 FROM game_time_controls t WHERE t.game_id=g.id AND t.category=?)"
@@ -565,7 +665,22 @@ fn conditions(f: &Filters, need_position: bool) -> Result<(String, Vec<Value>)> 
             }
             .into(),
         );
-        values.push(category.clone().into());
+        values.push(categories[0].clone().into());
+    } else if categories.len() > 1 {
+        let placeholders = vec!["?"; categories.len()].join(",");
+        if need_position {
+            clauses.push(format!(
+                "EXISTS(SELECT 1 FROM game_time_controls t WHERE t.game_id=g.id AND t.category IN ({placeholders}))"
+            ));
+        } else {
+            clauses.push(format!(
+                "g.id IN (SELECT game_id FROM game_time_controls WHERE collection=? AND category IN ({placeholders}))"
+            ));
+            values.push(Value::Text(f.collection.clone()));
+        }
+        for category in categories {
+            values.push(category.into());
+        }
     }
     for (field, op, value) in [
         ("white_elo", ">=", f.min_elo),
@@ -696,10 +811,9 @@ pub fn search(
     let positional = filters.fen.as_ref().is_some_and(|s| !s.is_empty());
     let (condition, values) = conditions(filters, positional)?;
     let cacheable = positional && values.len() == 2;
-    let time_filtered = filters
-        .time_category
-        .as_ref()
-        .is_some_and(|c| !c.is_empty());
+    let time_categories = filters.effective_time_categories()?;
+    let time_filtered = !time_categories.is_empty();
+    let single_time_category = (time_categories.len() == 1).then(|| time_categories[0].as_str());
     let collection_games = db
         .query_row(
             "SELECT game_count FROM databases WHERE name=?",
@@ -713,6 +827,13 @@ pub fn search(
         let mut normalized = filters.clone();
         normalized.offset = 0;
         normalized.games_only = false;
+        if time_categories.len() == 1 {
+            normalized.time_category = Some(time_categories[0].clone());
+            normalized.time_categories.clear();
+        } else {
+            normalized.time_category = None;
+            normalized.time_categories = time_categories.clone();
+        }
         if positional {
             normalized.fen = Some(
                 chess::position_key(filters.fen.as_deref().unwrap())?
@@ -753,7 +874,7 @@ pub fn search(
                 && (filters.offset.max(0) as u64 + 50).saturating_mul(collection_games) / c.total
                     < 5000
         });
-    let simple_time = time_filtered
+    let simple_time = single_time_category.is_some()
         && filters.chesscom_account.is_none()
         && [
             &filters.player,
@@ -789,7 +910,7 @@ pub fn search(
     let ordered_time = simple_time && (!positional || broad_position);
     let mut time_values = vec![
         Value::Text(filters.collection.clone()),
-        Value::Text(filters.time_category.clone().unwrap_or_default()),
+        Value::Text(single_time_category.unwrap_or_default().to_string()),
     ];
     let mut time_condition = "t.collection=?1 AND t.category=?2".to_string();
     let outcome = filters.result.as_ref().filter(|s| !s.is_empty());
@@ -833,7 +954,7 @@ pub fn search(
         && positional
         && (cached_outcomes.is_none() || (!filters.games_only && !moves_ready))
         && outcome.is_none()
-        && filters.time_category.as_deref() == Some("unknown")
+        && single_time_category == Some("unknown")
         && unfiltered.as_ref().is_some_and(|c| {
             c.outcomes.as_ref().is_some_and(|o| o.total() == c.total)
                 && (filters.games_only || c.continuations_ready)
@@ -1366,6 +1487,432 @@ pub fn import(
     import_impl(path, source, collection, cancel, &mut progress, false)
 }
 
+/// Streams PGN games from any reader into `collection`, applying a caller-supplied
+/// predicate/normalizer (`accept`) before insertion and stopping once `max_imported`
+/// new games have been stored.
+pub fn import_filtered_reader<R: std::io::Read>(
+    path: &Path,
+    source: R,
+    collection: &str,
+    max_imported: Option<usize>,
+    cancel: &AtomicBool,
+    mut accept: impl FnMut(&mut Game) -> bool,
+    mut progress: impl FnMut(&ImportProgress),
+) -> Result<ImportProgress> {
+    let start = Instant::now();
+    let mut db = open_with_timeout(path, Duration::from_secs(60))?;
+    let mut reader = Reader::new(source);
+    let mut state = ImportProgress::default();
+    let mut pending = Vec::new();
+    let mut since_commit = 0usize;
+    db.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-65536; BEGIN IMMEDIATE;")
+        .map_err(err)?;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            state.cancelled = true;
+            break;
+        }
+        if max_imported.is_some_and(|cap| state.imported as usize >= cap) {
+            break;
+        }
+        let reading = Instant::now();
+        let item = reader.read_game(&mut GameReader).map_err(err)?;
+        state.parse_seconds += reading.elapsed().as_secs_f64();
+        let Some(item) = item else {
+            break;
+        };
+        state.read += 1;
+        let storing = Instant::now();
+        match item {
+            Ok(mut game) => {
+                if accept(&mut game) {
+                    match insert_game_with_options(
+                        &mut db,
+                        collection,
+                        &game,
+                        false,
+                        true,
+                        &mut pending,
+                    ) {
+                        Ok(Some(nodes)) => {
+                            state.imported += 1;
+                            state.nodes += nodes as u64;
+                            since_commit += 1;
+                        }
+                        Ok(None) => state.duplicate += 1,
+                        Err(e) => {
+                            state.failed += 1;
+                            if state.errors.len() < 30 {
+                                state.errors.push(format!("Game {}: {e}", state.read));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                state.failed += 1;
+                if state.errors.len() < 30 {
+                    state.errors.push(format!("Game {}: {e}", state.read));
+                }
+            }
+        }
+        state.store_seconds += storing.elapsed().as_secs_f64();
+        if since_commit >= 250 || state.read % 1000 == 0 {
+            let indexing = Instant::now();
+            flush_occurrences(&db, &mut pending)?;
+            state.index_seconds += indexing.elapsed().as_secs_f64();
+            let committing = Instant::now();
+            db.execute_batch("COMMIT;").map_err(err)?;
+            state.commit_seconds += committing.elapsed().as_secs_f64();
+            state.elapsed_seconds = start.elapsed().as_secs_f64();
+            since_commit = 0;
+            progress(&state);
+            db.execute_batch("BEGIN IMMEDIATE;").map_err(err)?;
+        }
+    }
+    let indexing = Instant::now();
+    flush_occurrences(&db, &mut pending)?;
+    state.index_seconds += indexing.elapsed().as_secs_f64();
+    let committing = Instant::now();
+    db.execute_batch("COMMIT;").map_err(err)?;
+    db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+        .map_err(err)?;
+    state.commit_seconds += committing.elapsed().as_secs_f64();
+    state.elapsed_seconds = start.elapsed().as_secs_f64();
+    progress(&state);
+    Ok(state)
+}
+
+/// Atomically inserts a single game into `collection` (or returns the existing
+/// game ID if an identical game is already stored in that collection).
+pub fn import_single_game(path: &Path, collection: &str, game: &Game) -> Result<i64> {
+    let mut db = open_with_timeout(path, Duration::from_secs(15))?;
+    db.execute_batch("BEGIN IMMEDIATE;").map_err(err)?;
+    let source_record = game
+        .headers
+        .get("SourceRecord")
+        .and_then(|s| s.parse::<i64>().ok());
+    let existing = if let Some(sr) = source_record {
+        db.query_row(
+            "SELECT id FROM games WHERE collection=?1 AND source_record=?2 ORDER BY id LIMIT 1",
+            params![collection, sr],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(err)?
+    } else {
+        None
+    };
+    if let Some(id) = existing {
+        let _ = db.execute_batch("ROLLBACK;");
+        return Ok(id);
+    }
+    let res = insert_online_game(&mut db, collection, game);
+    match res {
+        Ok(id) => {
+            db.execute_batch("COMMIT;").map_err(err)?;
+            Ok(id)
+        }
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+/// Runs `PRAGMA optimize` and pre-populates the default `filtered_summaries` and
+/// top opening `explorer_summaries` cache entries for `collection` so switching to
+/// a newly imported library is instant.
+pub fn prewarm_collection(path: &Path, collection: &str, cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if let Ok(db) = open_with_timeout(path, Duration::from_secs(15)) {
+        let _ = db.execute_batch("PRAGMA optimize;");
+    }
+    let cancel_arc = std::sync::Arc::new(AtomicBool::new(false));
+    let sync_cancel = || {
+        if cancel.load(Ordering::Relaxed) {
+            cancel_arc.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    };
+    if sync_cancel() {
+        return Ok(());
+    }
+    // 1. Warm default Games list view (populates filtered_summaries).
+    let _ = search(
+        path,
+        &Filters {
+            collection: collection.to_string(),
+            ..Default::default()
+        },
+        std::sync::Arc::clone(&cancel_arc),
+    );
+    if sync_cancel() {
+        return Ok(());
+    }
+    // 2. Warm starting position Explorer summary and top 1st- & 2nd-ply opening positions.
+    let start_res = search(
+        path,
+        &Filters {
+            collection: collection.to_string(),
+            fen: Some(chess::START_FEN.to_string()),
+            ..Default::default()
+        },
+        std::sync::Arc::clone(&cancel_arc),
+    );
+    let Ok(start_res) = start_res else {
+        return Ok(());
+    };
+    let mut ply1_fens = Vec::new();
+    for cont in start_res.continuations.iter().take(6) {
+        if sync_cancel() {
+            return Ok(());
+        }
+        if let Ok(board) = chess::play(chess::START_FEN, &cont.uci) {
+            let fen = board.fen;
+            let res1 = search(
+                path,
+                &Filters {
+                    collection: collection.to_string(),
+                    fen: Some(fen.clone()),
+                    ..Default::default()
+                },
+                std::sync::Arc::clone(&cancel_arc),
+            );
+            if let Ok(r1) = res1 {
+                ply1_fens.push((fen, r1));
+            }
+        }
+    }
+    for (fen1, r1) in ply1_fens.into_iter().take(3) {
+        for cont2 in r1.continuations.iter().take(4) {
+            if sync_cancel() {
+                return Ok(());
+            }
+            if let Ok(board) = chess::play(&fen1, &cont2.uci) {
+                let _ = search(
+                    path,
+                    &Filters {
+                        collection: collection.to_string(),
+                        fen: Some(board.fen),
+                        ..Default::default()
+                    },
+                    std::sync::Arc::clone(&cancel_arc),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Assigns deterministic `source_record` hashes to legacy rows in `collection`
+/// that have `source_record IS NULL`, removing exact mirror duplicates while
+/// preserving rows that already have reviews.
+pub fn backfill_source_records(
+    path: &Path,
+    collection: &str,
+    mut compute: impl FnMut(&Game) -> i64,
+    cancel: &AtomicBool,
+) -> Result<usize> {
+    let mut db = open_with_timeout(path, Duration::from_secs(30))?;
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = db
+            .prepare(
+                "SELECT id, pgn FROM games WHERE collection=?1 AND source_record IS NULL ORDER BY id",
+            )
+            .map_err(err)?;
+        let iter = stmt
+            .query_map([collection], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .map_err(err)?;
+        iter.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(err)?
+    };
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut existing: std::collections::HashSet<i64> = {
+        let mut stmt = db
+            .prepare("SELECT source_record FROM games WHERE collection=?1 AND source_record IS NOT NULL")
+            .map_err(err)?;
+        let iter = stmt
+            .query_map([collection], |r| r.get::<_, i64>(0))
+            .map_err(err)?;
+        iter.filter_map(|r| r.ok()).collect()
+    };
+    let tx = write_transaction(&mut db)?;
+    let mut updated = 0usize;
+    let mut dup_ids = Vec::new();
+    for (id, pgn) in rows {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(mut games) = chess::parse_games(pgn.as_bytes()) else {
+            continue;
+        };
+        let Some(game) = games.drain(..).next() else {
+            continue;
+        };
+        let sr = compute(&game);
+        if existing.insert(sr) {
+            tx.execute("UPDATE games SET source_record=?1 WHERE id=?2", params![sr, id])
+                .map_err(err)?;
+            updated += 1;
+        } else {
+            // Only remove duplicate mirror if it has no saved review.
+            let has_review: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM game_analyses WHERE game_id=?1)",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(false);
+            if !has_review {
+                dup_ids.push(id);
+            }
+        }
+    }
+    for id in dup_ids {
+        let _ = tx.execute("DELETE FROM games WHERE id=?1", [id]);
+    }
+    tx.commit().map_err(err)?;
+    Ok(updated)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LichessBroadcastArchive {
+    pub url: String,
+    pub month: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub min_elo: i64,
+    pub speeds: String,
+    pub complete: bool,
+    pub imported: u64,
+    pub synced_at: i64,
+}
+
+pub fn lichess_broadcast_archive(
+    path: &Path,
+    url: &str,
+) -> Result<Option<LichessBroadcastArchive>> {
+    let db = pooled(path)?;
+    db.query_row(
+        "SELECT url,month,etag,last_modified,min_elo,speeds,complete,imported,synced_at
+         FROM lichess_broadcast_archives WHERE url=?1",
+        [url],
+        |r| {
+            Ok(LichessBroadcastArchive {
+                url: r.get(0)?,
+                month: r.get(1)?,
+                etag: r.get(2)?,
+                last_modified: r.get(3)?,
+                min_elo: r.get(4)?,
+                speeds: r.get(5)?,
+                complete: r.get::<_, i64>(6)? != 0,
+                imported: r.get::<_, i64>(7)?.max(0) as u64,
+                synced_at: r.get(8)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(err)
+}
+
+pub fn save_lichess_broadcast_archive(
+    path: &Path,
+    rec: &LichessBroadcastArchive,
+) -> Result<()> {
+    let mut db = open_with_timeout(path, Duration::from_secs(15))?;
+    let tx = write_transaction(&mut db)?;
+    tx.execute(
+        "INSERT INTO lichess_broadcast_archives(url,month,etag,last_modified,min_elo,speeds,complete,imported,synced_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+         ON CONFLICT(url) DO UPDATE SET
+           month=excluded.month,
+           etag=COALESCE(excluded.etag, lichess_broadcast_archives.etag),
+           last_modified=COALESCE(excluded.last_modified, lichess_broadcast_archives.last_modified),
+           min_elo=excluded.min_elo,
+           speeds=excluded.speeds,
+           complete=excluded.complete,
+           imported=excluded.imported,
+           synced_at=excluded.synced_at",
+        params![
+            rec.url,
+            rec.month,
+            rec.etag,
+            rec.last_modified,
+            rec.min_elo,
+            rec.speeds,
+            if rec.complete { 1i64 } else { 0i64 },
+            rec.imported as i64,
+            rec.synced_at,
+        ],
+    )
+    .map_err(err)?;
+    tx.commit().map_err(err)?;
+    Ok(())
+}
+
+/// Permanently removes all games belonging to `collection` (and their position/move
+/// index rows, summaries, and database entry) without touching any other collection,
+/// Studies, or Repertoire chapters. Returns the number of deleted games.
+pub fn clear_collection(path: &Path, collection: &str) -> Result<u64> {
+    let mut db = open_with_timeout(path, Duration::from_secs(60))?;
+    let tx = write_transaction(&mut db)?;
+    tx.execute(
+        "DELETE FROM explorer_summaries WHERE collection=?1",
+        [collection],
+    )
+    .map_err(err)?;
+    tx.execute(
+        "DELETE FROM filtered_summaries WHERE collection=?1",
+        [collection],
+    )
+    .map_err(err)?;
+    tx.execute(
+        "DELETE FROM occurrences WHERE game_id IN (SELECT id FROM games WHERE collection=?1)",
+        [collection],
+    )
+    .map_err(err)?;
+    tx.execute(
+        "DELETE FROM continuations WHERE game_id IN (SELECT id FROM games WHERE collection=?1)",
+        [collection],
+    )
+    .map_err(err)?;
+    tx.execute(
+        "DELETE FROM game_time_controls WHERE game_id IN (SELECT id FROM games WHERE collection=?1)",
+        [collection],
+    )
+    .map_err(err)?;
+    tx.execute(
+        "DELETE FROM game_analyses WHERE game_id IN (SELECT id FROM games WHERE collection=?1)",
+        [collection],
+    )
+    .map_err(err)?;
+    let deleted = tx
+        .execute("DELETE FROM games WHERE collection=?1", [collection])
+        .map_err(err)? as u64;
+    tx.execute("DELETE FROM databases WHERE name=?1", [collection])
+        .map_err(err)?;
+    tx.commit().map_err(err)?;
+    let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    Ok(deleted)
+}
+
+/// Clears tracked Lichess broadcast archive sync history so future pulls re-scan from scratch.
+pub fn clear_lichess_broadcast_archives(path: &Path) -> Result<()> {
+    let mut db = open_with_timeout(path, Duration::from_secs(15))?;
+    let tx = write_transaction(&mut db)?;
+    tx.execute("DELETE FROM lichess_broadcast_archives", [])
+        .map_err(err)?;
+    tx.commit().map_err(err)?;
+    Ok(())
+}
+
 pub fn repair_import(path: &Path, source: &Path, collection: &str) -> Result<ImportProgress> {
     import_impl(
         path,
@@ -1453,6 +2000,17 @@ fn insert_game(
     repair: bool,
     pending: &mut Vec<PendingOccurrence>,
 ) -> Result<Option<usize>> {
+    insert_game_with_options(db, collection, game, repair, false, pending)
+}
+
+fn insert_game_with_options(
+    db: &mut Connection,
+    collection: &str,
+    game: &Game,
+    repair: bool,
+    dedup_source_record: bool,
+    pending: &mut Vec<PendingOccurrence>,
+) -> Result<Option<usize>> {
     let pgn = game.to_pgn();
     let fingerprint = Sha256::digest(pgn.as_bytes()).to_vec();
     let h = |key: &str| game.headers.get(key).cloned().unwrap_or_default();
@@ -1465,6 +2023,18 @@ fn insert_game(
         .to_lowercase();
     let tx = db.savepoint().map_err(err)?;
     let source_record = h("SourceRecord").parse::<i64>().ok();
+    if !repair && dedup_source_record && let Some(source) = source_record {
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM games WHERE collection=?1 AND source_record=?2)",
+                params![collection, source],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        if exists {
+            return Ok(None);
+        }
+    }
     let mut tournament = game.headers.get("EventTimeControl").cloned();
     let replaced_id = if repair {
         tx.execute(
@@ -1705,7 +2275,11 @@ pub fn restore_tournament_clocks(path: &Path, collection: &str, metadata: &Path)
         }
     }
     // Unfiltered statistics remain valid and page metadata is refreshed on read.
-    tx.execute("DELETE FROM filtered_summaries WHERE collection=? AND instr(filter,'\"time_category\":\"')>0",[collection]).map_err(err)?;
+    tx.execute(
+        "DELETE FROM filtered_summaries WHERE collection=? AND (instr(filter,'\"time_category\":\"')>0 OR instr(filter,'\"time_categories\":[')>0)",
+        [collection],
+    )
+    .map_err(err)?;
     tx.commit().map_err(err)?;
     Ok(count)
 }
@@ -1849,6 +2423,167 @@ pub fn delete_chapter(path: &Path, id: i64) -> Result<bool> {
     let tx = write_transaction(&mut db)?;
     let changed = tx
         .execute("DELETE FROM chapters WHERE id=?", [id])
+        .map_err(err)?;
+    tx.commit().map_err(err)?;
+    Ok(changed > 0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedStudy {
+    pub id: i64,
+    pub title: String,
+    pub source_game_id: Option<i64>,
+    pub is_draft: bool,
+    pub pgn: String,
+    pub updated: i64,
+}
+
+pub fn studies(path: &Path) -> Result<Vec<SavedStudy>> {
+    let db = pooled(path)?;
+    let mut s = db
+        .prepare(
+            "SELECT id,title,source_game_id,is_draft,pgn,updated
+             FROM studies ORDER BY updated DESC, id DESC",
+        )
+        .map_err(err)?;
+    let rows = s
+        .query_map([], |r| {
+            Ok(SavedStudy {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                source_game_id: r.get(2)?,
+                is_draft: r.get::<_, i64>(3)? != 0,
+                pgn: r.get(4)?,
+                updated: r.get(5)?,
+            })
+        })
+        .map_err(err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(err)?;
+    Ok(rows)
+}
+
+pub fn load_study(path: &Path, id: i64) -> Result<SavedStudy> {
+    let db = pooled(path)?;
+    db.query_row(
+        "SELECT id,title,source_game_id,is_draft,pgn,updated FROM studies WHERE id=?",
+        [id],
+        |r| {
+            Ok(SavedStudy {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                source_game_id: r.get(2)?,
+                is_draft: r.get::<_, i64>(3)? != 0,
+                pgn: r.get(4)?,
+                updated: r.get(5)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(err)?
+    .ok_or_else(|| "Study not found".into())
+}
+
+pub fn study_for_game(path: &Path, game_id: i64) -> Result<Option<SavedStudy>> {
+    let db = pooled(path)?;
+    db.query_row(
+        "SELECT id,title,source_game_id,is_draft,pgn,updated
+         FROM studies WHERE source_game_id=? ORDER BY updated DESC, id DESC LIMIT 1",
+        [game_id],
+        |r| {
+            Ok(SavedStudy {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                source_game_id: r.get(2)?,
+                is_draft: r.get::<_, i64>(3)? != 0,
+                pgn: r.get(4)?,
+                updated: r.get(5)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(err)
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+pub fn save_study(
+    path: &Path,
+    id: Option<i64>,
+    title: &str,
+    source_game_id: Option<i64>,
+    is_draft: bool,
+    pgn: &str,
+) -> Result<i64> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() || clean_title.chars().count() > 200 {
+        return Err("A study needs a title between 1 and 200 characters".into());
+    }
+    if chess::parse_games(pgn.as_bytes())?.is_empty() {
+        return Err("Study PGN is empty".into());
+    }
+    let now = unix_now();
+    let draft_flag = i64::from(is_draft);
+    let mut db = pooled(path)?;
+    let tx = write_transaction(&mut db)?;
+    let saved_id = if let Some(id) = id {
+        let changed = tx
+            .execute(
+                "UPDATE studies SET title=?1,source_game_id=?2,is_draft=?3,pgn=?4,updated=?5 WHERE id=?6",
+                params![clean_title, source_game_id, draft_flag, pgn, now, id],
+            )
+            .map_err(err)?;
+        if changed == 0 {
+            return Err("Study does not exist".into());
+        }
+        id
+    } else {
+        tx.execute(
+            "INSERT INTO studies(title,source_game_id,is_draft,pgn,updated) VALUES(?1,?2,?3,?4,?5)",
+            params![clean_title, source_game_id, draft_flag, pgn, now],
+        )
+        .map_err(err)?;
+        tx.last_insert_rowid()
+    };
+    tx.commit().map_err(err)?;
+    Ok(saved_id)
+}
+
+pub fn rename_study(path: &Path, id: i64, title: &str, clear_draft: bool) -> Result<bool> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() || clean_title.chars().count() > 200 {
+        return Err("A study needs a title between 1 and 200 characters".into());
+    }
+    let now = unix_now();
+    let mut db = pooled(path)?;
+    let tx = write_transaction(&mut db)?;
+    let changed = if clear_draft {
+        tx.execute(
+            "UPDATE studies SET title=?1,is_draft=0,updated=?2 WHERE id=?3",
+            params![clean_title, now, id],
+        )
+        .map_err(err)?
+    } else {
+        tx.execute(
+            "UPDATE studies SET title=?1,updated=?2 WHERE id=?3",
+            params![clean_title, now, id],
+        )
+        .map_err(err)?
+    };
+    tx.commit().map_err(err)?;
+    Ok(changed > 0)
+}
+
+pub fn delete_study(path: &Path, id: i64) -> Result<bool> {
+    let mut db = pooled(path)?;
+    let tx = write_transaction(&mut db)?;
+    let changed = tx
+        .execute("DELETE FROM studies WHERE id=?", [id])
         .map_err(err)?;
     tx.commit().map_err(err)?;
     Ok(changed > 0)

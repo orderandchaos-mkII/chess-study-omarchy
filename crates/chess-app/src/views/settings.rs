@@ -499,6 +499,30 @@ pub fn show_preferences<F, G, H>(
     acct_group.add(&acct_row);
     data_page.add(&acct_group);
 
+    let lichess_group = adw::PreferencesGroup::builder()
+        .title("Lichess Masters Explorer")
+        .description("Works without a token by default. Add an optional free personal token only if Lichess asks to authenticate.")
+        .build();
+    let token_row = adw::PasswordEntryRow::builder()
+        .title("Personal API token (optional)")
+        .text(config.borrow().lichess_token.as_deref().unwrap_or(""))
+        .build();
+    {
+        let config = Rc::clone(&config);
+        let on_changed = Rc::clone(&on_changed);
+        token_row.connect_changed(move |row| {
+            let trimmed = row.text().trim().to_string();
+            config.borrow_mut().lichess_token = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+            on_changed();
+        });
+    }
+    lichess_group.add(&token_row);
+    data_page.add(&lichess_group);
+
     let collections = chess_core::store::collections(&paths.database).unwrap_or_default();
     let list_group = adw::PreferencesGroup::builder().title("Databases").build();
     if collections.is_empty() {

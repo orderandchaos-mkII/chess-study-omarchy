@@ -1091,9 +1091,9 @@ fn schema_eight_upgrade_preserves_existing_games_positions_and_search() {
     store::initialize(&f.0).unwrap();
     let db = store::open(&f.0).unwrap();
     assert_eq!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        16
+        store::CURRENT_SCHEMA_VERSION
     );
     assert_eq!(
         db.query_row("SELECT COUNT(*) FROM occurrences", [], |r| r
@@ -1225,4 +1225,69 @@ fn rate_limit_deadline_is_shared_by_profiles_and_invalid_headers_get_a_default_w
     );
     assert!(blocked.seen.is_empty());
     assert_eq!(stats(&f)["total"]["games"], 0);
+}
+
+#[test]
+fn multi_time_class_filters_statistics_insights_and_scouting() {
+    let f = Fixture::new();
+    f.account();
+    let db = store::open(&f.0).unwrap();
+    for (i, (tc, outcome, pgn)) in [
+        ("rapid", "win", "[White \"tester\"]\n[Black \"Opp1\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0\n"),
+        ("blitz", "loss", "[White \"tester\"]\n[Black \"Opp2\"]\n[Result \"0-1\"]\n\n1. e4 c5 2. Nf3 d6 0-1\n"),
+        ("bullet", "win", "[White \"tester\"]\n[Black \"Opp3\"]\n[Result \"1-0\"]\n\n1. d4 d5 2. c4 e6 1-0\n"),
+        ("daily", "draw", "[White \"tester\"]\n[Black \"Opp4\"]\n[Result \"1/2-1/2\"]\n\n1. c4 e5 2. Nc3 Nf6 1/2-1/2\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let stats = store::import_filtered_reader(
+            &f.0,
+            std::io::Cursor::new(pgn.as_bytes()),
+            "Chess.com · tester",
+            None,
+            &AtomicBool::new(false),
+            |_| true,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(stats.imported, 1);
+        let gid: i64 = db
+            .query_row("SELECT MAX(id) FROM games", [], |r| r.get(0))
+            .unwrap();
+        db.execute(
+            "INSERT INTO chesscom_games(account,url,game_id,ended,time_class,rated,side,opponent,rating,opponent_rating,outcome,termination,opening,raw) VALUES(7,?1,?2,?3,?4,1,'white',?5,1500,1500,?6,'resigned','Italian Game','{}')",
+            rusqlite::params![
+                format!("https://chess.com/game/{i}"),
+                gid,
+                1_704_067_200 + i as i64 * 100,
+                tc,
+                format!("Opp{}", i + 1),
+                outcome,
+            ],
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    let filter = StatsFilter {
+        account: 7,
+        time_classes: vec!["rapid".into(), "daily".into()],
+        ..Default::default()
+    };
+    let st = chesscom::statistics(&f.0, &filter).unwrap();
+    assert_eq!(st["total"]["games"], 2);
+    assert_eq!(st["total"]["wins"], 1);
+    assert_eq!(st["total"]["draws"], 1);
+
+    let ins = chess_core::insights::compute(&f.0, &filter, false).unwrap();
+    assert_eq!(ins.matching, 2);
+
+    let report = chess_core::scouting::create(&f.0, &filter).unwrap();
+    assert_eq!(report["summary"]["games"], 2);
+    let listed = chess_core::scouting::list(&f.0, 7, 0).unwrap();
+    assert_eq!(
+        listed["reports"][0]["time_classes"],
+        json!(["rapid", "daily"])
+    );
 }

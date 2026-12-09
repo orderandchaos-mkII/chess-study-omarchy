@@ -252,10 +252,13 @@ pub fn parse_accounts(rows: &[Json]) -> Vec<ChesscomAccount> {
         .collect()
 }
 
+/// Canonical display/selection order for time-control speed filters.
+pub const SPEED_ORDER: &[&str] = &["classical", "rapid", "blitz", "bullet", "daily"];
+
 /// Identifier for removable active filter chips rendered below the toolbar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilterChipKey {
-    Speed,
+    Speed(String),
     Side,
     Search,
     Result,
@@ -278,8 +281,9 @@ pub struct FilterChip {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GameFilterState {
     pub database: Option<String>,
-    /// One of `"rapid"`, `"blitz"`, `"bullet"`, `"classical"`, `"daily"`, `"unknown"`.
-    pub time_category: Option<String>,
+    /// Canonical subset of `"classical"`, `"rapid"`, `"blitz"`, `"bullet"`, `"daily"`.
+    /// Empty means all speeds.
+    pub time_categories: Vec<String>,
     /// One of `"white"`, `"black"`.
     pub side: Option<String>,
     pub search_query: String,
@@ -298,6 +302,73 @@ pub struct GameFilterState {
 }
 
 impl GameFilterState {
+    pub fn has_speed(&self, speed: &str) -> bool {
+        self.time_categories
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(speed))
+    }
+
+    pub fn toggle_speed(&mut self, speed: &str, active: bool) {
+        let key = speed.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        self.time_categories.retain(|s| s != &key);
+        if active {
+            self.time_categories.push(key);
+        }
+        self.normalize_speeds();
+    }
+
+    pub fn set_single_speed(&mut self, speed: Option<String>) {
+        self.time_categories.clear();
+        if let Some(s) = speed.map(|v| v.trim().to_ascii_lowercase())
+            && !s.is_empty()
+        {
+            self.time_categories.push(s);
+        }
+        self.normalize_speeds();
+    }
+
+    pub fn clear_speeds(&mut self) {
+        self.time_categories.clear();
+    }
+
+    fn normalize_speeds(&mut self) {
+        let mut seen = BTreeSet::new();
+        self.time_categories
+            .retain(|s| !s.is_empty() && seen.insert(s.clone()));
+        self.time_categories.sort_by_key(|s| {
+            SPEED_ORDER
+                .iter()
+                .position(|k| *k == s.as_str())
+                .unwrap_or(SPEED_ORDER.len())
+        });
+    }
+
+    pub fn speeds_button_label(&self) -> String {
+        match self.time_categories.as_slice() {
+            [] => "All speeds".into(),
+            [one] => title_case(one),
+            [a, b] => format!("{}, {}", title_case(a), title_case(b)),
+            many => format!("{} speeds", many.len()),
+        }
+    }
+
+    pub fn speeds_tooltip(&self) -> String {
+        if self.time_categories.is_empty() {
+            "Filter by time control (all speeds)".into()
+        } else {
+            let list = self
+                .time_categories
+                .iter()
+                .map(|s| title_case(s))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Time controls: {list}")
+        }
+    }
+
     pub fn advanced_count(&self) -> usize {
         let mut n = 0;
         if self.result.is_some() {
@@ -329,9 +400,9 @@ impl GameFilterState {
 
     pub fn active_chips(&self) -> Vec<FilterChip> {
         let mut chips = Vec::new();
-        if let Some(ref speed) = self.time_category {
+        for speed in &self.time_categories {
             chips.push(FilterChip {
-                key: FilterChipKey::Speed,
+                key: FilterChipKey::Speed(speed.clone()),
                 label: format!("Speed: {}", title_case(speed)),
             });
         }
@@ -442,7 +513,7 @@ impl GameFilterState {
 
     pub fn remove_chip(&mut self, key: FilterChipKey) {
         match key {
-            FilterChipKey::Speed => self.time_category = None,
+            FilterChipKey::Speed(speed) => self.time_categories.retain(|s| s != &speed),
             FilterChipKey::Side => self.side = None,
             FilterChipKey::Search => self.search_query.clear(),
             FilterChipKey::Result => self.result = None,
@@ -484,7 +555,7 @@ impl GameFilterState {
     }
 
     pub fn clear_all(&mut self) {
-        self.time_category = None;
+        self.time_categories.clear();
         self.side = None;
         self.search_query.clear();
         self.clear_advanced();
@@ -502,11 +573,25 @@ impl GameFilterState {
         } else {
             (None, None)
         };
-        let store_speed = self.time_category.as_deref().and_then(|s| match s {
-            "classical" | "rapid" | "blitz" | "bullet" | "unknown" => Some(s.to_string()),
-            "daily" => Some("classical".to_string()),
-            _ => None,
-        });
+        let mut store_speeds: Vec<String> = Vec::new();
+        for s in &self.time_categories {
+            let mapped = match s.as_str() {
+                "classical" | "rapid" | "blitz" | "bullet" | "unknown" => Some(s.as_str()),
+                "daily" => Some("classical"),
+                _ => None,
+            };
+            if let Some(cat) = mapped
+                && !store_speeds.iter().any(|existing| existing == cat)
+            {
+                store_speeds.push(cat.to_string());
+            }
+        }
+        store_speeds.sort();
+        let (store_speed, store_speed_list) = match store_speeds.len() {
+            0 => (None, Vec::new()),
+            1 => (Some(store_speeds.remove(0)), Vec::new()),
+            _ => (None, store_speeds),
+        };
         let non_empty = |s: &str| {
             let t = s.trim();
             (!t.is_empty()).then(|| t.to_string())
@@ -535,6 +620,7 @@ impl GameFilterState {
             event: non_empty(&self.event),
             result: self.result.clone(),
             time_category: store_speed,
+            time_categories: store_speed_list,
             min_elo: self.min_elo,
             max_elo: self.max_elo,
             min_plies: self
@@ -548,14 +634,29 @@ impl GameFilterState {
 
     /// Converts to `chess_core::chesscom::StatsFilter` for `Overview`, `Openings`, `Insights`, and `Scout`.
     pub fn to_stats_filter(&self, account_id: i64) -> StatsFilter {
-        let time_class = self.time_category.as_deref().and_then(|s| match s {
-            "rapid" | "blitz" | "bullet" | "daily" => Some(s.to_string()),
-            "classical" => Some("daily".to_string()),
-            _ => None,
-        });
+        let mut classes: Vec<String> = Vec::new();
+        for s in &self.time_categories {
+            let mapped = match s.as_str() {
+                "rapid" | "blitz" | "bullet" | "daily" => Some(s.as_str()),
+                "classical" => Some("daily"),
+                _ => None,
+            };
+            if let Some(tc) = mapped
+                && !classes.iter().any(|existing| existing == tc)
+            {
+                classes.push(tc.to_string());
+            }
+        }
+        classes.sort();
+        let (time_class, time_classes) = match classes.len() {
+            0 => (None, Vec::new()),
+            1 => (Some(classes.remove(0)), Vec::new()),
+            _ => (None, classes),
+        };
         StatsFilter {
             account: account_id,
             time_class,
+            time_classes,
             side: self.side.clone(),
             from: parse_date_start_utc(&self.date_from),
             to: parse_date_end_exclusive_utc(&self.date_to),
@@ -1135,6 +1236,7 @@ pub struct ScoutListItem {
     pub analyzed: i64,
     pub status: String,
     pub time_class: Option<String>,
+    pub time_classes: Vec<String>,
     pub side: Option<String>,
     pub wins: i64,
     pub draws: i64,
@@ -1144,9 +1246,20 @@ pub struct ScoutListItem {
 impl ScoutListItem {
     pub fn dropdown_label(&self) -> String {
         let date = format_unix_date(self.created);
-        let scope = match (&self.time_class, &self.side) {
-            (Some(t), Some(s)) => format!(" · {} · {}", title_case(t), title_case(s)),
-            (Some(t), None) => format!(" · {}", title_case(t)),
+        let speed_label = if !self.time_classes.is_empty() {
+            Some(
+                self.time_classes
+                    .iter()
+                    .map(|t| title_case(t))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        } else {
+            self.time_class.as_deref().map(title_case)
+        };
+        let scope = match (speed_label.as_deref(), &self.side) {
+            (Some(t), Some(s)) => format!(" · {t} · {}", title_case(s)),
+            (Some(t), None) => format!(" · {t}"),
             (None, Some(s)) => format!(" · {}", title_case(s)),
             (None, None) => String::new(),
         };
@@ -1160,6 +1273,14 @@ pub fn parse_scout_list(val: &Json) -> Vec<ScoutListItem> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|r| {
+                    let time_classes = r["time_classes"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     Some(ScoutListItem {
                         id: r["id"].as_i64()?,
                         created: r["created"].as_i64().unwrap_or(0),
@@ -1168,6 +1289,7 @@ pub fn parse_scout_list(val: &Json) -> Vec<ScoutListItem> {
                         analyzed: r["analyzed"].as_i64().unwrap_or(0),
                         status: r["status"].as_str().unwrap_or("ready").to_string(),
                         time_class: r["time_class"].as_str().map(String::from),
+                        time_classes,
                         side: r["side"].as_str().map(String::from),
                         wins: r["wins"].as_i64().unwrap_or(0),
                         draws: r["draws"].as_i64().unwrap_or(0),
@@ -1523,7 +1645,7 @@ mod tests {
     fn filter_chips_roundtrip_and_store_filter_conversion() {
         let mut f = GameFilterState {
             database: Some("Chess.com · alice".into()),
-            time_category: Some("rapid".into()),
+            time_categories: vec!["rapid".into()],
             side: Some("white".into()),
             eco_from: "b20".into(),
             eco_to: "b99".into(),
@@ -1535,14 +1657,34 @@ mod tests {
         };
         assert_eq!(f.advanced_count(), 4);
         assert_eq!(f.active_chips().len(), 6);
+        assert_eq!(f.speeds_button_label(), "Rapid");
 
         let sf = f.to_store_filters(Some(7), 50).unwrap();
         assert_eq!(sf.chesscom_account, Some(7));
         assert_eq!(sf.color.as_deref(), Some("white"));
+        assert_eq!(sf.time_category.as_deref(), Some("rapid"));
+        assert!(sf.time_categories.is_empty());
         assert_eq!(sf.eco_from.as_deref(), Some("B20"));
         assert_eq!(sf.min_plies, Some(39));
         assert_eq!(sf.max_plies, Some(100));
         assert_eq!(sf.offset, 50);
+
+        // Multi-select speeds maintain canonical order, individual chips, and multi-speed filters.
+        f.toggle_speed("classical", true);
+        assert_eq!(f.time_categories, vec!["classical", "rapid"]);
+        assert_eq!(f.speeds_button_label(), "Classical, Rapid");
+        let sf_multi = f.to_store_filters(Some(7), 0).unwrap();
+        assert_eq!(sf_multi.time_category, None);
+        assert_eq!(sf_multi.time_categories, vec!["classical", "rapid"]);
+        let st_multi = f.to_stats_filter(7);
+        assert_eq!(st_multi.time_class, None);
+        assert_eq!(st_multi.time_classes, vec!["daily", "rapid"]);
+
+        f.toggle_speed("blitz", true);
+        assert_eq!(f.speeds_button_label(), "3 speeds");
+        f.remove_chip(FilterChipKey::Speed("rapid".into()));
+        assert_eq!(f.time_categories, vec!["classical", "blitz"]);
+        assert_eq!(f.speeds_button_label(), "Classical, Blitz");
 
         // Free-text search preserves `chesscom_account` and user side while setting `query`.
         f.search_query = "bob".into();
@@ -1556,6 +1698,7 @@ mod tests {
         assert!(f.eco_from.is_empty() && f.eco_to.is_empty());
         f.clear_all();
         assert!(f.active_chips().is_empty());
+        assert_eq!(f.speeds_button_label(), "All speeds");
     }
 
     #[test]

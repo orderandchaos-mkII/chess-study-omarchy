@@ -34,11 +34,20 @@ pub fn create(path: &Path, filters: &StatsFilter) -> Result<Value> {
         .map_err(|_| "Select a linked player profile first")?;
     let mut clauses = vec!["c.account=?".to_string()];
     let mut args: Vec<rusqlite::types::Value> = vec![filters.account.into()];
-    for (name, value) in [("time_class", &filters.time_class), ("side", &filters.side)] {
-        if let Some(value) = value.as_ref().filter(|v| !v.is_empty()) {
-            clauses.push(format!("c.{name}=?"));
-            args.push(value.clone().into());
+    let time_classes = filters.effective_time_classes();
+    if time_classes.len() == 1 {
+        clauses.push("c.time_class=?".into());
+        args.push(time_classes[0].clone().into());
+    } else if time_classes.len() > 1 {
+        let placeholders = vec!["?"; time_classes.len()].join(",");
+        clauses.push(format!("c.time_class IN ({placeholders})"));
+        for tc in time_classes {
+            args.push(tc.into());
         }
+    }
+    if let Some(side) = filters.side.as_ref().filter(|v| !v.is_empty()) {
+        clauses.push("c.side=?".into());
+        args.push(side.clone().into());
     }
     for (op, value) in [(">=", filters.from), ("<", filters.to)] {
         if let Some(value) = value {
@@ -145,8 +154,27 @@ pub fn list(path: &Path, account: i64, offset: u64) -> Result<Value> {
         .map_err(err)?;
     let offset = (offset / 25 * 25).min(total.saturating_sub(1) / 25 * 25);
     // Use the account/date index; read only this page's summaries, never all report bodies.
-    let mut stmt=db.prepare("SELECT id,created,json_extract(data,'$.username'),json_extract(data,'$.summary.games'),json_extract(data,'$.summary.analyzed'),json_extract(data,'$.status'),json_extract(data,'$.filters.time_class'),json_extract(data,'$.filters.side'),json_extract(data,'$.summary.wins'),json_extract(data,'$.summary.draws'),json_extract(data,'$.summary.losses') FROM scout_reports WHERE account=? ORDER BY created DESC,id DESC LIMIT 25 OFFSET ?").map_err(err)?;
-    let rows=stmt.query_map(params![account,offset],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"created":r.get::<_,i64>(1)?,"username":r.get::<_,String>(2)?,"games":r.get::<_,i64>(3)?,"analyzed":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"time_class":r.get::<_,Option<String>>(6)?,"side":r.get::<_,Option<String>>(7)?,"wins":r.get::<_,i64>(8)?,"draws":r.get::<_,i64>(9)?,"losses":r.get::<_,i64>(10)?}))).map_err(err)?.collect::<std::result::Result<Vec<_>,_>>().map_err(err)?;
+    let mut stmt=db.prepare("SELECT id,created,json_extract(data,'$.username'),json_extract(data,'$.summary.games'),json_extract(data,'$.summary.analyzed'),json_extract(data,'$.status'),json_extract(data,'$.filters.time_class'),json_extract(data,'$.filters.time_classes'),json_extract(data,'$.filters.side'),json_extract(data,'$.summary.wins'),json_extract(data,'$.summary.draws'),json_extract(data,'$.summary.losses') FROM scout_reports WHERE account=? ORDER BY created DESC,id DESC LIMIT 25 OFFSET ?").map_err(err)?;
+    let rows=stmt.query_map(params![account,offset],|r|{
+        let time_classes: Vec<String> = r
+            .get::<_, Option<String>>(7)?
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default();
+        Ok(json!({
+            "id":r.get::<_,i64>(0)?,
+            "created":r.get::<_,i64>(1)?,
+            "username":r.get::<_,String>(2)?,
+            "games":r.get::<_,i64>(3)?,
+            "analyzed":r.get::<_,i64>(4)?,
+            "status":r.get::<_,String>(5)?,
+            "time_class":r.get::<_,Option<String>>(6)?,
+            "time_classes":time_classes,
+            "side":r.get::<_,Option<String>>(8)?,
+            "wins":r.get::<_,i64>(9)?,
+            "draws":r.get::<_,i64>(10)?,
+            "losses":r.get::<_,i64>(11)?
+        }))
+    }).map_err(err)?.collect::<std::result::Result<Vec<_>,_>>().map_err(err)?;
     Ok(json!({"reports":rows,"total":total,"offset":offset,"limit":25}))
 }
 fn save(path: &Path, report: &Value) -> Result<()> {

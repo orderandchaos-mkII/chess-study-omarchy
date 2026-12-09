@@ -6,12 +6,12 @@
 //! - **History** (saved reviews with WAV playback & annotated PGN export)
 
 use crate::{
-    board::{BoardInteraction, Orientation, parse_uci_squares},
+    board::{AnnotationColor, BoardInteraction, Highlight, Orientation, Square, parse_uci_squares},
     games::format_unix_date,
 };
 use chess_core::{
     chess::{self, BoardState, Game, START_FEN},
-    gym,
+    gym, puzzles,
     store::{GameSummary, MasterSessionRecord},
 };
 use serde::{Deserialize, Serialize};
@@ -22,16 +22,18 @@ use serde_json::{Value as Json, json};
 pub enum TrainTab {
     #[default]
     Gym,
+    Puzzles,
     GuessMove,
     History,
 }
 
 impl TrainTab {
-    pub const ALL: [Self; 3] = [Self::Gym, Self::GuessMove, Self::History];
+    pub const ALL: [Self; 4] = [Self::Gym, Self::Puzzles, Self::GuessMove, Self::History];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Gym => "gym",
+            Self::Puzzles => "puzzles",
             Self::GuessMove => "guess",
             Self::History => "history",
         }
@@ -40,9 +42,383 @@ impl TrainTab {
     pub fn title(self) -> &'static str {
         match self {
             Self::Gym => "Gym",
+            Self::Puzzles => "Puzzles",
             Self::GuessMove => "Guess the Move",
             Self::History => "History",
         }
+    }
+}
+
+/// Source for Lichess Puzzles inside `Train → Puzzles`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PuzzleSource {
+    #[default]
+    LiveApi,
+    Offline,
+}
+
+/// Rating progression mode for `Train → Puzzles`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PuzzleMode {
+    /// Automatically targets puzzles near your local rating and updates rating & streak.
+    #[default]
+    Adaptive,
+    /// Manual min/max rating band (unrated practice).
+    Custom,
+}
+
+/// Lifecycle phase of the currently displayed Lichess puzzle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PuzzlePhase {
+    Solving,
+    WaitingReply,
+    Solved {
+        rated: bool,
+        rating_delta: i64,
+    },
+    Failed {
+        wrong_san: String,
+        rated: bool,
+        rating_delta: i64,
+    },
+    Revealed {
+        rated: bool,
+        rating_delta: i64,
+    },
+}
+
+/// Result returned by `ActivePuzzle::submit_move`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PuzzleStepResult {
+    /// Player played a correct move; opponent reply is queued at `step + 1`.
+    ContinueWaitingReply { san: String },
+    /// Player completed the puzzle (either exact final move or alternate checkmate).
+    Solved {
+        san: String,
+        record_outcome: bool,
+        rated: bool,
+    },
+    /// Player played an incorrect move.
+    Wrong {
+        san: String,
+        record_outcome: bool,
+        rated: bool,
+    },
+}
+
+/// Active Lichess puzzle board & move-stepping state machine.
+#[derive(Clone, Debug)]
+pub struct ActivePuzzle {
+    pub puzzle: puzzles::Puzzle,
+    pub is_daily: bool,
+    pub rated: bool,
+    pub outcome_recorded: bool,
+    pub hint_used: bool,
+    pub step: usize,
+    pub board_state: BoardState,
+    pub last_move: Option<String>,
+    pub phase: PuzzlePhase,
+    pub interaction: BoardInteraction,
+    pub solution_line_san: Vec<String>,
+    pub solution_frames: Vec<(String, Option<String>)>,
+    pub solution_cursor: Option<usize>,
+}
+
+impl ActivePuzzle {
+    pub fn from_puzzle(
+        puzzle: puzzles::Puzzle,
+        is_daily: bool,
+        rated: bool,
+    ) -> Result<Self, String> {
+        let start_board = chess::board_state(&puzzle.fen)?;
+        let initial_last = (!puzzle.last_move.trim().is_empty()).then(|| puzzle.last_move.clone());
+
+        // Precompute solution SAN labels and board frames for instant ‹ › stepping.
+        let mut solution_line_san = Vec::with_capacity(puzzle.solution.len());
+        let mut solution_frames = Vec::with_capacity(puzzle.solution.len() + 1);
+        solution_frames.push((start_board.fen.clone(), initial_last.clone()));
+        let mut cur_board = start_board.clone();
+        for uci in &puzzle.solution {
+            let san = cur_board
+                .legal_moves
+                .iter()
+                .find(|m| m.uci.eq_ignore_ascii_case(uci))
+                .map(|m| m.san.clone())
+                .unwrap_or_else(|| uci.clone());
+            solution_line_san.push(san);
+            match chess::play(&cur_board.fen, uci) {
+                Ok(next) => {
+                    solution_frames.push((next.fen.clone(), Some(uci.clone())));
+                    cur_board = next;
+                }
+                Err(_) => break,
+            }
+        }
+
+        let mut interaction = BoardInteraction::default();
+        if let Some(ref lm) = initial_last {
+            interaction.last_move = parse_uci_squares(lm);
+        }
+
+        Ok(Self {
+            puzzle,
+            is_daily,
+            rated,
+            outcome_recorded: false,
+            hint_used: false,
+            step: 0,
+            board_state: start_board,
+            last_move: initial_last,
+            phase: PuzzlePhase::Solving,
+            interaction,
+            solution_line_san,
+            solution_frames,
+            solution_cursor: None,
+        })
+    }
+
+    pub fn orientation(&self) -> Orientation {
+        if self.puzzle.solver_side() == "black" {
+            Orientation::Black
+        } else {
+            Orientation::White
+        }
+    }
+
+    pub fn solver_side_label(&self) -> &'static str {
+        if self.puzzle.solver_side() == "black" {
+            "Black"
+        } else {
+            "White"
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        matches!(
+            self.phase,
+            PuzzlePhase::Solved { .. } | PuzzlePhase::Revealed { .. }
+        )
+    }
+
+    /// Evaluates the player's move in UCI format.
+    pub fn submit_move(&mut self, uci: &str) -> Result<PuzzleStepResult, String> {
+        if self.phase != PuzzlePhase::Solving {
+            return Err("Not awaiting a move.".into());
+        }
+        let expected = self
+            .puzzle
+            .solution
+            .get(self.step)
+            .ok_or_else(|| "Puzzle already complete.".to_string())?
+            .clone();
+        let legal_san = self
+            .board_state
+            .legal_moves
+            .iter()
+            .find(|m| m.uci.eq_ignore_ascii_case(uci))
+            .map(|m| m.san.clone())
+            .ok_or_else(|| "Illegal move.".to_string())?;
+
+        let next_board = chess::play(&self.board_state.fen, uci)?;
+        let exact_match = uci.eq_ignore_ascii_case(&expected);
+        let alternate_mate = next_board.checkmate;
+
+        if exact_match || alternate_mate {
+            self.board_state = next_board;
+            self.last_move = Some(uci.to_string());
+            self.interaction.reset_for_position(Some(uci));
+            self.step += 1;
+
+            if alternate_mate || self.step >= self.puzzle.solution.len() {
+                let record_outcome = !self.outcome_recorded;
+                let rated = self.rated && !self.hint_used && record_outcome;
+                self.outcome_recorded = true;
+                self.phase = PuzzlePhase::Solved {
+                    rated,
+                    rating_delta: 0,
+                };
+                self.solution_cursor = Some(self.solution_frames.len().saturating_sub(1));
+                Ok(PuzzleStepResult::Solved {
+                    san: legal_san,
+                    record_outcome,
+                    rated,
+                })
+            } else {
+                self.phase = PuzzlePhase::WaitingReply;
+                Ok(PuzzleStepResult::ContinueWaitingReply { san: legal_san })
+            }
+        } else {
+            self.interaction.selected = None;
+            self.interaction.dragging = None;
+            self.interaction.pending_promotion = None;
+            let record_outcome = !self.outcome_recorded;
+            let rated = self.rated && record_outcome;
+            self.outcome_recorded = true;
+            self.phase = PuzzlePhase::Failed {
+                wrong_san: legal_san.clone(),
+                rated,
+                rating_delta: 0,
+            };
+            Ok(PuzzleStepResult::Wrong {
+                san: legal_san,
+                record_outcome,
+                rated,
+            })
+        }
+    }
+
+    /// Plays the opponent's forced reply after a brief visual beat.
+    pub fn apply_opponent_reply(&mut self) -> Result<Option<String>, String> {
+        if self.phase != PuzzlePhase::WaitingReply {
+            return Ok(None);
+        }
+        let Some(reply_uci) = self.puzzle.solution.get(self.step).cloned() else {
+            self.phase = PuzzlePhase::Solved {
+                rated: false,
+                rating_delta: 0,
+            };
+            return Ok(None);
+        };
+        let next = chess::play(&self.board_state.fen, &reply_uci)?;
+        self.board_state = next;
+        self.last_move = Some(reply_uci.clone());
+        self.interaction.reset_for_position(Some(&reply_uci));
+        self.step += 1;
+        self.phase = PuzzlePhase::Solving;
+        Ok(Some(reply_uci))
+    }
+
+    /// Updates the recorded rating delta once persistence finishes.
+    pub fn set_rating_delta(&mut self, delta: i64) {
+        match &mut self.phase {
+            PuzzlePhase::Solved { rating_delta, .. }
+            | PuzzlePhase::Failed { rating_delta, .. }
+            | PuzzlePhase::Revealed { rating_delta, .. } => {
+                *rating_delta = delta;
+            }
+            _ => {}
+        }
+    }
+
+    /// Highlights the piece square that should move next. Disables rating gain if unrecorded.
+    pub fn use_hint(&mut self) -> Option<Square> {
+        if self.phase != PuzzlePhase::Solving {
+            return None;
+        }
+        let expected = self.puzzle.solution.get(self.step)?;
+        let (from, _to) = parse_uci_squares(expected)?;
+        self.hint_used = true;
+        self.interaction.highlights.clear();
+        self.interaction.highlights.push(Highlight {
+            square: from,
+            color: AnnotationColor::Yellow,
+        });
+        Some(from)
+    }
+
+    /// Reveals the full solution line. Returns `(record_failure, rated)` if outcome wasn't recorded yet.
+    pub fn reveal(&mut self) -> (bool, bool) {
+        let record_outcome = !self.outcome_recorded;
+        let rated = self.rated && record_outcome;
+        self.outcome_recorded = true;
+        self.interaction.reset_for_position(self.last_move.as_deref());
+        self.phase = PuzzlePhase::Revealed {
+            rated,
+            rating_delta: 0,
+        };
+        self.solution_cursor = Some(self.step.min(self.solution_frames.len().saturating_sub(1)));
+        (record_outcome, rated)
+    }
+
+    /// Lets the solver keep trying after a mistake (unscored practice).
+    pub fn retry_after_mistake(&mut self) {
+        if matches!(self.phase, PuzzlePhase::Failed { .. }) {
+            self.interaction.reset_for_position(self.last_move.as_deref());
+            self.phase = PuzzlePhase::Solving;
+        }
+    }
+
+    /// Restarts the puzzle from move 1 as unscored practice.
+    pub fn replay_from_start(&mut self) {
+        if let Ok(start) = chess::board_state(&self.puzzle.fen) {
+            self.board_state = start;
+            self.step = 0;
+            self.rated = false;
+            self.outcome_recorded = true;
+            self.hint_used = false;
+            self.solution_cursor = None;
+            let initial_last =
+                (!self.puzzle.last_move.trim().is_empty()).then(|| self.puzzle.last_move.clone());
+            self.last_move = initial_last.clone();
+            self.interaction = BoardInteraction::default();
+            if let Some(ref lm) = initial_last {
+                self.interaction.last_move = parse_uci_squares(lm);
+            }
+            self.phase = PuzzlePhase::Solving;
+        }
+    }
+
+    /// Steps backward (`-1`) or forward (`+1`) through the precomputed solution frames.
+    pub fn step_solution(&mut self, delta: i32) {
+        if !self.is_complete() || self.solution_frames.is_empty() {
+            return;
+        }
+        let max_idx = self.solution_frames.len().saturating_sub(1);
+        let cur = self.solution_cursor.unwrap_or(max_idx);
+        let next = if delta == 0 {
+            0
+        } else if delta < 0 {
+            cur.saturating_sub((-delta) as usize)
+        } else {
+            (cur + delta as usize).min(max_idx)
+        };
+        self.solution_cursor = Some(next);
+    }
+
+    pub fn display_fen(&self) -> &str {
+        if self.is_complete()
+            && let Some(cur) = self.solution_cursor
+            && let Some((fen, _)) = self.solution_frames.get(cur)
+        {
+            return fen;
+        }
+        &self.board_state.fen
+    }
+
+    pub fn display_last_move(&self) -> Option<&str> {
+        if self.is_complete()
+            && let Some(cur) = self.solution_cursor
+            && let Some((_, lm)) = self.solution_frames.get(cur)
+        {
+            return lm.as_deref();
+        }
+        self.last_move.as_deref()
+    }
+
+    pub fn solution_san_text(&self) -> String {
+        let mut parts = Vec::with_capacity(self.solution_line_san.len());
+        let solver_white = self.puzzle.solver_side() == "white";
+        let mut move_num = self
+            .puzzle
+            .fen
+            .split_whitespace()
+            .nth(5)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1);
+        for (i, san) in self.solution_line_san.iter().enumerate() {
+            let is_white = if solver_white { i % 2 == 0 } else { i % 2 == 1 };
+            if is_white {
+                parts.push(format!("{move_num}. {san}"));
+            } else {
+                if i == 0 {
+                    parts.push(format!("{move_num}… {san}"));
+                } else {
+                    parts.push(san.clone());
+                }
+                move_num += 1;
+            }
+        }
+        parts.join(" ")
     }
 }
 
@@ -566,6 +942,20 @@ pub struct TrainState {
     pub gym_checking: bool,
     pub gym_error: Option<String>,
 
+    // Lichess Puzzles
+    pub puzzle_source: PuzzleSource,
+    pub puzzle_mode: PuzzleMode,
+    pub puzzle_min_rating: i64,
+    pub puzzle_max_rating: i64,
+    pub puzzle_themes: Vec<String>,
+    pub puzzle_profile: puzzles::PuzzleProfile,
+    pub puzzle_pack: puzzles::PuzzlePackStats,
+    pub active_puzzle: Option<ActivePuzzle>,
+    pub puzzle_loading: bool,
+    pub puzzle_error: Option<String>,
+    pub puzzle_recent_ids: Vec<String>,
+    pub puzzle_live_seed: usize,
+
     // Guess the Move
     pub picker_db: Option<String>,
     pub picker_query: String,
@@ -588,10 +978,84 @@ pub struct TrainState {
 impl TrainState {
     pub fn new() -> Self {
         Self {
+            puzzle_min_rating: 1200,
+            puzzle_max_rating: 1800,
             picker_side: "white".into(),
             picker_start_move: 6,
             picker_seconds: 120,
             ..Default::default()
+        }
+    }
+
+    pub fn has_puzzle_theme(&self, key: &str) -> bool {
+        self.puzzle_themes.iter().any(|t| t == key)
+    }
+
+    pub fn toggle_puzzle_theme(&mut self, key: &str, active: bool) {
+        self.puzzle_themes.retain(|t| t != key);
+        if active {
+            self.puzzle_themes.push(key.to_string());
+        }
+        self.puzzle_themes.sort_by_key(|k| {
+            puzzles::PUZZLE_THEMES
+                .iter()
+                .position(|(tk, _, _)| *tk == k.as_str())
+                .unwrap_or(puzzles::PUZZLE_THEMES.len())
+        });
+    }
+
+    pub fn clear_puzzle_themes(&mut self) {
+        self.puzzle_themes.clear();
+    }
+
+    pub fn puzzle_themes_button_label(&self) -> String {
+        match self.puzzle_themes.as_slice() {
+            [] => "All themes".into(),
+            [one] => puzzles::theme_label(one),
+            many => format!("{} themes", many.len()),
+        }
+    }
+
+    pub fn puzzle_themes_tooltip(&self) -> String {
+        if self.puzzle_themes.is_empty() {
+            "Filter puzzles by tactical theme (all themes)".into()
+        } else {
+            let names = self
+                .puzzle_themes
+                .iter()
+                .map(|k| puzzles::theme_label(k))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Themes: {names}")
+        }
+    }
+
+    pub fn record_recent_puzzle(&mut self, id: String) {
+        self.puzzle_recent_ids.retain(|x| x != &id);
+        self.puzzle_recent_ids.push(id);
+        if self.puzzle_recent_ids.len() > 40 {
+            let drain = self.puzzle_recent_ids.len() - 40;
+            self.puzzle_recent_ids.drain(..drain);
+        }
+    }
+
+    pub fn puzzle_query(&self) -> puzzles::PuzzleQuery {
+        let adaptive = self.puzzle_mode == PuzzleMode::Adaptive;
+        let lo = self.puzzle_min_rating.min(self.puzzle_max_rating);
+        let hi = self.puzzle_min_rating.max(self.puzzle_max_rating);
+        puzzles::PuzzleQuery {
+            adaptive,
+            min_rating: (!adaptive).then_some(lo),
+            max_rating: (!adaptive).then_some(hi),
+            themes: self.puzzle_themes.clone(),
+            exclude_ids: self.puzzle_recent_ids.clone(),
+        }
+    }
+
+    pub fn puzzle_target_rating(&self) -> i64 {
+        match self.puzzle_mode {
+            PuzzleMode::Adaptive => self.puzzle_profile.rounded_rating(),
+            PuzzleMode::Custom => (self.puzzle_min_rating + self.puzzle_max_rating) / 2,
         }
     }
 
@@ -700,5 +1164,107 @@ mod tests {
         let exported = export_review_pgn(&parsed[0]);
         assert!(exported.contains("Guessed d4 (master played e4)"));
         assert!(exported.contains("Voice: Controls the centre"));
+    }
+
+    #[test]
+    fn active_puzzle_handles_multi_move_solve_hint_mistake_and_alternate_mate() {
+        let p = puzzles::parse_csv_puzzle_line(
+            "00008,r6k/pp2r2p/4Rp1Q/3p4/8/1N1P2R1/PqP2bPP/7K b - - 0 24,f2g3 e6e7 b2b1 b3c1 b1c1 h6c1,1866,76,95,10675,crushing hangingPiece long middlegame,https://lichess.org/game/787zsVup/black#48,,",
+            400,
+            3000,
+            0,
+        )
+        .unwrap();
+        let mut ap = ActivePuzzle::from_puzzle(p, false, true).unwrap();
+        assert_eq!(ap.orientation(), Orientation::White);
+        assert_eq!(ap.phase, PuzzlePhase::Solving);
+
+        // Wrong first move records rated failure and lets user retry unscored.
+        let wrong = ap.submit_move("h2g3").unwrap();
+        assert!(matches!(
+            wrong,
+            PuzzleStepResult::Wrong {
+                record_outcome: true,
+                rated: true,
+                ..
+            }
+        ));
+        assert!(matches!(ap.phase, PuzzlePhase::Failed { .. }));
+        ap.retry_after_mistake();
+        assert_eq!(ap.phase, PuzzlePhase::Solving);
+
+        // Hint highlights `e6` square.
+        let hint_sq = ap.use_hint().expect("hint square");
+        assert_eq!(hint_sq.to_algebraic(), "e6");
+
+        // Play full 3-move winning line with opponent auto-replies.
+        assert!(matches!(
+            ap.submit_move("e6e7").unwrap(),
+            PuzzleStepResult::ContinueWaitingReply { .. }
+        ));
+        assert_eq!(ap.phase, PuzzlePhase::WaitingReply);
+        assert_eq!(ap.apply_opponent_reply().unwrap().as_deref(), Some("b2b1"));
+        assert_eq!(ap.phase, PuzzlePhase::Solving);
+
+        assert!(matches!(
+            ap.submit_move("b3c1").unwrap(),
+            PuzzleStepResult::ContinueWaitingReply { .. }
+        ));
+        assert_eq!(ap.apply_opponent_reply().unwrap().as_deref(), Some("b1c1"));
+
+        let solved = ap.submit_move("h6c1").unwrap();
+        assert!(matches!(
+            solved,
+            PuzzleStepResult::Solved {
+                record_outcome: false,
+                rated: false,
+                ..
+            }
+        ));
+        assert!(ap.is_complete());
+        assert!(!ap.solution_san_text().is_empty());
+
+        // Step solution backwards and forwards cleanly.
+        let end_fen = ap.display_fen().to_string();
+        ap.step_solution(-1);
+        assert_ne!(ap.display_fen(), end_fen);
+        ap.step_solution(1);
+        assert_eq!(ap.display_fen(), end_fen);
+
+        // Alternate immediate checkmate is accepted even if UCI differs from `solution[0]`.
+        let alt_mate = puzzles::Puzzle {
+            id: "altmate".into(),
+            fen: "6k1/5ppp/8/8/8/8/5PPP/R2R2K1 w - - 0 1".into(),
+            last_move: "".into(),
+            solution: vec!["a1a8".into()],
+            rating: 1000,
+            popularity: 100,
+            plays: 10,
+            themes: vec!["mateIn1".into()],
+            opening_tags: vec![],
+            game_url: String::new(),
+            pgn: String::new(),
+            daily_date: None,
+        };
+        let mut ap2 = ActivePuzzle::from_puzzle(alt_mate, false, true).unwrap();
+        let res = ap2.submit_move("d1d8").unwrap();
+        assert!(matches!(
+            res,
+            PuzzleStepResult::Solved {
+                record_outcome: true,
+                rated: true,
+                ..
+            }
+        ));
+
+        // Theme multi-select helper formatting.
+        let mut ts = TrainState::new();
+        assert_eq!(ts.puzzle_themes_button_label(), "All themes");
+        ts.toggle_puzzle_theme("fork", true);
+        assert_eq!(ts.puzzle_themes_button_label(), "Fork");
+        ts.toggle_puzzle_theme("mateIn2", true);
+        assert_eq!(ts.puzzle_themes_button_label(), "2 themes");
+        ts.clear_puzzle_themes();
+        assert_eq!(ts.puzzle_themes_button_label(), "All themes");
     }
 }

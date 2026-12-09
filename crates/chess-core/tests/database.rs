@@ -1458,7 +1458,7 @@ fn initialize_rejects_newer_schema_and_upgrades_v14_to_v15() {
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        16
+        store::CURRENT_SCHEMA_VERSION
     );
     assert_eq!(
         conn.query_row("SELECT state FROM gym_scans WHERE owner=1", [], |r| r
@@ -1543,6 +1543,89 @@ fn update_review_transcript_preserves_concurrent_sibling_updates() {
     assert_eq!(saved[0]["entries"][0]["audio"]["transcript"], "first note");
     assert_eq!(saved[0]["entries"][1]["audio"]["transcript"], "second note");
     std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn v16_to_v17_migration_and_studies_crud_stay_separate_from_games() {
+    let (db, _dir) = fixture();
+    let conn = store::open(&db).unwrap();
+    conn.execute_batch("DROP TABLE studies; PRAGMA user_version=16;")
+        .unwrap();
+    drop(conn);
+
+    store::initialize(&db).unwrap();
+    let conn = store::open(&db).unwrap();
+    assert_eq!(
+        conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        store::CURRENT_SCHEMA_VERSION
+    );
+    drop(conn);
+
+    // Import one real game so we can test source_game_id linkage and isolation.
+    let pgn_path = db.parent().unwrap().join("played.pgn");
+    std::fs::write(
+        &pgn_path,
+        "[White \"Alice\"]\n[Black \"Bob\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0\n",
+    )
+    .unwrap();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    store::import(&db, &pgn_path, "Played", &cancel, |_| {}).unwrap();
+    let search = store::search(
+        &db,
+        &store::Filters {
+            collection: "Played".into(),
+            ..Default::default()
+        },
+        cancel.clone(),
+    )
+    .unwrap();
+    let gid = search.games[0].id;
+
+    let draft_id =
+        store::save_study(&db, None, "Draft · 1. d4 d5", None, true, "1. d4 d5 *").unwrap();
+    let linked_id = store::save_study(
+        &db,
+        None,
+        "Alice – Bob",
+        Some(gid),
+        false,
+        "1. e4 e5 (1... c5) 2. Nf3 *",
+    )
+    .unwrap();
+
+    // Studies are stored separately and never pollute the games table.
+    let after_search = store::search(
+        &db,
+        &store::Filters {
+            collection: "Played".into(),
+            ..Default::default()
+        },
+        cancel.clone(),
+    )
+    .unwrap();
+    assert_eq!(after_search.total, 1);
+
+    let all = store::studies(&db).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        store::study_for_game(&db, gid).unwrap().unwrap().id,
+        linked_id
+    );
+
+    // Renaming a draft clears the draft flag.
+    assert!(store::rename_study(&db, draft_id, "Queen's Gambit Notes", true).unwrap());
+    let renamed = store::load_study(&db, draft_id).unwrap();
+    assert_eq!(renamed.title, "Queen's Gambit Notes");
+    assert!(!renamed.is_draft);
+
+    // Deleting the source game keeps the study intact with source_game_id = NULL.
+    assert!(store::delete_game(&db, gid).unwrap());
+    let kept = store::load_study(&db, linked_id).unwrap();
+    assert_eq!(kept.source_game_id, None);
+
+    assert!(store::delete_study(&db, draft_id).unwrap());
+    assert_eq!(store::studies(&db).unwrap().len(), 1);
 }
 
 #[test]
@@ -1707,5 +1790,211 @@ fn chesscom_import_attributes_games_under_saved_alias() {
         })
         .unwrap();
     assert_eq!(side, "white");
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn v18_masters_dedup_archive_tracking_and_prewarm_index() {
+    let (db, _) = fixture();
+    let cancel = AtomicBool::new(false);
+
+    let pgn_batch = r#"[Event "Tata Steel"]
+[Site "https://lichess.org/broadcast/a/1"]
+[Date "2026.10.01"]
+[White "Carlsen, Magnus"]
+[Black "Gukesh, D"]
+[Result "1-0"]
+[WhiteElo "2832"]
+[BlackElo "2783"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O 1-0
+
+[Event "Tata Steel Mirror"]
+[Site "https://lichess.org/broadcast/b/99"]
+[Date "2026.10.01"]
+[White "Carlsen, Magnus"]
+[Black "Gukesh, D"]
+[Result "1-0"]
+[WhiteElo "2832"]
+[BlackElo "2783"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O 1-0
+
+[Event "Norway Chess"]
+[Date "2026.10.02"]
+[White "Nakamura, Hikaru"]
+[Black "Caruana, Fabiano"]
+[Result "1/2-1/2"]
+[WhiteElo "2802"]
+[BlackElo "2805"]
+
+1. d4 Nf6 2. c4 e6 3. Nf3 d5 4. Nc3 Be7 5. Bg5 1/2-1/2
+"#;
+
+    let stats = store::import_filtered_reader(
+        &db,
+        pgn_batch.as_bytes(),
+        chess_core::lichess::MASTERS_COLLECTION,
+        Some(10),
+        &cancel,
+        |g| chess_core::lichess::filter_and_clean_broadcast_game(g, 2200, &[]),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(stats.imported, 2);
+    assert_eq!(stats.duplicate, 1);
+
+    // Prewarm builds filtered_summaries and explorer_summaries right away.
+    store::prewarm_collection(&db, chess_core::lichess::MASTERS_COLLECTION, &cancel).unwrap();
+    let conn = store::open(&db).unwrap();
+    let exp_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM explorer_summaries WHERE collection=?1",
+            [chess_core::lichess::MASTERS_COLLECTION],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let filt_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM filtered_summaries WHERE collection=?1",
+            [chess_core::lichess::MASTERS_COLLECTION],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(exp_cnt >= 3);
+    assert!(filt_cnt >= 1);
+
+    // Archive tracking persists ETag, Last-Modified, min_elo, and completion status.
+    let url = "https://database.lichess.org/broadcast/lichess_db_broadcast_2026-10.pgn.zst";
+    let rec = store::LichessBroadcastArchive {
+        url: url.into(),
+        month: "2026-10".into(),
+        etag: Some("\"v1\"".into()),
+        last_modified: Some("Wed, 01 Oct 2026 00:00:00 GMT".into()),
+        min_elo: 2200,
+        speeds: "classical,rapid".into(),
+        complete: true,
+        imported: 2,
+        synced_at: 1_796_000_000,
+    };
+    store::save_lichess_broadcast_archive(&db, &rec).unwrap();
+    let loaded = store::lichess_broadcast_archive(&db, url)
+        .unwrap()
+        .expect("saved archive");
+    assert_eq!(loaded, rec);
+
+    // Clearing collection wipes Lichess Masters and its broadcast archive history cleanly.
+    let removed = store::clear_collection(&db, chess_core::lichess::MASTERS_COLLECTION).unwrap();
+    assert_eq!(removed, 2);
+    store::clear_lichess_broadcast_archives(&db).unwrap();
+    assert!(store::lichess_broadcast_archive(&db, url).unwrap().is_none());
+    assert!(
+        !store::collections(&db)
+            .unwrap()
+            .iter()
+            .any(|(n, _)| n == chess_core::lichess::MASTERS_COLLECTION)
+    );
+
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn multi_time_category_search_filters_correctly() {
+    let (db, _) = fixture();
+    let pgn = "\
+[Event \"Classical Cup\"]
+[Date \"2026.01.01\"]
+[White \"A\"]
+[Black \"B\"]
+[Result \"1-0\"]
+[TimeControl \"5400+30\"]
+
+1. e4 e5 2. Nf3 Nc6 1-0
+
+[Event \"Rapid Open\"]
+[Date \"2026.01.02\"]
+[White \"C\"]
+[Black \"D\"]
+[Result \"0-1\"]
+[TimeControl \"900+10\"]
+
+1. e4 e5 2. Nf3 Nc6 0-1
+
+[Event \"Blitz Arena\"]
+[Date \"2026.01.03\"]
+[White \"E\"]
+[Black \"F\"]
+[Result \"1/2-1/2\"]
+[TimeControl \"180+2\"]
+
+1. e4 e5 2. Nf3 Nc6 1/2-1/2
+
+[Event \"Bullet Brawl\"]
+[Date \"2026.01.04\"]
+[White \"G\"]
+[Black \"H\"]
+[Result \"1-0\"]
+[TimeControl \"60+0\"]
+
+1. d4 d5 2. c4 e6 1-0
+";
+    let cancel = Arc::new(AtomicBool::new(false));
+    store::import_filtered_reader(
+        &db,
+        std::io::Cursor::new(pgn.as_bytes()),
+        "Speeds",
+        None,
+        &cancel,
+        |_| true,
+        |_| {},
+    )
+    .unwrap();
+
+    let res = store::search(
+        &db,
+        &store::Filters {
+            collection: "Speeds".into(),
+            time_categories: vec!["classical".into(), "rapid".into()],
+            ..Default::default()
+        },
+        Arc::clone(&cancel),
+    )
+    .unwrap();
+    assert_eq!(res.total, 2);
+    assert_eq!(res.games.len(), 2);
+    assert_eq!(res.outcomes.white, 1);
+    assert_eq!(res.outcomes.black, 1);
+    let cats: Vec<&str> = res.games.iter().map(|g| g.time_category.as_str()).collect();
+    assert_eq!(cats, vec!["rapid", "classical"]);
+
+    let pos_res = store::search(
+        &db,
+        &store::Filters {
+            collection: "Speeds".into(),
+            fen: Some(chess::START_FEN.into()),
+            time_categories: vec!["rapid".into(), "blitz".into()],
+            ..Default::default()
+        },
+        Arc::clone(&cancel),
+    )
+    .unwrap();
+    assert_eq!(pos_res.total, 2);
+    assert_eq!(pos_res.outcomes.black, 1);
+    assert_eq!(pos_res.outcomes.draws, 1);
+
+    // Invalid category inside time_categories is rejected.
+    assert!(
+        store::search(
+            &db,
+            &store::Filters {
+                collection: "Speeds".into(),
+                time_categories: vec!["rapid".into(), "hyperbullet".into()],
+                ..Default::default()
+            },
+            cancel,
+        )
+        .is_err()
+    );
+
     std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
 }

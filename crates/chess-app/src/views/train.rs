@@ -10,13 +10,12 @@ use crate::{
     widgets::board::{BoardRenderModel, BoardWidget},
 };
 use adw::prelude::*;
-use chess_core::chess;
+use chess_core::{chess, puzzles};
 use chess_state::{
-    board::{BoardInteraction, Orientation},
+    board::{BoardInteraction, Orientation, parse_uci_squares},
     config::AppConfig,
-    eval::EvalScore,
     games::ChesscomAccount,
-    train::{MasterPhase, TrainState, TrainTab},
+    train::{MasterPhase, PuzzleMode, PuzzlePhase, PuzzleSource, TrainState, TrainTab},
 };
 use chess_theme::OmarchyPalette;
 use gtk4::{self as gtk, cairo};
@@ -27,6 +26,7 @@ use std::{
 };
 
 type GymBoardKey = (Option<i64>, String, usize, Option<usize>, String);
+type PuzzleBoardKey = (Option<String>, usize, Option<usize>, String, usize, bool);
 
 #[derive(Clone, Debug)]
 pub enum TrainAction {
@@ -47,6 +47,23 @@ pub enum TrainAction {
     GymOpenInStudy,
     GymExitToHome,
     OpenAccountsDialog,
+
+    // Lichess Puzzles
+    PuzzleSetSource(PuzzleSource),
+    PuzzleSetMode(PuzzleMode),
+    PuzzleSetRatingRange { min: i64, max: i64 },
+    PuzzleToggleTheme { theme: String, active: bool },
+    PuzzleClearThemes,
+    PuzzleLoadNext,
+    PuzzleLoadDaily,
+    PuzzleMove(String),
+    PuzzleHint,
+    PuzzleReveal,
+    PuzzleRetry,
+    PuzzleReplay,
+    PuzzleStepSolution(i32),
+    PuzzleOpenInStudy,
+    PuzzleOpenPackDialog,
 
     // Guess the Move
     PickerSelectDb(String),
@@ -81,7 +98,7 @@ type ActionCallback = Rc<dyn Fn(TrainAction)>;
 
 pub struct TrainView {
     root: gtk::Box,
-    tab_buttons: [(TrainTab, gtk::ToggleButton); 3],
+    tab_buttons: [(TrainTab, gtk::ToggleButton); 4],
     tab_stack: gtk::Stack,
 
     // ── Gym ──
@@ -89,6 +106,7 @@ pub struct TrainView {
     gym_acct_row: gtk::Box,
     gym_acct_dropdown: gtk::DropDown,
     gym_acct_ids: Rc<RefCell<Vec<i64>>>,
+    gym_acct_labels: RefCell<Vec<String>>,
     gym_cards_flow: gtk::FlowBox,
     gym_discovery_lbl: gtk::Label,
     gym_empty_box: gtk::Box,
@@ -112,6 +130,46 @@ pub struct TrainView {
     gym_retry_btn: gtk::Button,
     last_gym_key: RefCell<GymBoardKey>,
 
+    // ── Lichess Puzzles ──
+    puzzle_toolbar: gtk::Box,
+    puzzle_src_live_btn: gtk::ToggleButton,
+    puzzle_src_offline_btn: gtk::ToggleButton,
+    puzzle_mode_adaptive_btn: gtk::ToggleButton,
+    puzzle_mode_custom_btn: gtk::ToggleButton,
+    puzzle_range_box: gtk::Box,
+    puzzle_min_spin: gtk::SpinButton,
+    puzzle_max_spin: gtk::SpinButton,
+    puzzle_themes_btn: gtk::MenuButton,
+    puzzle_theme_checks: Vec<(&'static str, gtk::CheckButton)>,
+    puzzle_themes_clear_btn: gtk::Button,
+    puzzle_refresh_btn: gtk::Button,
+    puzzle_daily_btn: gtk::Button,
+    puzzle_pack_btn: gtk::Button,
+    puzzle_workspace: gtk::Box,
+    puzzle_board: BoardWidget,
+    puzzle_right_col: gtk::Box,
+    puzzle_rating_val: gtk::Label,
+    puzzle_delta_lbl: gtk::Label,
+    puzzle_streak_val: gtk::Label,
+    puzzle_solved_val: gtk::Label,
+    puzzle_kicker_lbl: gtk::Label,
+    puzzle_meta_lbl: gtk::Label,
+    puzzle_prompt_lbl: gtk::Label,
+    puzzle_verdict_box: gtk::Box,
+    puzzle_verdict_title: gtk::Label,
+    puzzle_verdict_body: gtk::Label,
+    puzzle_verdict_line: gtk::Label,
+    puzzle_themes_flow: gtk::FlowBox,
+    puzzle_sol_row: gtk::Box,
+    puzzle_sol_lbl: gtk::Label,
+    puzzle_retry_btn: gtk::Button,
+    puzzle_replay_btn: gtk::Button,
+    puzzle_next_btn: gtk::Button,
+    puzzle_hint_btn: gtk::Button,
+    puzzle_reveal_btn: gtk::Button,
+    puzzle_study_btn: gtk::Button,
+    last_puzzle_key: RefCell<PuzzleBoardKey>,
+
     // ── Guess the Move ──
     master_stack: gtk::Stack,
     resume_card: gtk::Box,
@@ -119,6 +177,7 @@ pub struct TrainView {
     setup_card: gtk::Box,
     picker_db_dropdown: gtk::DropDown,
     picker_db_names: Rc<RefCell<Vec<String>>>,
+    picker_db_labels: RefCell<Vec<String>>,
     picker_search: gtk::SearchEntry,
     picker_white_btn: gtk::ToggleButton,
     picker_black_btn: gtk::ToggleButton,
@@ -212,18 +271,21 @@ impl TrainView {
             b
         };
         let t_gym = mk_tab(TrainTab::Gym);
+        let t_puzzles = mk_tab(TrainTab::Puzzles);
         let t_guess = mk_tab(TrainTab::GuessMove);
         let t_hist = mk_tab(TrainTab::History);
+        t_puzzles.set_group(Some(&t_gym));
         t_guess.set_group(Some(&t_gym));
         t_hist.set_group(Some(&t_gym));
         syncing_ui.set(true);
         match initial.active_tab {
             TrainTab::Gym => t_gym.set_active(true),
+            TrainTab::Puzzles => t_puzzles.set_active(true),
             TrainTab::GuessMove => t_guess.set_active(true),
             TrainTab::History => t_hist.set_active(true),
         }
         syncing_ui.set(false);
-        for b in [&t_gym, &t_guess, &t_hist] {
+        for b in [&t_gym, &t_puzzles, &t_guess, &t_hist] {
             tab_bar.append(b);
         }
         top_bar.append(&tab_bar);
@@ -275,7 +337,8 @@ impl TrainView {
                     return;
                 }
                 if let Some(id) = ids.borrow().get(dd.selected() as usize).copied() {
-                    cb(TrainAction::GymSelectAccount(id));
+                    let cb = Rc::clone(&cb);
+                    gtk::glib::idle_add_local_once(move || cb(TrainAction::GymSelectAccount(id)));
                 }
             });
         }
@@ -365,8 +428,8 @@ impl TrainView {
         let gr = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(10)
-            .margin_start(16)
-            .margin_end(16)
+            .margin_start(14)
+            .margin_end(14)
             .margin_top(14)
             .margin_bottom(14)
             .vexpand(true)
@@ -374,18 +437,23 @@ impl TrainView {
         let gym_mode_lbl = gtk::Label::builder()
             .label("TACTICS · White to move")
             .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["chess-section-label"])
             .build();
         let gym_title_lbl = gtk::Label::builder()
             .label("")
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(34)
             .css_classes(["caption", "dim-label"])
             .build();
         let gym_prompt_lbl = gtk::Label::builder()
             .label("Find the strongest continuation.")
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(30)
             .css_classes(["title-4"])
             .build();
 
@@ -398,16 +466,22 @@ impl TrainView {
         let gym_verdict_title = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(32)
             .css_classes(["heading"])
             .build();
         let gym_verdict_body = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(36)
             .css_classes(["caption"])
             .build();
         let gym_verdict_cont = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(36)
             .visible(false)
             .css_classes(["caption", "dim-label", "tabular-nums"])
             .build();
@@ -440,6 +514,7 @@ impl TrainView {
             .label("Step solution")
             .hexpand(true)
             .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["caption", "dim-label", "tabular-nums"])
             .build();
         let sol_grp = gtk::Box::builder().css_classes(["linked"]).build();
@@ -479,29 +554,13 @@ impl TrainView {
             let cb = Rc::clone(&on_action);
             gym_next_btn.connect_clicked(move |_| cb(TrainAction::GymNext));
         }
-        post_btns.append(&gym_replay_btn);
-        post_btns.append(&gym_next_btn);
-
-        let util_btns = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(6)
-            .build();
         let gym_restart_btn = gtk::Button::builder()
-            .label("Restart")
-            .css_classes(["flat"])
+            .label("Restart line")
             .visible(false)
             .build();
         {
             let cb = Rc::clone(&on_action);
             gym_restart_btn.connect_clicked(move |_| cb(TrainAction::GymRestart));
-        }
-        let gym_reveal_btn = gtk::Button::builder()
-            .label("Reveal")
-            .css_classes(["flat"])
-            .build();
-        {
-            let cb = Rc::clone(&on_action);
-            gym_reveal_btn.connect_clicked(move |_| cb(TrainAction::GymReveal));
         }
         let gym_retry_btn = gtk::Button::builder()
             .label("Retry check")
@@ -512,8 +571,26 @@ impl TrainView {
             let cb = Rc::clone(&on_action);
             gym_retry_btn.connect_clicked(move |_| cb(TrainAction::GymRetry));
         }
+        post_btns.append(&gym_restart_btn);
+        post_btns.append(&gym_retry_btn);
+        post_btns.append(&gym_replay_btn);
+        post_btns.append(&gym_next_btn);
+
+        let util_btns = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .build();
+        let gym_reveal_btn = gtk::Button::builder()
+            .label("Reveal")
+            .css_classes(["flat"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            gym_reveal_btn.connect_clicked(move |_| cb(TrainAction::GymReveal));
+        }
         let gym_home_btn = gtk::Button::builder()
-            .label("← Gym home")
+            .label("← Home")
+            .tooltip_text("Back to Gym home")
             .css_classes(["flat"])
             .build();
         {
@@ -522,24 +599,593 @@ impl TrainView {
         }
         util_btns.append(&gym_home_btn);
         util_btns.append(&gtk::Box::builder().hexpand(true).build());
-        util_btns.append(&gym_restart_btn);
         util_btns.append(&gym_reveal_btn);
-        util_btns.append(&gym_retry_btn);
         util_btns.append(&gym_study_btn);
 
-        gr.append(&gym_mode_lbl);
-        gr.append(&gym_title_lbl);
-        gr.append(&gym_prompt_lbl);
-        gr.append(&gym_verdict_box);
-        gr.append(&gym_sol_row);
-        gr.append(&post_btns);
-        gr.append(&gtk::Box::builder().vexpand(true).build());
+        let gym_body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .build();
+        gym_body.append(&gym_mode_lbl);
+        gym_body.append(&gym_title_lbl);
+        gym_body.append(&gym_prompt_lbl);
+        gym_body.append(&gym_verdict_box);
+        gym_body.append(&gym_sol_row);
+        gym_body.append(&post_btns);
+        let gym_body_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_width(false)
+            .vexpand(true)
+            .child(&gym_body)
+            .build();
+
+        gr.append(&gym_body_scroll);
         gr.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         gr.append(&util_btns);
         gym_right_col.append(&gr);
         gym_focus_box.append(&gym_right_col);
         gym_stack.add_named(&gym_focus_box, Some("focus"));
         tab_stack.add_named(&gym_stack, Some(TrainTab::Gym.id()));
+
+        // ═════════════════════════════════════════════════════════════════════
+        // TAB 2: LICHESS PUZZLES (Live API + Offline Pack + Adaptive Rating)
+        // ═════════════════════════════════════════════════════════════════════
+        let puzzle_page = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+
+        let puzzle_toolbar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .build();
+
+        let src_strip = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .css_classes(["linked", "chess-tab-strip"])
+            .build();
+        let puzzle_src_live_btn = gtk::ToggleButton::builder()
+            .label("Live API")
+            .tooltip_text("Fetch puzzles live from Lichess (no download needed)")
+            .active(initial.puzzle_source == PuzzleSource::LiveApi)
+            .can_focus(false)
+            .build();
+        let puzzle_src_offline_btn = gtk::ToggleButton::builder()
+            .label("Offline")
+            .tooltip_text("Use your downloaded local Lichess Puzzle Pack")
+            .active(initial.puzzle_source == PuzzleSource::Offline)
+            .can_focus(false)
+            .build();
+        puzzle_src_offline_btn.set_group(Some(&puzzle_src_live_btn));
+        {
+            let cb = Rc::clone(&on_action);
+            let g = Rc::clone(&syncing_ui);
+            puzzle_src_live_btn.connect_toggled(move |b| {
+                if !g.get() && b.is_active() {
+                    cb(TrainAction::PuzzleSetSource(PuzzleSource::LiveApi));
+                }
+            });
+        }
+        {
+            let cb = Rc::clone(&on_action);
+            let g = Rc::clone(&syncing_ui);
+            puzzle_src_offline_btn.connect_toggled(move |b| {
+                if !g.get() && b.is_active() {
+                    cb(TrainAction::PuzzleSetSource(PuzzleSource::Offline));
+                }
+            });
+        }
+        src_strip.append(&puzzle_src_live_btn);
+        src_strip.append(&puzzle_src_offline_btn);
+
+        let mode_strip = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .css_classes(["linked", "chess-tab-strip"])
+            .build();
+        let puzzle_mode_adaptive_btn = gtk::ToggleButton::builder()
+            .label("Adaptive")
+            .tooltip_text("Rated mode: adapts puzzle difficulty to your local rating")
+            .active(initial.puzzle_mode == PuzzleMode::Adaptive)
+            .can_focus(false)
+            .build();
+        let puzzle_mode_custom_btn = gtk::ToggleButton::builder()
+            .label("Custom")
+            .tooltip_text("Practice mode: drill a custom rating band (unrated)")
+            .active(initial.puzzle_mode == PuzzleMode::Custom)
+            .can_focus(false)
+            .build();
+        puzzle_mode_custom_btn.set_group(Some(&puzzle_mode_adaptive_btn));
+        {
+            let cb = Rc::clone(&on_action);
+            let g = Rc::clone(&syncing_ui);
+            puzzle_mode_adaptive_btn.connect_toggled(move |b| {
+                if !g.get() && b.is_active() {
+                    cb(TrainAction::PuzzleSetMode(PuzzleMode::Adaptive));
+                }
+            });
+        }
+        {
+            let cb = Rc::clone(&on_action);
+            let g = Rc::clone(&syncing_ui);
+            puzzle_mode_custom_btn.connect_toggled(move |b| {
+                if !g.get() && b.is_active() {
+                    cb(TrainAction::PuzzleSetMode(PuzzleMode::Custom));
+                }
+            });
+        }
+        mode_strip.append(&puzzle_mode_adaptive_btn);
+        mode_strip.append(&puzzle_mode_custom_btn);
+
+        let puzzle_range_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .visible(initial.puzzle_mode == PuzzleMode::Custom)
+            .build();
+        let puzzle_min_spin = gtk::SpinButton::with_range(600.0, 3000.0, 100.0);
+        puzzle_min_spin.set_value(initial.puzzle_min_rating as f64);
+        puzzle_min_spin.set_width_chars(4);
+        puzzle_min_spin.set_tooltip_text(Some("Minimum puzzle rating"));
+        let puzzle_max_spin = gtk::SpinButton::with_range(600.0, 3000.0, 100.0);
+        puzzle_max_spin.set_value(initial.puzzle_max_rating as f64);
+        puzzle_max_spin.set_width_chars(4);
+        puzzle_max_spin.set_tooltip_text(Some("Maximum puzzle rating"));
+        {
+            let cb = Rc::clone(&on_action);
+            let g = Rc::clone(&syncing_ui);
+            let max_s = puzzle_max_spin.clone();
+            puzzle_min_spin.connect_value_changed(move |s| {
+                if g.get() {
+                    return;
+                }
+                let lo = s.value().round() as i64;
+                let hi = (max_s.value().round() as i64).max(lo);
+                cb(TrainAction::PuzzleSetRatingRange { min: lo, max: hi });
+            });
+        }
+        {
+            let cb = Rc::clone(&on_action);
+            let g = Rc::clone(&syncing_ui);
+            let min_s = puzzle_min_spin.clone();
+            puzzle_max_spin.connect_value_changed(move |s| {
+                if g.get() {
+                    return;
+                }
+                let hi = s.value().round() as i64;
+                let lo = (min_s.value().round() as i64).min(hi);
+                cb(TrainAction::PuzzleSetRatingRange { min: lo, max: hi });
+            });
+        }
+        puzzle_range_box.append(&puzzle_min_spin);
+        puzzle_range_box.append(
+            &gtk::Label::builder()
+                .label("–")
+                .css_classes(["dim-label"])
+                .build(),
+        );
+        puzzle_range_box.append(&puzzle_max_spin);
+
+        // Multi-select Themes popover
+        let themes_pop_outer = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .margin_start(10)
+            .margin_end(10)
+            .margin_top(10)
+            .margin_bottom(10)
+            .width_request(210)
+            .build();
+        let themes_list_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .build();
+        let mut puzzle_theme_checks: Vec<(&'static str, gtk::CheckButton)> = Vec::new();
+        let mut last_group = "";
+        for &(key, label, group) in puzzles::PUZZLE_THEMES {
+            if group != last_group {
+                if !last_group.is_empty() {
+                    themes_list_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                }
+                themes_list_box.append(
+                    &gtk::Label::builder()
+                        .label(group)
+                        .xalign(0.0)
+                        .margin_top(2)
+                        .css_classes(["caption", "dim-label"])
+                        .build(),
+                );
+                last_group = group;
+            }
+            let chk = gtk::CheckButton::builder()
+                .label(label)
+                .active(initial.has_puzzle_theme(key))
+                .can_focus(false)
+                .build();
+            let cb = Rc::clone(&on_action);
+            let g = Rc::clone(&syncing_ui);
+            chk.connect_toggled(move |c| {
+                if g.get() {
+                    return;
+                }
+                cb(TrainAction::PuzzleToggleTheme {
+                    theme: key.to_string(),
+                    active: c.is_active(),
+                });
+            });
+            themes_list_box.append(&chk);
+            puzzle_theme_checks.push((key, chk));
+        }
+        let themes_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .max_content_height(300)
+            .propagate_natural_height(true)
+            .child(&themes_list_box)
+            .build();
+        themes_pop_outer.append(&themes_scroll);
+        themes_pop_outer.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let puzzle_themes_clear_btn = gtk::Button::builder()
+            .label("All themes")
+            .css_classes(["flat"])
+            .halign(gtk::Align::Start)
+            .sensitive(!initial.puzzle_themes.is_empty())
+            .build();
+        themes_pop_outer.append(&puzzle_themes_clear_btn);
+        let themes_popover = gtk::Popover::builder().child(&themes_pop_outer).build();
+        {
+            let cb = Rc::clone(&on_action);
+            let pop = themes_popover.clone();
+            puzzle_themes_clear_btn.connect_clicked(move |_| {
+                pop.popdown();
+                cb(TrainAction::PuzzleClearThemes);
+            });
+        }
+        let puzzle_themes_btn = gtk::MenuButton::builder()
+            .label(initial.puzzle_themes_button_label())
+            .popover(&themes_popover)
+            .tooltip_text(initial.puzzle_themes_tooltip())
+            .build();
+
+        let puzzle_refresh_btn = gtk::Button::builder()
+            .icon_name("view-refresh-symbolic")
+            .tooltip_text("Load a new puzzle matching current filters")
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            puzzle_refresh_btn.connect_clicked(move |_| cb(TrainAction::PuzzleLoadNext));
+        }
+        let puzzle_daily_btn = gtk::Button::builder()
+            .label("Daily Puzzle")
+            .tooltip_text("Solve today's official Lichess Daily Puzzle")
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            puzzle_daily_btn.connect_clicked(move |_| cb(TrainAction::PuzzleLoadDaily));
+        }
+        let puzzle_pack_btn = gtk::Button::builder()
+            .label("Offline Pack")
+            .tooltip_text("Download Lichess CC0 puzzles locally for instant offline rating & theme filtering")
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            puzzle_pack_btn.connect_clicked(move |_| cb(TrainAction::PuzzleOpenPackDialog));
+        }
+
+        puzzle_toolbar.append(&src_strip);
+        puzzle_toolbar.append(&mode_strip);
+        puzzle_toolbar.append(&puzzle_range_box);
+        puzzle_toolbar.append(&puzzle_themes_btn);
+        puzzle_toolbar.append(&gtk::Box::builder().hexpand(true).build());
+        puzzle_toolbar.append(&puzzle_refresh_btn);
+        puzzle_toolbar.append(&puzzle_daily_btn);
+        puzzle_toolbar.append(&puzzle_pack_btn);
+        puzzle_page.append(&puzzle_toolbar);
+
+        // Puzzles Board + Fixed-Width Right Column
+        let puzzle_workspace = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(14)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+        let puzzle_board = BoardWidget::new(
+            BoardRenderModel::with_defaults(
+                chess::START_FEN.into(),
+                "white".into(),
+                false,
+                vec![],
+                Orientation::White,
+                BoardInteraction::default(),
+                palette.clone(),
+                config.board_preset,
+                config.piece_set,
+                config.wood_grain,
+                config.coords,
+                false,
+            ),
+            Rc::clone(&assets),
+        );
+        {
+            let cb = Rc::clone(&on_action);
+            puzzle_board.connect_move(move |uci| cb(TrainAction::PuzzleMove(uci)));
+        }
+        puzzle_workspace.append(puzzle_board.widget());
+
+        let puzzle_right_col = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .width_request(370)
+            .hexpand(false)
+            .vexpand(true)
+            .css_classes(["chess-surface"])
+            .build();
+        let pr = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .margin_start(14)
+            .margin_end(14)
+            .margin_top(14)
+            .margin_bottom(14)
+            .vexpand(true)
+            .build();
+
+        // Compact 3-KPI strip: Rating | Streak | Solved
+        let kpi_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .homogeneous(true)
+            .build();
+        let mk_kpi = |caption: &str| {
+            let b = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(2)
+                .css_classes(["chess-stat-card"])
+                .build();
+            b.append(
+                &gtk::Label::builder()
+                    .label(caption)
+                    .xalign(0.0)
+                    .css_classes(["caption", "dim-label"])
+                    .build(),
+            );
+            b
+        };
+        let kpi_rating_box = mk_kpi("RATING");
+        let rating_val_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        let puzzle_rating_val = gtk::Label::builder()
+            .label("1500")
+            .xalign(0.0)
+            .css_classes(["title-4", "tabular-nums"])
+            .build();
+        let puzzle_delta_lbl = gtk::Label::builder()
+            .label("")
+            .visible(false)
+            .valign(gtk::Align::Center)
+            .css_classes(["caption", "chess-pill", "tabular-nums"])
+            .build();
+        rating_val_row.append(&puzzle_rating_val);
+        rating_val_row.append(&puzzle_delta_lbl);
+        kpi_rating_box.append(&rating_val_row);
+
+        let kpi_streak_box = mk_kpi("STREAK");
+        let puzzle_streak_val = gtk::Label::builder()
+            .label("0")
+            .xalign(0.0)
+            .css_classes(["title-4", "tabular-nums"])
+            .build();
+        kpi_streak_box.append(&puzzle_streak_val);
+
+        let kpi_solved_box = mk_kpi("SOLVED");
+        let puzzle_solved_val = gtk::Label::builder()
+            .label("0 / 0")
+            .xalign(0.0)
+            .css_classes(["title-4", "tabular-nums"])
+            .build();
+        kpi_solved_box.append(&puzzle_solved_val);
+
+        kpi_row.append(&kpi_rating_box);
+        kpi_row.append(&kpi_streak_box);
+        kpi_row.append(&kpi_solved_box);
+        pr.append(&kpi_row);
+
+        let puzzle_kicker_lbl = gtk::Label::builder()
+            .label("LICHESS PUZZLES")
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["chess-section-label"])
+            .build();
+        let puzzle_meta_lbl = gtk::Label::builder()
+            .label("")
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(34)
+            .css_classes(["caption", "dim-label", "tabular-nums"])
+            .build();
+        let puzzle_prompt_lbl = gtk::Label::builder()
+            .label("Loading puzzle…")
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(30)
+            .css_classes(["title-4"])
+            .build();
+
+        let puzzle_verdict_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(5)
+            .css_classes(["chess-stat-card"])
+            .visible(false)
+            .build();
+        let puzzle_verdict_title = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(32)
+            .css_classes(["heading"])
+            .build();
+        let puzzle_verdict_body = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(36)
+            .css_classes(["caption"])
+            .build();
+        let puzzle_verdict_line = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(36)
+            .visible(false)
+            .css_classes(["caption", "dim-label", "tabular-nums"])
+            .build();
+        puzzle_verdict_box.append(&puzzle_verdict_title);
+        puzzle_verdict_box.append(&puzzle_verdict_body);
+        puzzle_verdict_box.append(&puzzle_verdict_line);
+
+        let puzzle_themes_flow = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(false)
+            .halign(gtk::Align::Start)
+            .row_spacing(4)
+            .column_spacing(6)
+            .max_children_per_line(6)
+            .visible(false)
+            .build();
+
+        let puzzle_sol_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .visible(false)
+            .build();
+        let psol_prev = gtk::Button::builder()
+            .icon_name("go-previous-symbolic")
+            .tooltip_text("Previous solution ply")
+            .build();
+        let psol_next = gtk::Button::builder()
+            .icon_name("go-next-symbolic")
+            .tooltip_text("Next solution ply")
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            psol_prev.connect_clicked(move |_| cb(TrainAction::PuzzleStepSolution(-1)));
+        }
+        {
+            let cb = Rc::clone(&on_action);
+            psol_next.connect_clicked(move |_| cb(TrainAction::PuzzleStepSolution(1)));
+        }
+        let puzzle_sol_lbl = gtk::Label::builder()
+            .label("Step solution")
+            .hexpand(true)
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["caption", "dim-label", "tabular-nums"])
+            .build();
+        let psol_grp = gtk::Box::builder().css_classes(["linked"]).build();
+        psol_grp.append(&psol_prev);
+        psol_grp.append(&psol_next);
+        puzzle_sol_row.append(&puzzle_sol_lbl);
+        puzzle_sol_row.append(&psol_grp);
+
+        let puzzle_post_btns = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .build();
+        let puzzle_retry_btn = gtk::Button::builder()
+            .label("Try again")
+            .tooltip_text("Continue solving this puzzle (unscored)")
+            .visible(false)
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            puzzle_retry_btn.connect_clicked(move |_| cb(TrainAction::PuzzleRetry));
+        }
+        let puzzle_replay_btn = gtk::Button::builder()
+            .label("Replay")
+            .tooltip_text("Restart this puzzle from move 1 (unscored)")
+            .visible(false)
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            puzzle_replay_btn.connect_clicked(move |_| cb(TrainAction::PuzzleReplay));
+        }
+        let puzzle_next_btn = gtk::Button::builder()
+            .label("Next puzzle →")
+            .css_classes(["suggested-action"])
+            .hexpand(true)
+            .visible(false)
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            puzzle_next_btn.connect_clicked(move |_| cb(TrainAction::PuzzleLoadNext));
+        }
+        puzzle_post_btns.append(&puzzle_retry_btn);
+        puzzle_post_btns.append(&puzzle_replay_btn);
+        puzzle_post_btns.append(&puzzle_next_btn);
+
+        let puzzle_body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .build();
+        puzzle_body.append(&puzzle_kicker_lbl);
+        puzzle_body.append(&puzzle_meta_lbl);
+        puzzle_body.append(&puzzle_prompt_lbl);
+        puzzle_body.append(&puzzle_verdict_box);
+        puzzle_body.append(&puzzle_themes_flow);
+        puzzle_body.append(&puzzle_sol_row);
+        puzzle_body.append(&puzzle_post_btns);
+        let puzzle_body_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_width(false)
+            .vexpand(true)
+            .child(&puzzle_body)
+            .build();
+
+        let puzzle_util_btns = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .build();
+        let puzzle_hint_btn = gtk::Button::builder()
+            .label("Hint")
+            .tooltip_text("Highlight the piece to move (disables rating gain)")
+            .css_classes(["flat"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            puzzle_hint_btn.connect_clicked(move |_| cb(TrainAction::PuzzleHint));
+        }
+        let puzzle_reveal_btn = gtk::Button::builder()
+            .label("Show solution")
+            .css_classes(["flat"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            puzzle_reveal_btn.connect_clicked(move |_| cb(TrainAction::PuzzleReveal));
+        }
+        let puzzle_study_btn = gtk::Button::builder()
+            .label("Open in Study")
+            .tooltip_text("Inspect this puzzle in Study (solution hidden until solved or revealed)")
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            puzzle_study_btn.connect_clicked(move |_| cb(TrainAction::PuzzleOpenInStudy));
+        }
+        puzzle_util_btns.append(&puzzle_hint_btn);
+        puzzle_util_btns.append(&puzzle_reveal_btn);
+        puzzle_util_btns.append(&gtk::Box::builder().hexpand(true).build());
+        puzzle_util_btns.append(&puzzle_study_btn);
+
+        pr.append(&puzzle_body_scroll);
+        pr.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        pr.append(&puzzle_util_btns);
+        puzzle_right_col.append(&pr);
+        puzzle_workspace.append(&puzzle_right_col);
+        puzzle_page.append(&puzzle_workspace);
+        tab_stack.add_named(&puzzle_page, Some(TrainTab::Puzzles.id()));
 
         // ═════════════════════════════════════════════════════════════════════
         // TAB 2: GUESS THE MOVE (Picker + Active persisted session w/ recorder)
@@ -628,7 +1274,8 @@ impl TrainView {
                     return;
                 }
                 if let Some(n) = names.borrow().get(dd.selected() as usize).cloned() {
-                    cb(TrainAction::PickerSelectDb(n));
+                    let cb = Rc::clone(&cb);
+                    gtk::glib::idle_add_local_once(move || cb(TrainAction::PickerSelectDb(n)));
                 }
             });
         }
@@ -816,6 +1463,7 @@ impl TrainView {
             .label("GUESS THE MOVE")
             .xalign(0.0)
             .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["chess-section-label", "tabular-nums"])
             .build();
         let master_timer_lbl = gtk::Label::builder()
@@ -827,12 +1475,16 @@ impl TrainView {
         let master_title_lbl = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(34)
             .css_classes(["caption", "dim-label"])
             .build();
         let master_status_lbl = gtk::Label::builder()
             .label("Play your candidate move on the board.")
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(30)
             .css_classes(["title-4"])
             .build();
 
@@ -845,6 +1497,7 @@ impl TrainView {
             .build();
         let master_guess_lbl = gtk::Label::builder()
             .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["heading"])
             .build();
         let master_note_entry = gtk::Entry::builder()
@@ -943,6 +1596,8 @@ impl TrainView {
         let audio_transcript_lbl = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(34)
             .visible(false)
             .css_classes(["caption", "dim-label"])
             .build();
@@ -974,16 +1629,22 @@ impl TrainView {
         let master_result_title = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(32)
             .css_classes(["heading"])
             .build();
         let master_result_detail = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(36)
             .css_classes(["caption"])
             .build();
         let master_result_eval = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(36)
             .css_classes(["caption", "dim-label", "tabular-nums"])
             .build();
         master_result_box.append(&master_result_title);
@@ -1034,13 +1695,24 @@ impl TrainView {
         mr_foot.append(&gtk::Box::builder().hexpand(true).build());
         mr_foot.append(&study_m_btn);
 
-        mr.append(&mr_top);
-        mr.append(&master_title_lbl);
-        mr.append(&master_status_lbl);
-        mr.append(&master_explain_box);
-        mr.append(&master_result_box);
-        mr.append(&mr_act);
-        mr.append(&gtk::Box::builder().vexpand(true).build());
+        let master_body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(10)
+            .build();
+        master_body.append(&mr_top);
+        master_body.append(&master_title_lbl);
+        master_body.append(&master_status_lbl);
+        master_body.append(&master_explain_box);
+        master_body.append(&master_result_box);
+        master_body.append(&mr_act);
+        let master_body_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_width(false)
+            .vexpand(true)
+            .child(&master_body)
+            .build();
+
+        mr.append(&master_body_scroll);
         mr.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         mr.append(&mr_foot);
         master_right_col.append(&mr);
@@ -1119,6 +1791,7 @@ impl TrainView {
             root,
             tab_buttons: [
                 (TrainTab::Gym, t_gym),
+                (TrainTab::Puzzles, t_puzzles),
                 (TrainTab::GuessMove, t_guess),
                 (TrainTab::History, t_hist),
             ],
@@ -1127,6 +1800,7 @@ impl TrainView {
             gym_acct_row,
             gym_acct_dropdown,
             gym_acct_ids,
+            gym_acct_labels: RefCell::new(vec!["No account".into()]),
             gym_cards_flow,
             gym_discovery_lbl,
             gym_empty_box,
@@ -1149,12 +1823,51 @@ impl TrainView {
             gym_reveal_btn,
             gym_retry_btn,
             last_gym_key: RefCell::new((None, String::new(), 0, None, String::new())),
+            puzzle_toolbar,
+            puzzle_src_live_btn,
+            puzzle_src_offline_btn,
+            puzzle_mode_adaptive_btn,
+            puzzle_mode_custom_btn,
+            puzzle_range_box,
+            puzzle_min_spin,
+            puzzle_max_spin,
+            puzzle_themes_btn,
+            puzzle_theme_checks,
+            puzzle_themes_clear_btn,
+            puzzle_refresh_btn,
+            puzzle_daily_btn,
+            puzzle_pack_btn,
+            puzzle_workspace,
+            puzzle_board,
+            puzzle_right_col,
+            puzzle_rating_val,
+            puzzle_delta_lbl,
+            puzzle_streak_val,
+            puzzle_solved_val,
+            puzzle_kicker_lbl,
+            puzzle_meta_lbl,
+            puzzle_prompt_lbl,
+            puzzle_verdict_box,
+            puzzle_verdict_title,
+            puzzle_verdict_body,
+            puzzle_verdict_line,
+            puzzle_themes_flow,
+            puzzle_sol_row,
+            puzzle_sol_lbl,
+            puzzle_retry_btn,
+            puzzle_replay_btn,
+            puzzle_next_btn,
+            puzzle_hint_btn,
+            puzzle_reveal_btn,
+            puzzle_study_btn,
+            last_puzzle_key: RefCell::new((None, 0, None, String::new(), 0, false)),
             master_stack,
             resume_card,
             resume_sub_lbl,
             setup_card,
             picker_db_dropdown,
             picker_db_names,
+            picker_db_labels: RefCell::new(vec!["No database".into()]),
             picker_search,
             picker_white_btn,
             picker_black_btn,
@@ -1216,6 +1929,13 @@ impl TrainView {
             self.gym_right_col.set_width_request(-1);
             self.gym_right_col.set_height_request(160);
             self.gym_right_col.set_hexpand(true);
+            self.puzzle_toolbar
+                .set_orientation(gtk::Orientation::Vertical);
+            self.puzzle_workspace
+                .set_orientation(gtk::Orientation::Vertical);
+            self.puzzle_right_col.set_width_request(-1);
+            self.puzzle_right_col.set_height_request(180);
+            self.puzzle_right_col.set_hexpand(true);
             self.master_active_box
                 .set_orientation(gtk::Orientation::Vertical);
             self.master_right_col.set_width_request(-1);
@@ -1240,9 +1960,17 @@ impl TrainView {
             self.gym_focus_box
                 .set_orientation(gtk::Orientation::Horizontal);
             self.gym_right_col
-                .set_width_request(if compact { 300 } else { 370 });
+                .set_width_request(if compact { 320 } else { 370 });
             self.gym_right_col.set_height_request(-1);
             self.gym_right_col.set_hexpand(false);
+            self.puzzle_toolbar
+                .set_orientation(gtk::Orientation::Horizontal);
+            self.puzzle_workspace
+                .set_orientation(gtk::Orientation::Horizontal);
+            self.puzzle_right_col
+                .set_width_request(if compact { 320 } else { 370 });
+            self.puzzle_right_col.set_height_request(-1);
+            self.puzzle_right_col.set_hexpand(false);
             self.master_active_box
                 .set_orientation(gtk::Orientation::Horizontal);
             self.master_right_col
@@ -1296,6 +2024,7 @@ impl TrainView {
 
         match st.active_tab {
             TrainTab::Gym => self.render_gym(st, accounts, config, palette, has_engine, job_busy),
+            TrainTab::Puzzles => self.render_puzzles(st, config, palette, job_busy),
             TrainTab::GuessMove => {
                 self.render_master(st, databases, config, palette, has_whisper);
             }
@@ -1334,12 +2063,6 @@ impl TrainView {
                     false
                 }
             };
-            let show_eval = st.gym_show_eval_bar();
-            let eval_score = if show_eval {
-                Some(EvalScore::default())
-            } else {
-                None
-            };
             let orient = if view.side == "black" {
                 Orientation::Black
             } else {
@@ -1361,8 +2084,8 @@ impl TrainView {
                 m.piece_set = config.piece_set;
                 m.wood_grain = config.wood_grain;
                 m.coords = config.coords;
-                m.show_eval_bar = show_eval;
-                m.eval_score = eval_score;
+                m.show_eval_bar = false;
+                m.eval_score = None;
                 m.engine_arrow = None;
                 m.input_locked = locked;
             });
@@ -1425,10 +2148,24 @@ impl TrainView {
                         } else {
                             "grade-blunder"
                         });
-                        let headline = if !fb.best.is_empty() {
+                        let headline = if fb.chosen.is_empty() {
+                            if !fb.best.is_empty() {
+                                format!("Best move: {}", fb.best)
+                            } else {
+                                "Solution revealed".into()
+                            }
+                        } else if fb.correct && fb.chosen.ends_with('#') {
+                            format!("Played {} · Checkmate", fb.chosen)
+                        } else if fb.correct
+                            && (fb.best.is_empty()
+                                || fb.chosen == fb.best
+                                || view.mode == "tactics")
+                        {
+                            format!("Played {} · Correct", fb.chosen)
+                        } else if !fb.best.is_empty() {
                             format!("Played {} · Best {}", fb.chosen, fb.best)
                         } else {
-                            format!("Played {} ({})", fb.chosen, fb.grade)
+                            format!("Played {}", fb.chosen)
                         };
                         self.gym_verdict_title.set_label(&headline);
                         self.gym_verdict_body.set_label(&fb.explanation);
@@ -1500,10 +2237,15 @@ impl TrainView {
                 (labels, idx)
             }
         };
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        self.gym_acct_dropdown
-            .set_model(Some(&gtk::StringList::new(&refs)));
-        self.gym_acct_dropdown.set_selected(idx);
+        if *self.gym_acct_labels.borrow() != labels {
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            self.gym_acct_dropdown
+                .set_model(Some(&gtk::StringList::new(&refs)));
+            *self.gym_acct_labels.borrow_mut() = labels;
+        }
+        if self.gym_acct_dropdown.selected() != idx {
+            self.gym_acct_dropdown.set_selected(idx);
+        }
         self.gym_acct_row.set_visible(!accounts.is_empty());
 
         if accounts.is_empty() {
@@ -1637,6 +2379,398 @@ impl TrainView {
         }
         a_card.append(&play_a);
         self.gym_cards_flow.insert(&a_card, -1);
+    }
+
+    fn render_puzzles(
+        &self,
+        st: &TrainState,
+        config: &AppConfig,
+        palette: &OmarchyPalette,
+        job_busy: bool,
+    ) {
+        // 1. Toolbar controls
+        self.puzzle_src_live_btn
+            .set_active(st.puzzle_source == PuzzleSource::LiveApi);
+        self.puzzle_src_offline_btn
+            .set_active(st.puzzle_source == PuzzleSource::Offline);
+        let offline_lbl = if st.puzzle_pack.total > 0 {
+            format!("Offline ({})", st.puzzle_pack.total)
+        } else {
+            "Offline".into()
+        };
+        if self.puzzle_src_offline_btn.label().as_deref() != Some(offline_lbl.as_str()) {
+            self.puzzle_src_offline_btn.set_label(&offline_lbl);
+        }
+
+        self.puzzle_mode_adaptive_btn
+            .set_active(st.puzzle_mode == PuzzleMode::Adaptive);
+        self.puzzle_mode_custom_btn
+            .set_active(st.puzzle_mode == PuzzleMode::Custom);
+        self.puzzle_range_box
+            .set_visible(st.puzzle_mode == PuzzleMode::Custom);
+        if self.puzzle_min_spin.value().round() as i64 != st.puzzle_min_rating {
+            self.puzzle_min_spin.set_value(st.puzzle_min_rating as f64);
+        }
+        if self.puzzle_max_spin.value().round() as i64 != st.puzzle_max_rating {
+            self.puzzle_max_spin.set_value(st.puzzle_max_rating as f64);
+        }
+
+        let themes_lbl = st.puzzle_themes_button_label();
+        if self.puzzle_themes_btn.label().as_deref() != Some(themes_lbl.as_str()) {
+            self.puzzle_themes_btn.set_label(&themes_lbl);
+        }
+        self.puzzle_themes_btn
+            .set_tooltip_text(Some(&st.puzzle_themes_tooltip()));
+        for (key, chk) in &self.puzzle_theme_checks {
+            let want = st.has_puzzle_theme(key);
+            if chk.is_active() != want {
+                chk.set_active(want);
+            }
+        }
+        self.puzzle_themes_clear_btn
+            .set_sensitive(!st.puzzle_themes.is_empty());
+
+        let daily_lbl = if st.puzzle_profile.is_daily_solved_today() {
+            "Daily ✓"
+        } else {
+            "Daily Puzzle"
+        };
+        if self.puzzle_daily_btn.label().as_deref() != Some(daily_lbl) {
+            self.puzzle_daily_btn.set_label(daily_lbl);
+        }
+        self.puzzle_refresh_btn.set_sensitive(!st.puzzle_loading);
+        self.puzzle_daily_btn.set_sensitive(!st.puzzle_loading);
+        self.puzzle_pack_btn.set_sensitive(!job_busy);
+
+        // 2. Profile KPIs
+        self.puzzle_rating_val
+            .set_label(&st.puzzle_profile.rounded_rating().to_string());
+        self.puzzle_streak_val
+            .set_label(&st.puzzle_profile.streak.to_string());
+        self.puzzle_streak_val.set_tooltip_text(Some(&format!(
+            "Current streak: {} · Best streak: {}",
+            st.puzzle_profile.streak, st.puzzle_profile.best_streak
+        )));
+        self.puzzle_solved_val.set_label(&format!(
+            "{} / {}",
+            st.puzzle_profile.solved,
+            st.puzzle_profile.total_attempts()
+        ));
+
+        let delta = st.active_puzzle.as_ref().and_then(|ap| match ap.phase {
+            PuzzlePhase::Solved {
+                rated: true,
+                rating_delta,
+            }
+            | PuzzlePhase::Failed {
+                rated: true,
+                rating_delta,
+                ..
+            }
+            | PuzzlePhase::Revealed {
+                rated: true,
+                rating_delta,
+            } if rating_delta != 0 => Some(rating_delta),
+            _ => None,
+        });
+        self.puzzle_delta_lbl.remove_css_class("grade-best");
+        self.puzzle_delta_lbl.remove_css_class("grade-blunder");
+        if let Some(d) = delta {
+            let text = if d > 0 {
+                format!("+{d}")
+            } else {
+                format!("{d}")
+            };
+            self.puzzle_delta_lbl.set_label(&text);
+            self.puzzle_delta_lbl.add_css_class(if d > 0 {
+                "grade-best"
+            } else {
+                "grade-blunder"
+            });
+            self.puzzle_delta_lbl.set_visible(true);
+        } else {
+            self.puzzle_delta_lbl.set_visible(false);
+        }
+
+        // 3. Active puzzle board + side panel
+        clear_flowbox(&self.puzzle_themes_flow);
+        let Some(ref ap) = st.active_puzzle else {
+            let key = (None, 0, None, chess::START_FEN.to_string(), 0, false);
+            let changed = {
+                let mut prev = self.last_puzzle_key.borrow_mut();
+                if *prev != key {
+                    *prev = key;
+                    true
+                } else {
+                    false
+                }
+            };
+            let bs = chess::board_state(chess::START_FEN).expect("START_FEN");
+            self.puzzle_board.update(changed, |m| {
+                m.fen = bs.fen.clone();
+                m.turn = bs.turn.clone();
+                m.in_check = bs.check;
+                m.legal_moves = bs.legal_moves;
+                m.orientation = Orientation::White;
+                if changed {
+                    m.interaction = BoardInteraction::default();
+                }
+                m.palette = palette.clone();
+                m.preset = config.board_preset;
+                m.piece_set = config.piece_set;
+                m.wood_grain = config.wood_grain;
+                m.coords = config.coords;
+                m.show_eval_bar = false;
+                m.eval_score = None;
+                m.engine_arrow = None;
+                m.input_locked = true;
+            });
+
+            self.puzzle_kicker_lbl.set_label("LICHESS PUZZLES");
+            self.puzzle_meta_lbl.set_label(if st.puzzle_pack.total > 0 {
+                "Choose Offline or Live API, pick themes, and solve."
+            } else {
+                "Works live via Lichess API, or download an Offline Pack for instant rating & theme filtering."
+            });
+            if st.puzzle_loading {
+                self.puzzle_prompt_lbl.set_label("Loading puzzle…");
+                self.puzzle_verdict_box.set_visible(false);
+            } else if let Some(ref err) = st.puzzle_error {
+                self.puzzle_prompt_lbl.set_label("Could not load puzzle");
+                self.puzzle_verdict_box.set_visible(true);
+                self.puzzle_verdict_title.remove_css_class("grade-best");
+                self.puzzle_verdict_title.add_css_class("grade-blunder");
+                self.puzzle_verdict_title.set_label("Load error");
+                self.puzzle_verdict_body.set_label(err);
+                self.puzzle_verdict_line.set_visible(false);
+            } else {
+                self.puzzle_prompt_lbl
+                    .set_label("Ready for your next Lichess puzzle.");
+                self.puzzle_verdict_box.set_visible(false);
+            }
+            self.puzzle_themes_flow.set_visible(false);
+            self.puzzle_sol_row.set_visible(false);
+            self.puzzle_retry_btn.set_visible(false);
+            self.puzzle_replay_btn.set_visible(false);
+            self.puzzle_next_btn.set_visible(!st.puzzle_loading);
+            self.puzzle_next_btn.set_label("Load puzzle →");
+            self.puzzle_hint_btn.set_visible(false);
+            self.puzzle_reveal_btn.set_visible(false);
+            self.puzzle_study_btn.set_sensitive(false);
+            return;
+        };
+
+        let fen = ap.display_fen().to_string();
+        let bs = chess::board_state(&fen).unwrap_or_else(|_| ap.board_state.clone());
+        let complete = ap.is_complete();
+        let key = (
+            Some(ap.puzzle.id.clone()),
+            ap.step,
+            ap.solution_cursor,
+            fen.clone(),
+            ap.interaction.highlights.len(),
+            complete,
+        );
+        let pos_changed = {
+            let mut prev = self.last_puzzle_key.borrow_mut();
+            if *prev != key {
+                *prev = key;
+                true
+            } else {
+                false
+            }
+        };
+        let locked = st.puzzle_loading || ap.phase != PuzzlePhase::Solving;
+        let display_last = ap.display_last_move().and_then(parse_uci_squares);
+        self.puzzle_board.update(pos_changed, |m| {
+            m.fen = fen;
+            m.turn = bs.turn.clone();
+            m.in_check = bs.check;
+            m.legal_moves = bs.legal_moves;
+            m.orientation = ap.orientation();
+            if pos_changed {
+                let mut inter = ap.interaction.clone();
+                inter.last_move = display_last;
+                m.interaction = inter;
+            }
+            m.palette = palette.clone();
+            m.preset = config.board_preset;
+            m.piece_set = config.piece_set;
+            m.wood_grain = config.wood_grain;
+            m.coords = config.coords;
+            m.show_eval_bar = false;
+            m.eval_score = None;
+            m.engine_arrow = None;
+            m.input_locked = locked;
+        });
+
+        let side_word = ap.solver_side_label();
+        let kicker = if let Some(ref d) = ap.puzzle.daily_date
+            && ap.is_daily
+        {
+            format!("DAILY PUZZLE · {d} · {} TO MOVE", side_word.to_uppercase())
+        } else {
+            format!(
+                "LICHESS PUZZLE #{} · {} TO MOVE",
+                ap.puzzle.id,
+                side_word.to_uppercase()
+            )
+        };
+        self.puzzle_kicker_lbl.set_label(&kicker);
+
+        let show_spoilers = complete || matches!(ap.phase, PuzzlePhase::Failed { .. });
+        let mode_word = if ap.rated && !ap.hint_used {
+            "Rated"
+        } else if ap.hint_used {
+            "Hint used · Unrated"
+        } else {
+            "Practice · Unrated"
+        };
+        let meta = if show_spoilers || !ap.rated {
+            if ap.puzzle.plays > 0 {
+                format!(
+                    "{mode_word} · Rating {} · {} plays",
+                    ap.puzzle.rating, ap.puzzle.plays
+                )
+            } else {
+                format!("{mode_word} · Rating {}", ap.puzzle.rating)
+            }
+        } else {
+            format!("{mode_word} · Puzzle rating revealed on completion")
+        };
+        self.puzzle_meta_lbl.set_label(&meta);
+
+        self.puzzle_verdict_title.remove_css_class("grade-best");
+        self.puzzle_verdict_title.remove_css_class("grade-blunder");
+        match &ap.phase {
+            PuzzlePhase::Solving => {
+                if st.puzzle_loading {
+                    self.puzzle_prompt_lbl.set_label("Loading next puzzle…");
+                } else if ap.step > 0 {
+                    self.puzzle_prompt_lbl
+                        .set_label("Good move! Keep the sequence going.");
+                } else {
+                    self.puzzle_prompt_lbl
+                        .set_label(&format!("Find the best move for {side_word}."));
+                }
+                if let Some(ref err) = st.puzzle_error {
+                    self.puzzle_verdict_box.set_visible(true);
+                    self.puzzle_verdict_title.add_css_class("grade-blunder");
+                    self.puzzle_verdict_title.set_label("Network notice");
+                    self.puzzle_verdict_body.set_label(err);
+                    self.puzzle_verdict_line.set_visible(false);
+                } else {
+                    self.puzzle_verdict_box.set_visible(false);
+                }
+            }
+            PuzzlePhase::WaitingReply => {
+                self.puzzle_prompt_lbl.set_label("Good move! Opponent responding…");
+                self.puzzle_verdict_box.set_visible(false);
+            }
+            PuzzlePhase::Failed {
+                wrong_san,
+                rated,
+                rating_delta,
+            } => {
+                self.puzzle_prompt_lbl.set_label("Not quite");
+                self.puzzle_verdict_box.set_visible(true);
+                self.puzzle_verdict_title.add_css_class("grade-blunder");
+                let suffix = if *rated && *rating_delta != 0 {
+                    format!(" ({rating_delta})")
+                } else {
+                    String::new()
+                };
+                self.puzzle_verdict_title
+                    .set_label(&format!("{wrong_san} isn't the best move{suffix}"));
+                self.puzzle_verdict_body.set_label(
+                    "Try another idea on the board, ask for a hint, or show the full solution.",
+                );
+                self.puzzle_verdict_line.set_visible(false);
+            }
+            PuzzlePhase::Solved {
+                rated,
+                rating_delta,
+            } => {
+                self.puzzle_prompt_lbl.set_label("Solved!");
+                self.puzzle_verdict_box.set_visible(true);
+                self.puzzle_verdict_title.add_css_class("grade-best");
+                let suffix = if *rated && *rating_delta > 0 {
+                    format!(" (+{rating_delta})")
+                } else if *rated && *rating_delta < 0 {
+                    format!(" ({rating_delta})")
+                } else {
+                    String::new()
+                };
+                self.puzzle_verdict_title
+                    .set_label(&format!("Puzzle complete{suffix}"));
+                self.puzzle_verdict_body.set_label(if *rated {
+                    "Clean solve — rating and streak updated."
+                } else {
+                    "Solved in practice mode."
+                });
+                self.puzzle_verdict_line
+                    .set_label(&format!("Line: {}", ap.solution_san_text()));
+                self.puzzle_verdict_line.set_visible(true);
+            }
+            PuzzlePhase::Revealed {
+                rated,
+                rating_delta,
+            } => {
+                self.puzzle_prompt_lbl.set_label("Solution revealed");
+                self.puzzle_verdict_box.set_visible(true);
+                self.puzzle_verdict_title.add_css_class("grade-blunder");
+                let suffix = if *rated && *rating_delta != 0 {
+                    format!(" ({rating_delta})")
+                } else {
+                    String::new()
+                };
+                self.puzzle_verdict_title
+                    .set_label(&format!("Winning sequence{suffix}"));
+                self.puzzle_verdict_body
+                    .set_label("Step through the moves below or open in Study to inspect lines.");
+                self.puzzle_verdict_line
+                    .set_label(&format!("Line: {}", ap.solution_san_text()));
+                self.puzzle_verdict_line.set_visible(true);
+            }
+        }
+
+        // Theme pills (revealed once the puzzle is finished or missed so they never spoil solving)
+        if show_spoilers && !ap.puzzle.themes.is_empty() {
+            for t in ap.puzzle.themes.iter().take(6) {
+                let pill = gtk::Label::builder()
+                    .label(puzzles::theme_label(t))
+                    .css_classes(["caption", "chess-pill"])
+                    .build();
+                self.puzzle_themes_flow.insert(&pill, -1);
+            }
+            self.puzzle_themes_flow.set_visible(true);
+        } else {
+            self.puzzle_themes_flow.set_visible(false);
+        }
+
+        // Solution stepper
+        let total_plies = ap.solution_frames.len().saturating_sub(1);
+        if complete && total_plies > 0 {
+            let cur = ap.solution_cursor.unwrap_or(total_plies).min(total_plies);
+            self.puzzle_sol_lbl
+                .set_label(&format!("Step solution ({cur}/{total_plies})"));
+            self.puzzle_sol_row.set_visible(true);
+        } else {
+            self.puzzle_sol_row.set_visible(false);
+        }
+
+        let is_failed = matches!(ap.phase, PuzzlePhase::Failed { .. });
+        let is_solving = ap.phase == PuzzlePhase::Solving;
+        self.puzzle_retry_btn.set_visible(is_failed);
+        self.puzzle_replay_btn.set_visible(complete);
+        self.puzzle_next_btn.set_label("Next puzzle →");
+        self.puzzle_next_btn
+            .set_visible(complete || is_failed);
+        self.puzzle_next_btn.set_sensitive(!st.puzzle_loading);
+        self.puzzle_hint_btn.set_visible(is_solving);
+        self.puzzle_hint_btn.set_sensitive(!st.puzzle_loading);
+        self.puzzle_reveal_btn.set_visible(is_solving || is_failed);
+        self.puzzle_study_btn.set_sensitive(true);
     }
 
     fn render_master(
@@ -1870,10 +3004,15 @@ impl TrainView {
                 (labels, idx)
             }
         };
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        self.picker_db_dropdown
-            .set_model(Some(&gtk::StringList::new(&refs)));
-        self.picker_db_dropdown.set_selected(idx);
+        if *self.picker_db_labels.borrow() != labels {
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            self.picker_db_dropdown
+                .set_model(Some(&gtk::StringList::new(&refs)));
+            *self.picker_db_labels.borrow_mut() = labels;
+        }
+        if self.picker_db_dropdown.selected() != idx {
+            self.picker_db_dropdown.set_selected(idx);
+        }
         self.picker_db_dropdown.set_sensitive(!databases.is_empty());
 
         self.picker_white_btn.set_active(st.picker_side != "black");

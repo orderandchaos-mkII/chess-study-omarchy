@@ -12,28 +12,37 @@ pub mod games;
 pub mod moves;
 pub mod palette;
 pub mod repertoire;
+pub mod studies;
 pub mod study;
 pub mod train;
 pub mod worker;
 
 use serde::{Deserialize, Serialize};
 
-/// Top-level calm navigation hubs (`Ctrl+1`..`Ctrl+4`).
+/// Top-level calm navigation hubs (`Ctrl+1`..`Ctrl+5`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Hub {
     #[default]
     Study,
+    Studies,
     Games,
     Train,
     Repertoire,
 }
 
 impl Hub {
-    pub const ALL: [Self; 4] = [Self::Study, Self::Games, Self::Train, Self::Repertoire];
+    pub const ALL: [Self; 5] = [
+        Self::Study,
+        Self::Studies,
+        Self::Games,
+        Self::Train,
+        Self::Repertoire,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Study => "study",
+            Self::Studies => "studies",
             Self::Games => "games",
             Self::Train => "train",
             Self::Repertoire => "repertoire",
@@ -43,6 +52,7 @@ impl Hub {
     pub fn title(self) -> &'static str {
         match self {
             Self::Study => "Study",
+            Self::Studies => "Studies",
             Self::Games => "Games",
             Self::Train => "Train",
             Self::Repertoire => "Repertoire",
@@ -52,6 +62,7 @@ impl Hub {
     pub fn icon_name(self) -> &'static str {
         match self {
             Self::Study => "view-grid-symbolic",
+            Self::Studies => "document-edit-symbolic",
             Self::Games => "view-list-symbolic",
             Self::Train => "media-playback-start-symbolic",
             Self::Repertoire => "accessories-dictionary-symbolic",
@@ -61,6 +72,7 @@ impl Hub {
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
             "study" => Some(Self::Study),
+            "studies" => Some(Self::Studies),
             "games" => Some(Self::Games),
             "train" => Some(Self::Train),
             "repertoire" => Some(Self::Repertoire),
@@ -114,6 +126,13 @@ pub enum ExplorerScope {
     #[default]
     Position,
     OpeningEco,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExplorerSource {
+    #[default]
+    Local,
+    LichessMasters,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +242,17 @@ pub enum DatabaseJob {
         done: usize,
         total: usize,
     },
+    PullingMasters {
+        month: String,
+        imported: u64,
+        target: usize,
+        indexing: bool,
+    },
+    PullingPuzzles {
+        imported: u64,
+        target: usize,
+        scanned: u64,
+    },
 }
 
 impl DatabaseJob {
@@ -263,6 +293,27 @@ impl DatabaseJob {
             Self::Scouting { done, total } => {
                 Some(format!("Building scout report ({done}/{total} games)…"))
             }
+            Self::PullingMasters {
+                month,
+                imported,
+                target,
+                indexing,
+            } => Some(if *indexing {
+                format!("Building search index for Lichess Masters ({imported} added)…")
+            } else if month.is_empty() {
+                "Fetching Lichess Masters archive list…".into()
+            } else {
+                format!("Pulling Lichess Masters ({month} · {imported}/{target} new games)…")
+            }),
+            Self::PullingPuzzles {
+                imported,
+                target,
+                scanned,
+            } => Some(if *scanned == 0 {
+                "Connecting to Lichess Puzzle database…".into()
+            } else {
+                format!("Downloading Lichess Puzzles ({imported}/{target} saved · {scanned} scanned)…")
+            }),
         }
     }
 }

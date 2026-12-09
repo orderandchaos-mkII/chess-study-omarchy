@@ -27,8 +27,24 @@ install -dm755 "${ASSET_DIR}/pieces" "${ASSET_DIR}/textures"
 install -m644 "${REPO_ROOT}/assets/pieces/"*.svg "${ASSET_DIR}/pieces/"
 install -m644 "${REPO_ROOT}/assets/textures/"*.jpg "${ASSET_DIR}/textures/"
 
-install -Dm644 "${REPO_ROOT}/assets/icons/dev.orderandchaos.ChessStudy.svg" \
-  "${ICON_DIR}/dev.orderandchaos.ChessStudy.svg"
+ICON_NAME="dev.orderandchaos.ChessStudy"
+OMARCHY_ICONS_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/omarchy/icons"
+if command -v omarchy-theme-set-icons >/dev/null 2>&1; then
+  install -Dm644 "${REPO_ROOT}/assets/icons/papercraft/${ICON_NAME}.svg.tpl" \
+    "${OMARCHY_ICONS_DIR}/papercraft/${ICON_NAME}.svg.tpl"
+  install -Dm644 "${REPO_ROOT}/assets/icons/arcade/${ICON_NAME}.svg.tpl" \
+    "${OMARCHY_ICONS_DIR}/arcade/${ICON_NAME}.svg.tpl"
+  install -Dm644 "${REPO_ROOT}/assets/icons/${ICON_NAME}.svg" \
+    "${OMARCHY_ICONS_DIR}/original/${ICON_NAME}.svg"
+  # Remove any static non-symlink hicolor icon so Omarchy links the live-themed SVG.
+  if [[ -f "${ICON_DIR}/${ICON_NAME}.svg" && ! -L "${ICON_DIR}/${ICON_NAME}.svg" ]]; then
+    rm -f "${ICON_DIR}/${ICON_NAME}.svg"
+  fi
+  omarchy-theme-set-icons || true
+else
+  install -Dm644 "${REPO_ROOT}/assets/icons/${ICON_NAME}.svg" \
+    "${ICON_DIR}/${ICON_NAME}.svg"
+fi
 
 install -dm755 "${APP_DIR}"
 sed "s|^Exec=chess-study$|Exec=${BIN_DIR}/chess-study|" \

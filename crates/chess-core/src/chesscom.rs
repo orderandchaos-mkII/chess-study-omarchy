@@ -829,12 +829,37 @@ fn import_record(
 pub struct StatsFilter {
     pub account: i64,
     pub time_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub time_classes: Vec<String>,
     pub side: Option<String>,
     pub from: Option<i64>,
     pub to: Option<i64>,
     pub rated: Option<bool>,
     #[serde(default)]
     pub offset: u64,
+}
+
+impl StatsFilter {
+    /// Returns sorted, deduplicated time classes from `time_class` and `time_classes`.
+    pub fn effective_time_classes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(tc) = self
+            .time_class
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(tc.to_string());
+        }
+        for tc in &self.time_classes {
+            let t = tc.trim();
+            if !t.is_empty() && !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+            }
+        }
+        out.sort();
+        out
+    }
 }
 #[derive(Default, Serialize)]
 struct Group {
@@ -870,11 +895,20 @@ pub fn statistics(path: &Path, f: &StatsFilter) -> Result<Value> {
     let db = store::open(path)?;
     let mut clauses = vec!["c.account=?".to_string()];
     let mut args: Vec<rusqlite::types::Value> = vec![f.account.into()];
-    for (column, value) in [("time_class", &f.time_class), ("side", &f.side)] {
-        if let Some(value) = value.as_ref().filter(|s| !s.is_empty()) {
-            clauses.push(format!("c.{column}=?"));
-            args.push(value.clone().into());
+    let time_classes = f.effective_time_classes();
+    if time_classes.len() == 1 {
+        clauses.push("c.time_class=?".into());
+        args.push(time_classes[0].clone().into());
+    } else if time_classes.len() > 1 {
+        let placeholders = vec!["?"; time_classes.len()].join(",");
+        clauses.push(format!("c.time_class IN ({placeholders})"));
+        for tc in time_classes {
+            args.push(tc.into());
         }
+    }
+    if let Some(side) = f.side.as_ref().filter(|s| !s.is_empty()) {
+        clauses.push("c.side=?".into());
+        args.push(side.clone().into());
     }
     for (op, value) in [(">=", f.from), ("<", f.to)] {
         if let Some(value) = value {

@@ -196,6 +196,13 @@ pub struct KeyMoment {
     pub grade: MoveGrade,
     pub swing_score: f64,
     pub best_san: String,
+    pub loss_label: String,
+    pub refutation_pv: Vec<String>,
+    pub refutation_pv_tokens: Vec<String>,
+    pub refutation_line_san: String,
+    pub best_pv: Vec<String>,
+    pub best_pv_tokens: Vec<String>,
+    pub best_line_san: String,
     pub detail: String,
 }
 
@@ -227,6 +234,55 @@ fn avg_cp_loss(summary: &Json, side: &str) -> Option<f64> {
     }
     let sum = s["cp_loss_sum"].as_i64()?;
     Some(sum as f64 / compared as f64)
+}
+
+fn parse_uci_list(v: &Json) -> Vec<String> {
+    v.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().filter(|s| !s.is_empty()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Formats up to `max_plies` UCI moves from `fen` into per-ply compact SAN
+/// tokens (omitting redundant black move numbers after a preceding white move,
+/// and using non-breaking hyphens so castling notation stays intact).
+pub fn format_compact_pv_tokens(fen: &str, pv: &[String], max_plies: usize) -> Vec<String> {
+    if pv.is_empty() || max_plies == 0 {
+        return Vec::new();
+    }
+    let Ok(mut scratch) = Game::new(fen) else {
+        return Vec::new();
+    };
+    let mut cursor = 0usize;
+    let mut parts = Vec::new();
+    for (i, uci) in pv.iter().take(max_plies).enumerate() {
+        let parent_fen = scratch.nodes[cursor].fen.clone();
+        let Ok(next) = scratch.add_move(cursor, uci) else {
+            break;
+        };
+        let mut fields = parent_fen.split_whitespace();
+        let _board = fields.next();
+        let turn = fields.next().unwrap_or("w");
+        let fullmove = fields.nth(3).unwrap_or("1");
+        let san = scratch.nodes[next].san.replace('-', "\u{2011}");
+        if turn == "w" {
+            parts.push(format!("{fullmove}. {san}"));
+        } else if i == 0 {
+            parts.push(format!("{fullmove}... {san}"));
+        } else {
+            parts.push(san);
+        }
+        cursor = next;
+    }
+    parts
+}
+
+/// Formats up to `max_plies` UCI moves from `fen` as a compact PGN string.
+pub fn format_compact_pv(fen: &str, pv: &[String], max_plies: usize) -> String {
+    format_compact_pv_tokens(fen, pv, max_plies).join(" ")
 }
 
 /// Builds a calm, digest-ready `ReviewSummary` (eval curve + top 5 key moments
@@ -301,20 +357,59 @@ pub fn summarize_review(game: &Game, review: &Json) -> ReviewSummary {
             );
             if is_notable && child < game.nodes.len() {
                 let best_san = m["best"].as_str().unwrap_or("").to_string();
+                let loss_label = match g {
+                    MoveGrade::Brilliant => "Tactical sacrifice".into(),
+                    MoveGrade::Great => "Only critical move".into(),
+                    _ => m["loss_cp"]
+                        .as_i64()
+                        .map(|cp| format!("−{:.1} pawns", cp as f64 / 100.0))
+                        .unwrap_or_else(|| {
+                            m["label"].as_str().unwrap_or("Eval swing").to_string()
+                        }),
+                };
+                let is_error = matches!(g, MoveGrade::Mistake | MoveGrade::Blunder);
+                let mut refutation_pv = if is_error {
+                    parse_uci_list(&m["reply_pv"])
+                } else {
+                    Vec::new()
+                };
+                if is_error
+                    && refutation_pv.is_empty()
+                    && let Some(reply_uci) = m["after"]["best"].as_str().filter(|s| !s.is_empty())
+                {
+                    refutation_pv.push(reply_uci.to_string());
+                }
+                let refutation_pv_tokens = if is_error {
+                    game.nodes
+                        .get(child)
+                        .map(|n| format_compact_pv_tokens(&n.fen, &refutation_pv, 5))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let refutation_line_san = refutation_pv_tokens.join(" ");
+
+                let mut best_pv = parse_uci_list(&m["pv"]);
+                if best_pv.is_empty()
+                    && let Some(best_uci) = m["before"]["best"].as_str().filter(|s| !s.is_empty())
+                {
+                    best_pv.push(best_uci.to_string());
+                }
+                let best_max_plies = if is_error { 5 } else { 6 };
+                let best_pv_tokens = game
+                    .nodes
+                    .get(pre_node)
+                    .map(|n| format_compact_pv_tokens(&n.fen, &best_pv, best_max_plies))
+                    .unwrap_or_default();
+                let best_line_san = best_pv_tokens.join(" ");
                 let detail = match g {
                     MoveGrade::Brilliant => "Sacrifice finding a strong tactical idea".into(),
                     MoveGrade::Great => "Only critical move keeping the advantage".into(),
                     _ => {
-                        let loss = m["loss_cp"]
-                            .as_i64()
-                            .map(|cp| format!("−{:.1} pawns", cp as f64 / 100.0))
-                            .unwrap_or_else(|| {
-                                m["label"].as_str().unwrap_or("Eval swing").to_string()
-                            });
                         if !best_san.is_empty() {
-                            format!("{loss} · best was {best_san}")
+                            format!("{loss_label} · best was {best_san}")
                         } else {
-                            loss
+                            loss_label.clone()
                         }
                     }
                 };
@@ -327,6 +422,13 @@ pub fn summarize_review(game: &Game, review: &Json) -> ReviewSummary {
                     grade: g,
                     swing_score: win_drop + priority_bonus,
                     best_san,
+                    loss_label,
+                    refutation_pv,
+                    refutation_pv_tokens,
+                    refutation_line_san,
+                    best_pv,
+                    best_pv_tokens,
+                    best_line_san,
                     detail,
                 });
             }
@@ -492,5 +594,34 @@ mod tests {
         assert!(summary.key_moments[1].swing_score > summary.key_moments[0].swing_score);
         // Entry missing `child` was skipped rather than inserted as node 0.
         assert!(!summary.grades_by_node.contains_key(&0));
+    }
+
+    #[test]
+    fn format_compact_pv_handles_white_and_black_starts() {
+        let g = chess::parse_games(&b"1. e4 e5 2. Nf3 Nc6 *"[..])
+            .unwrap()
+            .remove(0);
+        let line = g.mainline();
+        let white_pv = vec![
+            "f1b5".to_string(),
+            "a7a6".to_string(),
+            "b5a4".to_string(),
+            "g8f6".to_string(),
+            "e1g1".to_string(),
+        ];
+        assert_eq!(
+            format_compact_pv(&g.nodes[line[4]].fen, &white_pv, 6),
+            "3. Bb5 a6 4. Ba4 Nf6 5. O\u{2011}O"
+        );
+        let black_pv = vec![
+            "c7c5".to_string(),
+            "g1f3".to_string(),
+            "d7d6".to_string(),
+            "d2d4".to_string(),
+        ];
+        assert_eq!(
+            format_compact_pv(&g.nodes[line[1]].fen, &black_pv, 6),
+            "1... c5 2. Nf3 d6 3. d4"
+        );
     }
 }

@@ -34,6 +34,7 @@ pub struct MovesWidget {
     on_context: ContextCallback,
     show_clocks: Cell<bool>,
     show_inline_comments: Cell<bool>,
+    mainline_locked: Rc<Cell<bool>>,
 }
 
 impl Default for MovesWidget {
@@ -149,6 +150,7 @@ impl MovesWidget {
             on_context: Rc::new(RefCell::new(None)),
             show_clocks: Cell::new(true),
             show_inline_comments: Cell::new(false),
+            mainline_locked: Rc::new(Cell::new(false)),
         }
     }
 
@@ -158,6 +160,10 @@ impl MovesWidget {
 
     pub fn set_show_inline_comments(&self, show: bool) {
         self.show_inline_comments.set(show);
+    }
+
+    pub fn set_mainline_locked(&self, locked: bool) {
+        self.mainline_locked.set(locked);
     }
 
     /// Updates an existing inline comment label in place without rebuilding the move list.
@@ -325,6 +331,7 @@ impl MovesWidget {
                                 &btn,
                                 tok,
                                 Rc::clone(&self.active_popover),
+                                Rc::clone(&self.mainline_locked),
                                 Rc::clone(ctx_cb),
                             );
                         }
@@ -357,6 +364,7 @@ impl MovesWidget {
                                 &btn,
                                 tok,
                                 Rc::clone(&self.active_popover),
+                                Rc::clone(&self.mainline_locked),
                                 Rc::clone(ctx_cb),
                             );
                         }
@@ -455,6 +463,7 @@ impl MovesWidget {
                                 &btn,
                                 tok,
                                 Rc::clone(&self.active_popover),
+                                Rc::clone(&self.mainline_locked),
                                 Rc::clone(ctx_cb),
                             );
                         }
@@ -726,6 +735,7 @@ fn attach_context_menu(
     btn: &gtk::Button,
     tok: &MoveToken,
     active_popover: Rc<RefCell<Option<gtk::Popover>>>,
+    mainline_locked: Rc<Cell<bool>>,
     on_context: Rc<dyn Fn(MoveContextAction)>,
 ) {
     let gesture = gtk::GestureClick::builder().button(3).build();
@@ -790,17 +800,20 @@ fn attach_context_menu(
             menu_box.append(&item);
         };
 
+        let locked = mainline_locked.get();
         if !is_mainline {
             add_item(
                 "Promote variation",
                 false,
                 MoveContextAction::PromoteVariation(node_id),
             );
-            add_item(
-                "Make mainline",
-                false,
-                MoveContextAction::MakeMainline(node_id),
-            );
+            if !locked {
+                add_item(
+                    "Make mainline",
+                    false,
+                    MoveContextAction::MakeMainline(node_id),
+                );
+            }
             menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         }
         add_item("Copy FEN", false, MoveContextAction::CopyFen(node_id));
@@ -818,12 +831,14 @@ fn attach_context_menu(
                 MoveContextAction::ClearBoardMarks(node_id),
             );
         }
-        menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        add_item(
-            "Delete from here",
-            true,
-            MoveContextAction::DeleteFrom(node_id),
-        );
+        if !locked || !is_mainline {
+            menu_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            add_item(
+                "Delete from here",
+                true,
+                MoveContextAction::DeleteFrom(node_id),
+            );
+        }
 
         let slot = Rc::clone(&active_popover);
         pop.connect_closed(move |p| {

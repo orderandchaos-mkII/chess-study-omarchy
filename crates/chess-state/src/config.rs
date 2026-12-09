@@ -151,6 +151,7 @@ pub struct AppConfig {
     pub whisper_model: Option<PathBuf>,
     pub whisper_language: String,
     pub default_database: Option<String>,
+    pub lichess_token: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -173,6 +174,7 @@ impl Default for AppConfig {
             whisper_model: None,
             whisper_language: "en".into(),
             default_database: None,
+            lichess_token: None,
         }
     }
 }

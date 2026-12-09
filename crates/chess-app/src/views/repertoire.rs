@@ -436,6 +436,8 @@ impl RepertoireView {
         let comment_lbl = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(30)
             .visible(false)
             .css_classes(["caption", "dim-label"])
             .margin_top(2)
@@ -462,12 +464,16 @@ impl RepertoireView {
             .label("Play your repertoire move")
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(28)
             .css_classes(["title-4"])
             .build();
         let drill_sub_lbl = gtk::Label::builder()
             .label("Drag or click a piece on the board.")
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(32)
             .css_classes(["caption", "dim-label"])
             .build();
 
@@ -480,16 +486,22 @@ impl RepertoireView {
         let drill_feedback_title = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(30)
             .css_classes(["heading"])
             .build();
         let drill_feedback_detail = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(32)
             .css_classes(["caption", "dim-label"])
             .build();
         let drill_feedback_comment = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(32)
             .visible(false)
             .margin_top(4)
             .css_classes(["caption"])
@@ -528,12 +540,22 @@ impl RepertoireView {
         drill_btns.append(&drill_reveal_btn);
         drill_btns.append(&drill_restart_btn);
 
-        drill_box.append(&drill_progress_lbl);
-        drill_box.append(&drill_progress_bar);
-        drill_box.append(&drill_prompt_lbl);
-        drill_box.append(&drill_sub_lbl);
-        drill_box.append(&drill_feedback_box);
-        drill_box.append(&gtk::Box::builder().vexpand(true).build());
+        let drill_body = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .build();
+        drill_body.append(&drill_progress_lbl);
+        drill_body.append(&drill_progress_bar);
+        drill_body.append(&drill_prompt_lbl);
+        drill_body.append(&drill_sub_lbl);
+        drill_body.append(&drill_feedback_box);
+        let drill_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_width(false)
+            .vexpand(true)
+            .child(&drill_body)
+            .build();
+        drill_box.append(&drill_scroll);
         drill_box.append(&drill_btns);
         right_stack.add_named(&drill_box, Some("drill"));
 

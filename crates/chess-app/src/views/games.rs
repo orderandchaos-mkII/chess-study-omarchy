@@ -42,7 +42,11 @@ pub struct AdvancedFiltersInput {
 pub enum GamesAction {
     SwitchTab(GamesTab),
     SelectDatabase(String),
-    SetSpeed(Option<String>),
+    ToggleSpeed {
+        speed: String,
+        active: bool,
+    },
+    ClearSpeeds,
     SetSide(Option<String>),
     SearchChanged(String),
     ApplyAdvanced(Box<AdvancedFiltersInput>),
@@ -67,6 +71,7 @@ pub enum GamesAction {
     CopyGamePgn(i64),
     DeleteGame(i64),
     ImportPgn,
+    OpenMastersDialog,
     OpenAccountsDialog,
     SyncActiveAccount {
         full: bool,
@@ -131,13 +136,12 @@ impl GamesSyncFlags {
 
 type ActionCallback = Rc<dyn Fn(GamesAction)>;
 
-const SPEED_OPTIONS: &[(&str, Option<&str>)] = &[
-    ("All speeds", None),
-    ("Rapid", Some("rapid")),
-    ("Blitz", Some("blitz")),
-    ("Bullet", Some("bullet")),
-    ("Classical", Some("classical")),
-    ("Daily", Some("daily")),
+const SPEED_OPTIONS: &[(&str, &str)] = &[
+    ("Classical", "classical"),
+    ("Rapid", "rapid"),
+    ("Blitz", "blitz"),
+    ("Bullet", "bullet"),
+    ("Daily", "daily"),
 ];
 
 const SIDE_OPTIONS: &[(&str, Option<&str>)] = &[
@@ -167,11 +171,15 @@ pub struct GamesView {
     tab_buttons: [(GamesTab, gtk::ToggleButton); 5],
     tab_stack: gtk::Stack,
     sync_btn: gtk::Button,
+    masters_btn: gtk::Button,
     accounts_btn: gtk::Button,
 
     db_dropdown: gtk::DropDown,
     db_names: Rc<RefCell<Vec<String>>>,
-    speed_dropdown: gtk::DropDown,
+    db_labels: RefCell<Vec<String>>,
+    speed_btn: gtk::MenuButton,
+    speed_checks: Vec<(&'static str, gtk::CheckButton)>,
+    speed_clear_btn: gtk::Button,
     side_dropdown: gtk::DropDown,
     search_entry: gtk::SearchEntry,
     filters_btn: gtk::MenuButton,
@@ -233,6 +241,7 @@ pub struct GamesView {
     // Tab 5: Scout
     scout_dropdown: gtk::DropDown,
     scout_ids: Rc<RefCell<Vec<i64>>>,
+    scout_labels: RefCell<Vec<String>>,
     scout_new_btn: gtk::Button,
     scout_analyze_btn: gtk::Button,
     scout_body_box: gtk::Box,
@@ -332,6 +341,14 @@ impl GamesView {
             let cb = Rc::clone(&on_action);
             sync_btn.connect_clicked(move |_| cb(GamesAction::SyncActiveAccount { full: false }));
         }
+        let masters_btn = gtk::Button::builder()
+            .label("Masters")
+            .tooltip_text("Pull Lichess OTB Masters games into a separate Masters database")
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            masters_btn.connect_clicked(move |_| cb(GamesAction::OpenMastersDialog));
+        }
         let accounts_btn = gtk::Button::builder()
             .label("Chess.com")
             .tooltip_text("Connect public Chess.com profile & edit rename aliases")
@@ -350,6 +367,7 @@ impl GamesView {
             import_btn.connect_clicked(move |_| cb(GamesAction::ImportPgn));
         }
         right_actions.append(&sync_btn);
+        right_actions.append(&masters_btn);
         right_actions.append(&accounts_btn);
         right_actions.append(&import_btn);
         top_row.append(&right_actions);
@@ -375,27 +393,71 @@ impl GamesView {
                 let idx = dd.selected() as usize;
                 let picked = names.borrow().get(idx).cloned();
                 if let Some(name) = picked {
-                    cb(GamesAction::SelectDatabase(name));
+                    let cb = Rc::clone(&cb);
+                    gtk::glib::idle_add_local_once(move || cb(GamesAction::SelectDatabase(name)));
                 }
             });
         }
 
-        let speed_labels: Vec<&str> = SPEED_OPTIONS.iter().map(|(l, _)| *l).collect();
-        let speed_dropdown = gtk::DropDown::from_strings(&speed_labels);
-        {
+        let speed_pop_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(10)
+            .margin_bottom(10)
+            .width_request(168)
+            .build();
+        speed_pop_box.append(
+            &gtk::Label::builder()
+                .label("Time controls")
+                .xalign(0.0)
+                .css_classes(["caption", "dim-label"])
+                .build(),
+        );
+        let mut speed_checks: Vec<(&'static str, gtk::CheckButton)> = Vec::new();
+        for &(label, key) in SPEED_OPTIONS {
+            let chk = gtk::CheckButton::builder()
+                .label(label)
+                .active(initial.filters.has_speed(key))
+                .can_focus(false)
+                .build();
             let cb = Rc::clone(&on_action);
             let guard = Rc::clone(&syncing_ui);
-            speed_dropdown.connect_selected_notify(move |dd| {
+            chk.connect_toggled(move |c| {
                 if guard.get() {
                     return;
                 }
-                let val = SPEED_OPTIONS
-                    .get(dd.selected() as usize)
-                    .and_then(|(_, v)| *v)
-                    .map(String::from);
-                cb(GamesAction::SetSpeed(val));
+                cb(GamesAction::ToggleSpeed {
+                    speed: key.to_string(),
+                    active: c.is_active(),
+                });
+            });
+            speed_pop_box.append(&chk);
+            speed_checks.push((key, chk));
+        }
+        speed_pop_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let speed_clear_btn = gtk::Button::builder()
+            .label("All speeds")
+            .css_classes(["flat"])
+            .halign(gtk::Align::Start)
+            .sensitive(!initial.filters.time_categories.is_empty())
+            .build();
+        speed_pop_box.append(&speed_clear_btn);
+        let speed_popover = gtk::Popover::builder().child(&speed_pop_box).build();
+        {
+            let cb = Rc::clone(&on_action);
+            let pop = speed_popover.clone();
+            speed_clear_btn.connect_clicked(move |_| {
+                pop.popdown();
+                cb(GamesAction::ClearSpeeds);
             });
         }
+        let speed_btn = gtk::MenuButton::builder()
+            .label(initial.filters.speeds_button_label())
+            .popover(&speed_popover)
+            .tooltip_text(initial.filters.speeds_tooltip())
+            .build();
 
         let side_labels: Vec<&str> = SIDE_OPTIONS.iter().map(|(l, _)| *l).collect();
         let side_dropdown = gtk::DropDown::from_strings(&side_labels);
@@ -410,7 +472,8 @@ impl GamesView {
                     .get(dd.selected() as usize)
                     .and_then(|(_, v)| *v)
                     .map(String::from);
-                cb(GamesAction::SetSide(val));
+                let cb = Rc::clone(&cb);
+                gtk::glib::idle_add_local_once(move || cb(GamesAction::SetSide(val)));
             });
         }
 
@@ -609,7 +672,7 @@ impl GamesView {
             .orientation(gtk::Orientation::Horizontal)
             .spacing(8)
             .build();
-        pair_filters.append(&speed_dropdown);
+        pair_filters.append(&speed_btn);
         pair_filters.append(&side_dropdown);
         let search_and_more = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -727,7 +790,7 @@ impl GamesView {
         let games_hdr_eco = col_header("ECO", false, 0.5, 42);
         hdr.append(&col_header("PLAYERS", true, 0.0, 0));
         hdr.append(&games_hdr_speed);
-        hdr.append(&col_header("RESULT", false, 0.5, 58));
+        hdr.append(&col_header("RESULT", false, 0.5, 62));
         hdr.append(&games_hdr_moves);
         hdr.append(&games_hdr_eco);
         hdr.append(&col_header("DATE", false, 1.0, 84));
@@ -972,7 +1035,8 @@ impl GamesView {
                     return;
                 }
                 if let Some(&kind) = BreakdownKind::ALL.get(dd.selected() as usize) {
-                    cb(GamesAction::SetBreakdown(kind));
+                    let cb = Rc::clone(&cb);
+                    gtk::glib::idle_add_local_once(move || cb(GamesAction::SetBreakdown(kind)));
                 }
             });
         }
@@ -1214,7 +1278,10 @@ impl GamesView {
                 }
                 let picked = ids.borrow().get(dd.selected() as usize).copied();
                 if let Some(id) = picked {
-                    cb(GamesAction::SelectScoutReport(id));
+                    let cb = Rc::clone(&cb);
+                    gtk::glib::idle_add_local_once(move || {
+                        cb(GamesAction::SelectScoutReport(id));
+                    });
                 }
             });
         }
@@ -1268,10 +1335,14 @@ impl GamesView {
             ],
             tab_stack,
             sync_btn,
+            masters_btn,
             accounts_btn,
             db_dropdown,
             db_names,
-            speed_dropdown,
+            db_labels: RefCell::new(vec!["No database".into()]),
+            speed_btn,
+            speed_checks,
+            speed_clear_btn,
             side_dropdown,
             search_entry,
             filters_btn,
@@ -1330,6 +1401,7 @@ impl GamesView {
             insights_body_box,
             scout_dropdown,
             scout_ids,
+            scout_labels: RefCell::new(vec!["No saved scout reports".into()]),
             scout_new_btn,
             scout_analyze_btn,
             scout_body_box,
@@ -1349,6 +1421,10 @@ impl GamesView {
 
     pub fn focus_search(&self) {
         self.search_entry.grab_focus();
+    }
+
+    pub fn open_speed_popover(&self) {
+        self.speed_btn.popup();
     }
 
     pub fn disable_transitions_for_capture(&self) {
@@ -1416,6 +1492,7 @@ impl GamesView {
         let active_acct = st.active_account();
         self.sync_btn.set_visible(active_acct.is_some());
         self.sync_btn.set_sensitive(!job_busy);
+        self.masters_btn.set_sensitive(!job_busy);
         if let Some(a) = active_acct {
             self.sync_btn
                 .set_tooltip_text(Some(&format!("Sync Chess.com · {}", a.username)));
@@ -1538,23 +1615,39 @@ impl GamesView {
                 .unwrap_or(0) as u32;
             (labels, idx)
         };
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        self.db_dropdown
-            .set_model(Some(&gtk::StringList::new(&refs)));
-        self.db_dropdown.set_selected(idx);
+        if *self.db_labels.borrow() != labels {
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            self.db_dropdown
+                .set_model(Some(&gtk::StringList::new(&refs)));
+            *self.db_labels.borrow_mut() = labels;
+        }
+        if self.db_dropdown.selected() != idx {
+            self.db_dropdown.set_selected(idx);
+        }
         self.db_dropdown.set_sensitive(!st.databases.is_empty());
 
-        let speed_idx = SPEED_OPTIONS
-            .iter()
-            .position(|(_, v)| *v == st.filters.time_category.as_deref())
-            .unwrap_or(0) as u32;
-        self.speed_dropdown.set_selected(speed_idx);
+        let speed_label = st.filters.speeds_button_label();
+        if self.speed_btn.label().as_deref() != Some(speed_label.as_str()) {
+            self.speed_btn.set_label(&speed_label);
+        }
+        self.speed_btn
+            .set_tooltip_text(Some(&st.filters.speeds_tooltip()));
+        for (key, chk) in &self.speed_checks {
+            let want = st.filters.has_speed(key);
+            if chk.is_active() != want {
+                chk.set_active(want);
+            }
+        }
+        self.speed_clear_btn
+            .set_sensitive(!st.filters.time_categories.is_empty());
 
         let side_idx = SIDE_OPTIONS
             .iter()
             .position(|(_, v)| *v == st.filters.side.as_deref())
             .unwrap_or(0) as u32;
-        self.side_dropdown.set_selected(side_idx);
+        if self.side_dropdown.selected() != side_idx {
+            self.side_dropdown.set_selected(side_idx);
+        }
 
         if self.search_entry.text().as_str() != st.filters.search_query {
             self.search_entry.set_text(&st.filters.search_query);
@@ -1624,7 +1717,7 @@ impl GamesView {
                     .build();
                 let key = chip.key;
                 let cb = Rc::clone(&self.on_action);
-                btn.connect_clicked(move |_| cb(GamesAction::RemoveChip(key)));
+                btn.connect_clicked(move |_| cb(GamesAction::RemoveChip(key.clone())));
                 self.chips_box.insert(&btn, -1);
             }
             let clear = gtk::Button::builder()
@@ -1738,10 +1831,10 @@ impl GamesView {
             return;
         }
 
-        let active_user = st.active_account().map(|a| a.username.as_str());
+        let active_acct = st.active_account();
         for g in &res.games {
             let selected = st.selected_ids.contains(&g.id);
-            let row = self.build_game_row(g, active_user, selected, has_engine, job_busy);
+            let row = self.build_game_row(g, active_acct, selected, has_engine, job_busy);
             self.games_rows_box.append(&row);
         }
         self.games_scroller.vadjustment().set_value(0.0);
@@ -1750,7 +1843,7 @@ impl GamesView {
     fn build_game_row(
         &self,
         g: &GameSummary,
-        active_user: Option<&str>,
+        active_acct: Option<&ChesscomAccount>,
         selected: bool,
         has_engine: bool,
         job_busy: bool,
@@ -1791,7 +1884,7 @@ impl GamesView {
             .valign(gtk::Align::Center)
             .width_request(20)
             .css_classes(if g.reviewed {
-                vec!["caption", "grade-best"]
+                vec!["caption", "chess-reviewed-badge"]
             } else {
                 vec!["caption", "dim-label"]
             })
@@ -1804,18 +1897,36 @@ impl GamesView {
         badge_slot.append(&badge);
         open_inner.append(&badge_slot);
 
+        let user_side = user_side_in_game(g, active_acct);
         let title_col = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(1)
             .hexpand(true)
             .build();
-        let matchup = format_matchup(g, active_user);
+        let matchup = format_matchup(g, user_side);
+        let players_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        if let Some(side) = user_side {
+            let dot_cls = match side {
+                UserSide::White => "white",
+                UserSide::Black => "black",
+            };
+            players_row.append(
+                &gtk::Box::builder()
+                    .valign(gtk::Align::Center)
+                    .css_classes(["chess-side-dot", "chess-games-dot", dot_cls])
+                    .build(),
+            );
+        }
         let players_lbl = gtk::Label::builder()
             .label(matchup)
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .build();
-        title_col.append(&players_lbl);
+        players_row.append(&players_lbl);
+        title_col.append(&players_row);
         let has_event = !g.event.is_empty() && g.event != "?" && g.event != "Live Chess";
         let has_opening = !g.opening.is_empty();
         let subtitle = match (has_opening, has_event) {
@@ -1856,15 +1967,52 @@ impl GamesView {
             "1/2-1/2" => "½-½",
             other => other,
         };
-        open_inner.append(
-            &gtk::Label::builder()
-                .label(res_pretty)
-                .xalign(0.5)
-                .width_request(58)
-                .css_classes(["caption", "tabular-nums", "chess-pill"])
-                .valign(gtk::Align::Center)
-                .build(),
-        );
+        let (res_label, res_classes, res_tip): (&str, Vec<&str>, Option<String>) =
+            if let Some(side) = user_side {
+                let side_name = match side {
+                    UserSide::White => "White",
+                    UserSide::Black => "Black",
+                };
+                match user_outcome(side, &g.result) {
+                    UserOutcome::Win => (
+                        "Win",
+                        vec!["caption", "chess-pill", "chess-result-pill", "win"],
+                        Some(format!("Won as {side_name} ({res_pretty})")),
+                    ),
+                    UserOutcome::Loss => (
+                        "Loss",
+                        vec!["caption", "chess-pill", "chess-result-pill", "loss"],
+                        Some(format!("Lost as {side_name} ({res_pretty})")),
+                    ),
+                    UserOutcome::Draw => (
+                        "Draw",
+                        vec!["caption", "chess-pill", "chess-result-pill", "draw"],
+                        Some(format!("Drew as {side_name} ({res_pretty})")),
+                    ),
+                    UserOutcome::Unfinished => (
+                        res_pretty,
+                        vec!["caption", "tabular-nums", "chess-pill"],
+                        None,
+                    ),
+                }
+            } else {
+                (
+                    res_pretty,
+                    vec!["caption", "tabular-nums", "chess-pill"],
+                    None,
+                )
+            };
+        let res_pill = gtk::Label::builder()
+            .label(res_label)
+            .xalign(0.5)
+            .width_request(62)
+            .css_classes(res_classes)
+            .valign(gtk::Align::Center)
+            .build();
+        if let Some(tip) = res_tip {
+            res_pill.set_tooltip_text(Some(&tip));
+        }
+        open_inner.append(&res_pill);
 
         let moves_n = g.plies.div_ceil(2);
         let moves_lbl = gtk::Label::builder()
@@ -2827,10 +2975,15 @@ impl GamesView {
                 (labels, idx)
             }
         };
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        self.scout_dropdown
-            .set_model(Some(&gtk::StringList::new(&refs)));
-        self.scout_dropdown.set_selected(sel_idx);
+        if *self.scout_labels.borrow() != labels {
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            self.scout_dropdown
+                .set_model(Some(&gtk::StringList::new(&refs)));
+            *self.scout_labels.borrow_mut() = labels;
+        }
+        if self.scout_dropdown.selected() != sel_idx {
+            self.scout_dropdown.set_selected(sel_idx);
+        }
         self.scout_dropdown
             .set_sensitive(!st.scout_reports.is_empty());
 
@@ -3692,16 +3845,48 @@ pub fn show_accounts_dialog<F>(
 
 // ── Small UI helpers ─────────────────────────────────────────────────────────
 
-fn format_matchup(g: &GameSummary, active_user: Option<&str>) -> String {
-    if let Some(u) = active_user {
-        if g.white.eq_ignore_ascii_case(u) {
-            return format!("White vs {}", g.black);
-        }
-        if g.black.eq_ignore_ascii_case(u) {
-            return format!("Black vs {}", g.white);
-        }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserSide {
+    White,
+    Black,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserOutcome {
+    Win,
+    Loss,
+    Draw,
+    Unfinished,
+}
+
+fn user_side_in_game(g: &GameSummary, account: Option<&ChesscomAccount>) -> Option<UserSide> {
+    let acct = account?;
+    let matches_user = |name: &str| {
+        name.eq_ignore_ascii_case(&acct.username)
+            || acct.aliases.iter().any(|a| name.eq_ignore_ascii_case(a))
+    };
+    match (matches_user(&g.white), matches_user(&g.black)) {
+        (true, false) => Some(UserSide::White),
+        (false, true) => Some(UserSide::Black),
+        _ => None,
     }
-    format!("{} – {}", g.white, g.black)
+}
+
+fn user_outcome(side: UserSide, result: &str) -> UserOutcome {
+    match (side, result) {
+        (UserSide::White, "1-0") | (UserSide::Black, "0-1") => UserOutcome::Win,
+        (UserSide::White, "0-1") | (UserSide::Black, "1-0") => UserOutcome::Loss,
+        (_, "1/2-1/2") => UserOutcome::Draw,
+        _ => UserOutcome::Unfinished,
+    }
+}
+
+fn format_matchup(g: &GameSummary, user_side: Option<UserSide>) -> String {
+    match user_side {
+        Some(UserSide::White) => format!("White vs {}", g.black),
+        Some(UserSide::Black) => format!("Black vs {}", g.white),
+        None => format!("{} – {}", g.white, g.black),
+    }
 }
 
 fn kpi_card(title: &str, value: &str, subtitle: &str, extra: Option<gtk::Widget>) -> gtk::Box {

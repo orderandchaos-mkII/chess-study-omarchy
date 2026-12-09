@@ -143,9 +143,16 @@ fn filter_sql(f: &StatsFilter) -> Result<(String, Vec<SqlValue>), String> {
         "g.plies>0".to_string(),
     ];
     let mut args: Vec<SqlValue> = vec![f.account.into()];
-    if let Some(speed) = f.time_class.as_ref().filter(|s| !s.is_empty()) {
+    let time_classes = f.effective_time_classes();
+    if time_classes.len() == 1 {
         clauses.push("c.time_class=?".into());
-        args.push(speed.clone().into());
+        args.push(time_classes[0].clone().into());
+    } else if time_classes.len() > 1 {
+        let placeholders = vec!["?"; time_classes.len()].join(",");
+        clauses.push(format!("c.time_class IN ({placeholders})"));
+        for speed in time_classes {
+            args.push(speed.into());
+        }
     }
     if let Some(side) = f.side.as_ref().filter(|s| !s.is_empty()) {
         clauses.push("c.side=?".into());

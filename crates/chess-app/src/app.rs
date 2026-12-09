@@ -1,4 +1,4 @@
-//! Root `AdwApplicationWindow`, slim 4-hub header bar, responsive Hyprland
+//! Root `AdwApplicationWindow`, slim 5-hub header bar, responsive Hyprland
 //! breakpoints, `Ctrl+K` command palette, dismissible job banner, global
 //! keyboard shortcuts, and main-thread async event pump.
 
@@ -12,6 +12,7 @@ use crate::{
         },
         repertoire::{RepertoireAction, RepertoireView, show_chapter_editor_dialog},
         settings,
+        studies::{StudiesAction, StudiesView},
         study::{StudyAction, StudyView, SyncFlags},
         train::{TrainAction, TrainView},
     },
@@ -24,11 +25,15 @@ use chess_core::{
     engine::{EngineRequest, EngineSession},
     gym,
     insights::{self, Insights},
-    personal_analysis, scouting,
+    lichess::{self, MasterExplorerResult, MastersSyncProgress},
+    personal_analysis,
+    puzzles::{self, Puzzle, PuzzleImportProgress},
+    scouting,
     store::{self, Filters, SearchResult},
 };
 use chess_state::{
-    BackLink, DatabaseJob, EngineWorkerState, ExplorerScope, GenCounter, Hub, StudyTab,
+    BackLink, DatabaseJob, EngineWorkerState, ExplorerScope, ExplorerSource, GenCounter, Hub,
+    StudyTab,
     board::{Orientation, parse_uci_squares},
     config::{AppConfig, AppPaths},
     eval::EvalScore,
@@ -38,10 +43,12 @@ use chess_state::{
     },
     palette::CommandId,
     repertoire::{DrillStepOutcome, RepertoireState},
-    study::StudyState,
+    studies::{StudiesState, default_draft_title, default_study_title_for_game},
+    study::{StudySource, StudyState},
     train::{
-        ActiveMasterSession, MasterAudioNote, MasterPhase, TrainState, TrainTab, export_review_pgn,
-        format_game_title, gym_study_game, parse_saved_reviews,
+        ActiveMasterSession, ActivePuzzle, MasterAudioNote, MasterPhase, PuzzleMode, PuzzleSource,
+        PuzzleStepResult, TrainState, TrainTab, export_review_pgn, format_game_title,
+        gym_study_game, parse_saved_reviews,
     },
     worker::{EngineEvent, EngineService},
 };
@@ -50,7 +57,7 @@ use libadwaita as adw;
 use serde_json::Value as Json;
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -67,6 +74,31 @@ enum AppEvent {
     ExplorerDone {
         generation: u64,
         result: Result<SearchResult, String>,
+    },
+    MasterExplorerDone {
+        generation: u64,
+        key: Vec<u8>,
+        result: Result<MasterExplorerResult, String>,
+    },
+    MasterGameLoaded {
+        target_key: Vec<u8>,
+        result: Result<(i64, chess::Game), String>,
+    },
+    MastersPullProgress {
+        generation: u64,
+        progress: MastersSyncProgress,
+        target: usize,
+    },
+    MastersPullDone {
+        generation: u64,
+        result: Result<MastersSyncProgress, String>,
+    },
+    MastersResetDone {
+        result: Result<u64, String>,
+    },
+    PickerGamesDone {
+        generation: u64,
+        games: Vec<store::GameSummary>,
     },
     RecordDone {
         generation: u64,
@@ -179,6 +211,23 @@ enum AppEvent {
         in_history: bool,
         result: Result<String, String>,
     },
+    PuzzleLoaded {
+        generation: u64,
+        is_daily: bool,
+        rated: bool,
+        result: Result<Puzzle, String>,
+    },
+    PuzzlePackProgress {
+        generation: u64,
+        progress: PuzzleImportProgress,
+    },
+    PuzzlePackDone {
+        generation: u64,
+        result: Result<PuzzleImportProgress, String>,
+    },
+    PuzzlePackResetDone {
+        result: Result<u64, String>,
+    },
 }
 
 struct AppRuntime {
@@ -188,6 +237,8 @@ struct AppRuntime {
     audio_player: AudioPlayer,
     voice_recorder: VoiceRecorderController,
     study: StudyState,
+    studies: StudiesState,
+    studies_loaded: bool,
     games: GamesState,
     games_loaded: bool,
     train: TrainState,
@@ -200,7 +251,13 @@ struct AppRuntime {
     gym_check_cancel: Arc<AtomicBool>,
     whisper_cancel: Arc<AtomicBool>,
     record_gen: GenCounter,
+    picker_gen: GenCounter,
+    picker_cancel: Arc<AtomicBool>,
+    puzzle_gen: GenCounter,
+    puzzle_cancel: Arc<AtomicBool>,
+    puzzles_source_initialized: bool,
     explorer_cancel: Arc<AtomicBool>,
+    master_explorer_cache: HashMap<Vec<u8>, MasterExplorerResult>,
     games_list_cancel: Arc<AtomicBool>,
     engine_svc: Option<EngineService>,
     tx: Sender<AppEvent>,
@@ -219,6 +276,7 @@ struct AppRuntime {
     banner_box: gtk::Box,
     banner_label: gtk::Label,
     study_view: Option<Rc<StudyView>>,
+    studies_view: Option<Rc<StudiesView>>,
     games_view: Option<Rc<GamesView>>,
     train_view: Option<Rc<TrainView>>,
     repertoire_view: Option<Rc<RepertoireView>>,
@@ -250,13 +308,92 @@ impl AppRuntime {
             {
                 self.refresh_repertoire();
             }
+        } else if let Some(mut src) = self.study.study_source.clone() {
+            let mut title_changed = false;
+            if src.is_draft && src.title.starts_with("Draft") {
+                let next_title = default_draft_title(&self.study.game);
+                if next_title != src.title {
+                    src.title = next_title;
+                    title_changed = true;
+                }
+            }
+            let pgn = self.study.game.to_pgn();
+            if store::save_study(
+                &self.paths.database,
+                Some(src.id),
+                &src.title,
+                src.source_game_id,
+                src.is_draft,
+                &pgn,
+            )
+            .is_ok()
+            {
+                self.study.study_source = Some(src);
+                if title_changed && let Some(ref sv) = self.study_view {
+                    sv.sync_context_bar(&self.study);
+                }
+                if self.studies_loaded || self.current_hub() == Hub::Studies {
+                    self.refresh_studies();
+                }
+            }
         }
     }
 
     fn schedule_game_save(&mut self) {
-        if self.study.game_id.is_some() || self.study.chapter_source.is_some() {
+        if self.study.game_id.is_some()
+            || self.study.chapter_source.is_some()
+            || self.study.study_source.is_some()
+        {
             self.pending_game_save_at = Some(Instant::now() + Duration::from_millis(350));
         }
+    }
+
+    fn record_study_edit(&mut self, is_move_exploration: bool) {
+        if self.study.study_source.is_some() || self.study.chapter_source.is_some() {
+            self.schedule_game_save();
+        } else if self.study.game_id.is_some() {
+            if !is_move_exploration {
+                self.schedule_game_save();
+            }
+        } else {
+            let title = default_draft_title(&self.study.game);
+            let pgn = self.study.game.to_pgn();
+            if let Ok(id) = store::save_study(&self.paths.database, None, &title, None, true, &pgn)
+            {
+                self.study.study_source = Some(StudySource {
+                    id,
+                    title,
+                    source_game_id: None,
+                    is_draft: true,
+                });
+                if let Some(ref sv) = self.study_view {
+                    sv.sync_context_bar(&self.study);
+                }
+                if self.studies_loaded || self.current_hub() == Hub::Studies {
+                    self.refresh_studies();
+                }
+            }
+        }
+    }
+
+    fn lookup_linked_study(&self, game_id: i64) -> Option<(i64, String)> {
+        store::study_for_game(&self.paths.database, game_id)
+            .ok()
+            .flatten()
+            .map(|s| (s.id, s.title))
+    }
+
+    fn sync_studies(&self) {
+        if let Some(ref view) = self.studies_view {
+            view.sync(&self.studies);
+        }
+    }
+
+    fn refresh_studies(&mut self) {
+        self.studies_loaded = true;
+        let saved = store::studies(&self.paths.database).unwrap_or_default();
+        self.studies.set_studies(&saved);
+        self.sync_studies();
     }
 
     fn shutdown(&mut self) {
@@ -270,6 +407,7 @@ impl AppRuntime {
         self.pending_explorer_at = None;
         self.pending_games_search_at = None;
         self.explorer_cancel.store(true, Ordering::Relaxed);
+        self.picker_cancel.store(true, Ordering::Relaxed);
         self.games_list_cancel.store(true, Ordering::Relaxed);
         self.gym_check_cancel.store(true, Ordering::Relaxed);
         self.whisper_cancel.store(true, Ordering::Relaxed);
@@ -284,6 +422,7 @@ impl AppRuntime {
         }
         // Break Rc cycles (rt -> views -> on_action -> rt) and join worker threads cleanly.
         self.study_view = None;
+        self.studies_view = None;
         self.games_view = None;
         self.train_view = None;
         self.repertoire_view = None;
@@ -470,14 +609,33 @@ impl AppRuntime {
         if !sel_ok {
             self.train.selected_review_id = self.train.reviews.first().map(|r| r.id.clone());
         }
+
+        // Lichess Puzzles profile & offline pack stats
+        self.train.puzzle_profile =
+            puzzles::load_profile(&self.paths.database).unwrap_or_default();
+        self.train.puzzle_pack = puzzles::pack_stats(&self.paths.database).unwrap_or_default();
+        if !self.puzzles_source_initialized {
+            self.puzzles_source_initialized = true;
+            if self.train.puzzle_pack.total >= 50 {
+                self.train.puzzle_source = PuzzleSource::Offline;
+            }
+        } else if self.train.puzzle_source == PuzzleSource::Offline
+            && self.train.puzzle_pack.total == 0
+        {
+            self.train.puzzle_source = PuzzleSource::LiveApi;
+        }
         self.sync_train();
     }
 
     fn reload_picker_games(&mut self) {
+        self.picker_cancel.store(true, Ordering::Relaxed);
         let Some(ref col) = self.train.picker_db else {
             self.train.picker_games.clear();
             return;
         };
+        let generation = self.picker_gen.bump();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.picker_cancel = Arc::clone(&cancel);
         let q = self.train.picker_query.trim();
         let filters = Filters {
             collection: col.clone(),
@@ -486,10 +644,14 @@ impl AppRuntime {
             min_plies: Some(12),
             ..Default::default()
         };
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.train.picker_games = store::search(&self.paths.database, &filters, cancel)
-            .map(|r| r.games)
-            .unwrap_or_default();
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let games = store::search(&db_path, &filters, cancel)
+                .map(|r| r.games)
+                .unwrap_or_default();
+            let _ = tx.send(AppEvent::PickerGamesDone { generation, games });
+        });
     }
 
     fn persist_active_master(&self) {
@@ -848,6 +1010,8 @@ impl AppRuntime {
     }
 
     fn invalidate_games_caches(&mut self) {
+        self.games.search_result = None;
+        self.games.search_error = None;
         self.games.stats_json = None;
         self.games.stats_error = None;
         self.games.insights = None;
@@ -1133,6 +1297,7 @@ impl AppRuntime {
                 }
                 self.study
                     .load_game(Some(game_id), col, game, node, saved_review, back_link);
+                self.study.linked_study = self.lookup_linked_study(game_id);
                 self.study.orientation = if played_black {
                     Orientation::Black
                 } else {
@@ -1147,6 +1312,54 @@ impl AppRuntime {
                 self.on_position_changed(true, false);
             }
             Err(err) => self.show_toast(&format!("Could not load game: {err}")),
+        }
+    }
+
+    fn open_study_in_study(&mut self, study_id: i64, back_to_studies: bool) {
+        let db_path = self.paths.database.clone();
+        match store::load_study(&db_path, study_id) {
+            Ok(saved) => {
+                if self.pending_game_save_at.is_some() {
+                    self.flush_game_save();
+                }
+                let game = chess::parse_games(saved.pgn.as_bytes())
+                    .ok()
+                    .and_then(|mut gs| gs.drain(..).next())
+                    .unwrap_or_else(|| chess::Game::new(chess::START_FEN).expect("valid start FEN"));
+                let saved_review = saved
+                    .source_game_id
+                    .and_then(|gid| personal_analysis::load(&db_path, gid).ok().flatten())
+                    .filter(|rev| review_matches_game(&game, rev));
+                let played_black = saved.source_game_id.is_some()
+                    && self.games.active_account().is_some_and(|a| {
+                        let mut names = vec![a.username.clone()];
+                        names.extend(a.aliases.iter().cloned());
+                        let black = game.headers.get("Black").map(String::as_str).unwrap_or("");
+                        let white = game.headers.get("White").map(String::as_str).unwrap_or("");
+                        names.iter().any(|n| n.eq_ignore_ascii_case(black))
+                            && !names.iter().any(|n| n.eq_ignore_ascii_case(white))
+                    });
+                let back_link = back_to_studies.then(|| BackLink {
+                    label: "Back to Studies".into(),
+                    hub: Hub::Studies,
+                });
+                let source = StudySource {
+                    id: saved.id,
+                    title: saved.title,
+                    source_game_id: saved.source_game_id,
+                    is_draft: saved.is_draft,
+                };
+                self.study.load_study(source, game, 0, saved_review, back_link);
+                self.study.orientation = if played_black {
+                    Orientation::Black
+                } else {
+                    Orientation::White
+                };
+                self.study.active_tab = StudyTab::Moves;
+                self.switch_hub(Hub::Study);
+                self.on_position_changed(true, false);
+            }
+            Err(err) => self.show_toast(&format!("Could not load study: {err}")),
         }
     }
 
@@ -1203,9 +1416,31 @@ impl AppRuntime {
             self.study.engine_state = EngineWorkerState::Unset;
         }
 
-        if self.study.active_tab == StudyTab::Explorer && self.study.explorer_db.is_some() {
-            // Debounce rapid arrow-key navigation instead of spawning a thread per keystroke.
-            self.pending_explorer_at = Some(Instant::now() + Duration::from_millis(120));
+        let mut sync_explorer = false;
+        if self.study.active_tab == StudyTab::Explorer {
+            match self.study.explorer_source {
+                ExplorerSource::Local => {
+                    if self.study.explorer_db.is_some() {
+                        // Debounce rapid arrow-key navigation instead of spawning a thread per keystroke.
+                        self.pending_explorer_at =
+                            Some(Instant::now() + Duration::from_millis(120));
+                    }
+                }
+                ExplorerSource::LichessMasters => {
+                    let fen = self.study.current_fen();
+                    let key = chess::position_key(fen).unwrap_or_else(|_| fen.as_bytes().to_vec());
+                    if let Some(cached) = self.master_explorer_cache.get(&key).cloned() {
+                        self.study.master_explorer_result = Some(cached);
+                        self.study.explorer_error = None;
+                    } else {
+                        self.study.master_explorer_result = None;
+                        self.study.explorer_error = None;
+                        self.pending_explorer_at =
+                            Some(Instant::now() + Duration::from_millis(220));
+                    }
+                    sync_explorer = true;
+                }
+            }
         }
 
         if allow_engine_reply && self.study.is_engine_turn_to_play() {
@@ -1214,7 +1449,7 @@ impl AppRuntime {
 
         self.sync_study(SyncFlags {
             rebuild_moves,
-            explorer: false,
+            explorer: sync_explorer,
             engine: true,
             review: rebuild_moves,
         });
@@ -1315,43 +1550,255 @@ impl AppRuntime {
     fn trigger_explorer(&mut self) {
         self.pending_explorer_at = None;
         self.explorer_cancel.store(true, Ordering::Relaxed);
-        let Some(collection) = self.study.explorer_db.clone() else {
-            self.study.explorer_result = None;
-            self.study.explorer_error = None;
-            return;
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.explorer_cancel = Arc::clone(&cancel);
-        let generation = self.study.explorer_gen.bump();
-        let mut filters = Filters {
-            collection,
-            variations: self.study.explorer_variations,
-            ..Default::default()
-        };
-        match self.study.explorer_scope {
-            ExplorerScope::Position => {
-                filters.fen = Some(self.study.current_fen().to_string());
-            }
-            ExplorerScope::OpeningEco => {
-                let eco = self
-                    .study
-                    .current_opening()
-                    .map(|o| o.eco.to_string())
-                    .or_else(|| self.study.game.headers.get("ECO").cloned())
-                    .filter(|s| !s.trim().is_empty());
-                if let Some(code) = eco {
-                    filters.eco_from = Some(code.clone());
-                    filters.eco_to = Some(code);
-                } else {
-                    filters.fen = Some(self.study.current_fen().to_string());
+        match self.study.explorer_source {
+            ExplorerSource::LichessMasters => {
+                let fen = self.study.current_fen().to_string();
+                let key = chess::position_key(&fen).unwrap_or_else(|_| fen.as_bytes().to_vec());
+                if let Some(cached) = self.master_explorer_cache.get(&key).cloned() {
+                    self.study.master_explorer_result = Some(cached);
+                    self.study.explorer_error = None;
+                    self.sync_study(SyncFlags {
+                        explorer: true,
+                        ..SyncFlags::BOARD_ONLY
+                    });
+                    return;
                 }
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.explorer_cancel = Arc::clone(&cancel);
+                let generation = self.study.explorer_gen.bump();
+                self.study.master_explorer_result = None;
+                self.study.explorer_error = None;
+                let token = self.config.borrow().lichess_token.clone();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let result = lichess::explorer_masters(&fen, token.as_deref(), &cancel);
+                    let _ = tx.send(AppEvent::MasterExplorerDone {
+                        generation,
+                        key,
+                        result,
+                    });
+                });
+            }
+            ExplorerSource::Local => {
+                let Some(collection) = self.study.explorer_db.clone() else {
+                    self.study.explorer_result = None;
+                    self.study.explorer_error = None;
+                    return;
+                };
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.explorer_cancel = Arc::clone(&cancel);
+                let generation = self.study.explorer_gen.bump();
+                let mut filters = Filters {
+                    collection,
+                    variations: self.study.explorer_variations,
+                    ..Default::default()
+                };
+                match self.study.explorer_scope {
+                    ExplorerScope::Position => {
+                        filters.fen = Some(self.study.current_fen().to_string());
+                    }
+                    ExplorerScope::OpeningEco => {
+                        let eco = self
+                            .study
+                            .current_opening()
+                            .map(|o| o.eco.to_string())
+                            .or_else(|| self.study.game.headers.get("ECO").cloned())
+                            .filter(|s| !s.trim().is_empty());
+                        if let Some(code) = eco {
+                            filters.eco_from = Some(code.clone());
+                            filters.eco_to = Some(code);
+                        } else {
+                            filters.fen = Some(self.study.current_fen().to_string());
+                        }
+                    }
+                }
+                let db_path = self.paths.database.clone();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let result = store::search(&db_path, &filters, cancel);
+                    let _ = tx.send(AppEvent::ExplorerDone { generation, result });
+                });
             }
         }
+    }
+
+    fn start_masters_pull(
+        &mut self,
+        min_elo: i64,
+        allowed_speeds: Vec<String>,
+        max_new_games: usize,
+    ) {
+        if self.job.is_active() {
+            self.show_toast("Another background job is running — stop it first.");
+            return;
+        }
+        let generation = self.job_gen.bump();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job_cancel = Some(Arc::clone(&cancel));
+        self.job = DatabaseJob::PullingMasters {
+            month: String::new(),
+            imported: 0,
+            target: max_new_games,
+            indexing: false,
+        };
+        self.sync_games(GamesSyncFlags::CHROME_ONLY);
+
         let db_path = self.paths.database.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = store::search(&db_path, &filters, cancel);
-            let _ = tx.send(AppEvent::ExplorerDone { generation, result });
+            let tx_prog = tx.clone();
+            let result = lichess::sync_broadcast_masters(
+                &db_path,
+                min_elo,
+                &allowed_speeds,
+                max_new_games,
+                &cancel,
+                |p| {
+                    let _ = tx_prog.send(AppEvent::MastersPullProgress {
+                        generation,
+                        progress: p.clone(),
+                        target: max_new_games,
+                    });
+                },
+            );
+            let _ = tx.send(AppEvent::MastersPullDone { generation, result });
+        });
+    }
+
+    fn start_masters_reset(&mut self) {
+        if self.job.is_active() {
+            self.show_toast("Stop the running background job before resetting Lichess Masters.");
+            return;
+        }
+        self.show_toast("Resetting Lichess Masters database…");
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = store::clear_collection(&db_path, lichess::MASTERS_COLLECTION).and_then(
+                |deleted| {
+                    store::clear_lichess_broadcast_archives(&db_path)?;
+                    Ok(deleted)
+                },
+            );
+            let _ = tx.send(AppEvent::MastersResetDone { result });
+        });
+    }
+
+    fn start_puzzle_load(&mut self, daily: bool) {
+        self.puzzle_cancel.store(true, Ordering::Relaxed);
+        let generation = self.puzzle_gen.bump();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.puzzle_cancel = Arc::clone(&cancel);
+        self.train.puzzle_loading = true;
+        self.train.puzzle_error = None;
+        self.train.puzzle_live_seed = self.train.puzzle_live_seed.wrapping_add(1);
+        let seed = self.train.puzzle_live_seed;
+        let rated = daily || self.train.puzzle_mode == PuzzleMode::Adaptive;
+        let source = self.train.puzzle_source;
+        let query = self.train.puzzle_query();
+        let profile = self.train.puzzle_profile.clone();
+        let target_rating = self.train.puzzle_target_rating();
+        let token = self.config.borrow().lichess_token.clone();
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        self.sync_train();
+
+        thread::spawn(move || {
+            let result = if daily {
+                let today = puzzles::today_utc();
+                match puzzles::cached_daily_puzzle(&db_path, &today) {
+                    Ok(Some(cached)) => Ok(cached),
+                    _ => puzzles::fetch_daily_puzzle(token.as_deref(), &cancel).inspect(|p| {
+                        let _ = puzzles::save_puzzle(&db_path, p);
+                    }),
+                }
+            } else if source == PuzzleSource::Offline {
+                match puzzles::next_local_puzzle(&db_path, &query, &profile) {
+                    Ok(Some(p)) => Ok(p),
+                    Ok(None) => Err(
+                        "No offline puzzles match this rating range and theme filter — widen the filters, switch to Live API, or download more puzzles."
+                            .into(),
+                    ),
+                    Err(e) => Err(e),
+                }
+            } else {
+                let base_rating = if token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                    profile.rounded_rating()
+                } else {
+                    1500
+                };
+                puzzles::fetch_live_puzzle(
+                    &query.themes,
+                    target_rating,
+                    base_rating,
+                    seed,
+                    token.as_deref(),
+                    &cancel,
+                )
+            };
+            let _ = tx.send(AppEvent::PuzzleLoaded {
+                generation,
+                is_daily: daily,
+                rated,
+                result,
+            });
+        });
+    }
+
+    fn start_puzzle_pack_pull(
+        &mut self,
+        min_rating: i64,
+        max_rating: i64,
+        min_popularity: i64,
+        max_new: usize,
+    ) {
+        if self.job.is_active() {
+            self.show_toast("Another background job is running — stop it first.");
+            return;
+        }
+        let generation = self.job_gen.bump();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job_cancel = Some(Arc::clone(&cancel));
+        self.job = DatabaseJob::PullingPuzzles {
+            imported: 0,
+            target: max_new,
+            scanned: 0,
+        };
+        self.sync_train();
+
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let result = puzzles::import_puzzle_pack(
+                &db_path,
+                min_rating,
+                max_rating,
+                min_popularity,
+                max_new,
+                &cancel,
+                |p| {
+                    let _ = tx_prog.send(AppEvent::PuzzlePackProgress {
+                        generation,
+                        progress: p.clone(),
+                    });
+                },
+            );
+            let _ = tx.send(AppEvent::PuzzlePackDone { generation, result });
+        });
+    }
+
+    fn start_puzzle_pack_reset(&mut self) {
+        if self.job.is_active() {
+            self.show_toast("Stop the running background job before resetting the puzzle pack.");
+            return;
+        }
+        self.show_toast("Clearing offline Lichess puzzles…");
+        let db_path = self.paths.database.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = puzzles::clear_puzzle_pack(&db_path);
+            let _ = tx.send(AppEvent::PuzzlePackResetDone { result });
         });
     }
 
@@ -1417,6 +1864,9 @@ impl AppRuntime {
             self.refresh_banner();
         }
         self.sync_games(GamesSyncFlags::ALL);
+        if self.train_loaded {
+            self.sync_train();
+        }
         self.show_toast("Stopped background task.");
     }
 
@@ -1470,7 +1920,11 @@ impl AppRuntime {
                 }
                 match result {
                     Ok(res) => {
+                        let prev_len = self.study.game.nodes.len();
                         if self.study.play_uci(&res.best_move).is_ok() {
+                            if self.study.game.nodes.len() != prev_len {
+                                self.record_study_edit(true);
+                            }
                             self.on_position_changed(true, false);
                         }
                     }
@@ -1490,6 +1944,285 @@ impl AppRuntime {
                         explorer: true,
                         ..SyncFlags::BOARD_ONLY
                     });
+                }
+            }
+            AppEvent::MasterExplorerDone {
+                generation,
+                key,
+                result,
+            } => {
+                if let Ok(ref data) = result {
+                    if self.master_explorer_cache.len() >= 512 {
+                        self.master_explorer_cache.clear();
+                    }
+                    self.master_explorer_cache.insert(key, data.clone());
+                }
+                if self.study.apply_master_explorer_result(generation, result) {
+                    self.sync_study(SyncFlags {
+                        explorer: true,
+                        ..SyncFlags::BOARD_ONLY
+                    });
+                }
+            }
+            AppEvent::MasterGameLoaded { target_key, result } => match result {
+                Ok((game_id, game)) => {
+                    if self.pending_game_save_at.is_some() {
+                        self.flush_game_save();
+                    }
+                    let target_node = game
+                        .nodes
+                        .iter()
+                        .position(|n| {
+                            chess::position_key(&n.fen).ok().as_deref() == Some(target_key.as_slice())
+                        })
+                        .unwrap_or(0);
+                    self.refresh_databases();
+                    self.study.load_game(
+                        Some(game_id),
+                        Some(lichess::MASTERS_COLLECTION.to_string()),
+                        game,
+                        target_node,
+                        None,
+                        None,
+                    );
+                    self.study.linked_study = self.lookup_linked_study(game_id);
+                    self.study.orientation = Orientation::White;
+                    self.study.active_tab = StudyTab::Moves;
+                    self.on_position_changed(true, false);
+                    self.show_toast("Loaded master game (saved to Lichess Masters).");
+                }
+                Err(err) => self.show_toast(&format!("Could not load master game: {err}")),
+            },
+            AppEvent::MastersPullProgress {
+                generation,
+                progress,
+                target,
+            } => {
+                if self.job_gen.is_current(generation)
+                    && matches!(self.job, DatabaseJob::PullingMasters { .. })
+                {
+                    self.job = DatabaseJob::PullingMasters {
+                        month: progress.month_label,
+                        imported: progress.imported,
+                        target,
+                        indexing: progress.indexing,
+                    };
+                    self.refresh_banner();
+                }
+            }
+            AppEvent::PickerGamesDone { generation, games } => {
+                if self.picker_gen.is_current(generation) {
+                    self.train.picker_games = games;
+                    if self.train_loaded {
+                        self.sync_train();
+                    }
+                }
+            }
+            AppEvent::PuzzleLoaded {
+                generation,
+                is_daily,
+                rated,
+                result,
+            } => {
+                if !self.puzzle_gen.is_current(generation) {
+                    return;
+                }
+                self.train.puzzle_loading = false;
+                match result {
+                    Ok(p) => match ActivePuzzle::from_puzzle(p, is_daily, rated) {
+                        Ok(ap) => {
+                            self.train.record_recent_puzzle(ap.puzzle.id.clone());
+                            self.train.active_puzzle = Some(ap);
+                            self.train.puzzle_error = None;
+                            if is_daily {
+                                self.train.puzzle_pack =
+                                    puzzles::pack_stats(&self.paths.database).unwrap_or_default();
+                            }
+                        }
+                        Err(err) => {
+                            self.train.puzzle_error = Some(err);
+                        }
+                    },
+                    Err(err) => {
+                        if err.to_lowercase().contains("cancel") {
+                            return;
+                        }
+                        self.train.puzzle_error = Some(err);
+                    }
+                }
+                self.sync_train();
+            }
+            AppEvent::PuzzlePackProgress {
+                generation,
+                progress,
+            } => {
+                if self.job_gen.is_current(generation)
+                    && matches!(self.job, DatabaseJob::PullingPuzzles { .. })
+                {
+                    self.job = DatabaseJob::PullingPuzzles {
+                        imported: progress.imported,
+                        target: progress.target,
+                        scanned: progress.scanned,
+                    };
+                    self.refresh_banner();
+                }
+            }
+            AppEvent::PuzzlePackDone { generation, result } => {
+                let is_current = self.job_gen.is_current(generation);
+                if is_current {
+                    self.job = DatabaseJob::Idle;
+                    self.job_cancel = None;
+                    self.refresh_banner();
+                }
+                match result {
+                    Ok(stats) => {
+                        self.train.puzzle_pack =
+                            puzzles::pack_stats(&self.paths.database).unwrap_or_default();
+                        if self.train.puzzle_pack.total > 0 {
+                            self.train.puzzle_source = PuzzleSource::Offline;
+                        }
+                        self.sync_train();
+                        if is_current {
+                            if stats.cancelled {
+                                self.show_toast(&format!(
+                                    "Puzzle pack download stopped ({} saved).",
+                                    stats.imported
+                                ));
+                            } else {
+                                self.show_toast(&format!(
+                                    "Offline Lichess Puzzle Pack ready ({} added, {} total).",
+                                    stats.imported, self.train.puzzle_pack.total
+                                ));
+                            }
+                        }
+                        if self.train.active_tab == TrainTab::Puzzles
+                            && self.train.active_puzzle.is_none()
+                            && !self.train.puzzle_loading
+                            && self.train.puzzle_pack.total > 0
+                        {
+                            self.start_puzzle_load(false);
+                        }
+                    }
+                    Err(err) => {
+                        self.sync_train();
+                        if is_current {
+                            self.show_toast(&format!("Puzzle pack download failed: {err}"));
+                        }
+                    }
+                }
+            }
+            AppEvent::PuzzlePackResetDone { result } => match result {
+                Ok(deleted) => {
+                    self.train.puzzle_pack =
+                        puzzles::pack_stats(&self.paths.database).unwrap_or_default();
+                    if self.train.puzzle_pack.total == 0 {
+                        self.train.puzzle_source = PuzzleSource::LiveApi;
+                    }
+                    self.sync_train();
+                    self.show_toast(&format!(
+                        "Cleared offline puzzle pack ({deleted} puzzles removed)."
+                    ));
+                }
+                Err(err) => self.show_toast(&format!("Could not clear puzzle pack: {err}")),
+            },
+            AppEvent::MastersResetDone { result } => match result {
+                Ok(deleted) => {
+                    if self.study.collection.as_deref() == Some(lichess::MASTERS_COLLECTION) {
+                        self.study.game_id = None;
+                        self.study.collection = None;
+                    }
+                    if self.config.borrow().default_database.as_deref()
+                        == Some(lichess::MASTERS_COLLECTION)
+                    {
+                        self.config.borrow_mut().default_database = None;
+                        self.schedule_config_save();
+                    }
+                    self.refresh_databases();
+                    if self.games.filters.database.as_deref() == Some(lichess::MASTERS_COLLECTION) {
+                        self.games.filters.database = self
+                            .games
+                            .preferred_account()
+                            .map(|a| a.collection.clone())
+                            .or_else(|| self.games.databases.first().map(|(n, _)| n.clone()));
+                    }
+                    self.games.reset_page_and_selection();
+                    self.invalidate_games_caches();
+                    if self.games_loaded || self.current_hub() == Hub::Games {
+                        self.refresh_active_games_tab();
+                    }
+                    self.sync_games(GamesSyncFlags {
+                        filters: true,
+                        ..GamesSyncFlags::ALL
+                    });
+                    if self.train_loaded {
+                        self.refresh_train();
+                    }
+                    if self.study.active_tab == StudyTab::Explorer
+                        && self.study.explorer_source == ExplorerSource::Local
+                    {
+                        self.trigger_explorer();
+                    }
+                    self.show_toast(&format!(
+                        "Reset Lichess Masters ({deleted} games removed)."
+                    ));
+                }
+                Err(err) => self.show_toast(&format!("Could not reset Lichess Masters: {err}")),
+            },
+            AppEvent::MastersPullDone { generation, result } => {
+                let is_current = self.job_gen.is_current(generation);
+                if is_current {
+                    self.job = DatabaseJob::Idle;
+                    self.job_cancel = None;
+                    self.refresh_banner();
+                }
+                match result {
+                    Ok(stats) => {
+                        self.refresh_databases();
+                        if self.train_loaded {
+                            self.refresh_train();
+                        }
+                        if stats.imported > 0 || self.games.databases.iter().any(|(n, _)| n == lichess::MASTERS_COLLECTION) {
+                            if self.current_hub() == Hub::Games {
+                                self.games.filters.database =
+                                    Some(lichess::MASTERS_COLLECTION.to_string());
+                                self.games.active_tab = GamesTab::Games;
+                                self.games.reset_page_and_selection();
+                            }
+                            self.invalidate_games_caches();
+                            if self.games_loaded || self.current_hub() == Hub::Games {
+                                self.refresh_active_games_tab();
+                            }
+                            self.sync_games(GamesSyncFlags {
+                                filters: true,
+                                ..GamesSyncFlags::ALL
+                            });
+                        } else {
+                            self.sync_games(GamesSyncFlags::CHROME_ONLY);
+                        }
+                        if is_current {
+                            if stats.cancelled {
+                                self.show_toast(&format!(
+                                    "Masters pull stopped ({} new games added).",
+                                    stats.imported
+                                ));
+                            } else if stats.imported == 0 {
+                                self.show_toast(
+                                    "Lichess Masters is already up to date (no more new games found).",
+                                );
+                            } else {
+                                self.show_toast(&format!(
+                                    "Added {} new master games to Lichess Masters (search index ready).",
+                                    stats.imported
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.sync_games(GamesSyncFlags::CHROME_ONLY);
+                        if is_current {
+                            self.show_toast(&format!("Lichess Masters pull failed: {err}"));
+                        }
+                    }
                 }
             }
             AppEvent::RecordDone {
@@ -1839,6 +2572,9 @@ impl AppRuntime {
                 {
                     self.job = DatabaseJob::ReviewingBatch { done, total };
                     self.refresh_banner();
+                    if done > 0 && self.games_loaded && self.games.active_tab == GamesTab::Games {
+                        self.trigger_games_list();
+                    }
                 }
             }
             AppEvent::BatchReviewDone {
@@ -2158,6 +2894,8 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         audio_player,
         voice_recorder,
         study,
+        studies: StudiesState::default(),
+        studies_loaded: false,
         games: GamesState::default(),
         games_loaded: false,
         train: TrainState::new(),
@@ -2170,7 +2908,13 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         gym_check_cancel: Arc::new(AtomicBool::new(false)),
         whisper_cancel: Arc::new(AtomicBool::new(false)),
         record_gen: GenCounter::default(),
+        picker_gen: GenCounter::default(),
+        picker_cancel: Arc::new(AtomicBool::new(false)),
+        puzzle_gen: GenCounter::default(),
+        puzzle_cancel: Arc::new(AtomicBool::new(false)),
+        puzzles_source_initialized: false,
         explorer_cancel: Arc::new(AtomicBool::new(false)),
+        master_explorer_cache: HashMap::new(),
         games_list_cancel: Arc::new(AtomicBool::new(false)),
         engine_svc: Some(engine_svc),
         tx,
@@ -2187,6 +2931,7 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         banner_box,
         banner_label,
         study_view: None,
+        studies_view: None,
         games_view: None,
         train_view: None,
         repertoire_view: None,
@@ -2211,6 +2956,15 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         ))
     };
     rt.borrow_mut().study_view = Some(Rc::clone(&study_view));
+
+    let studies_view = {
+        let rt_ref = rt.borrow();
+        let rt_cb = Rc::clone(&rt);
+        Rc::new(StudiesView::new(&rt_ref.studies, move |action| {
+            handle_studies_action(&rt_cb, action);
+        }))
+    };
+    rt.borrow_mut().studies_view = Some(Rc::clone(&studies_view));
 
     let games_view = {
         let rt_ref = rt.borrow();
@@ -2271,6 +3025,12 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         Hub::Study.icon_name(),
     );
     view_stack.add_titled_with_icon(
+        studies_view.widget(),
+        Some(Hub::Studies.id()),
+        Hub::Studies.title(),
+        Hub::Studies.icon_name(),
+    );
+    view_stack.add_titled_with_icon(
         games_view.widget(),
         Some(Hub::Games.id()),
         Hub::Games.title(),
@@ -2302,6 +3062,16 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
                     return;
                 };
                 match name.as_str() {
+                    "studies" if r.studies_view.is_some() => {
+                        if r.pending_game_save_at.is_some() {
+                            r.flush_game_save();
+                        }
+                        if !r.studies_loaded {
+                            r.refresh_studies();
+                        } else {
+                            r.sync_studies();
+                        }
+                    }
                     "games" if r.games_view.is_some() => {
                         if !r.games_loaded {
                             r.refresh_active_games_tab();
@@ -2395,6 +3165,7 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
     ));
     {
         let sv = Rc::clone(&study_view);
+        let stv = Rc::clone(&studies_view);
         let gv = Rc::clone(&games_view);
         let tv = Rc::clone(&train_view);
         let rv = Rc::clone(&repertoire_view);
@@ -2403,11 +3174,13 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         bp_narrow.connect_apply(move |_| {
             stacked.set(true);
             sv.set_layout_width(true, compact.get());
+            stv.set_narrow(true);
             gv.set_narrow(true);
             tv.set_layout(true, compact.get());
             rv.set_layout(true, compact.get());
         });
         let sv = Rc::clone(&study_view);
+        let stv = Rc::clone(&studies_view);
         let gv = Rc::clone(&games_view);
         let tv = Rc::clone(&train_view);
         let rv = Rc::clone(&repertoire_view);
@@ -2416,6 +3189,7 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         bp_narrow.connect_unapply(move |_| {
             stacked.set(false);
             sv.set_layout_width(false, compact.get());
+            stv.set_narrow(false);
             gv.set_narrow(false);
             tv.set_layout(false, compact.get());
             rv.set_layout(false, compact.get());
@@ -2475,14 +3249,18 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
                         return glib::Propagation::Stop;
                     }
                     gdk::Key::_2 => {
-                        rt.borrow().switch_hub(Hub::Games);
+                        rt.borrow().switch_hub(Hub::Studies);
                         return glib::Propagation::Stop;
                     }
                     gdk::Key::_3 => {
-                        rt.borrow().switch_hub(Hub::Train);
+                        rt.borrow().switch_hub(Hub::Games);
                         return glib::Propagation::Stop;
                     }
                     gdk::Key::_4 => {
+                        rt.borrow().switch_hub(Hub::Train);
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::_5 => {
                         rt.borrow().switch_hub(Hub::Repertoire);
                         return glib::Propagation::Stop;
                     }
@@ -2504,11 +3282,51 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
             }
 
             let hub = rt.borrow().current_hub();
+            if hub == Hub::Studies && key == gdk::Key::slash {
+                if let Some(ref stv) = rt.borrow().studies_view {
+                    stv.focus_search();
+                }
+                return glib::Propagation::Stop;
+            }
             if hub == Hub::Games && key == gdk::Key::slash {
                 if let Some(ref gv) = rt.borrow().games_view {
                     gv.focus_search();
                 }
                 return glib::Propagation::Stop;
+            }
+            if hub == Hub::Train && rt.borrow().train.active_tab == TrainTab::Puzzles {
+                let (is_complete, can_next) = {
+                    let r = rt.borrow();
+                    let comp = r
+                        .train
+                        .active_puzzle
+                        .as_ref()
+                        .is_some_and(|ap| ap.is_complete());
+                    let next = !r.train.puzzle_loading
+                        && r.train.active_puzzle.as_ref().is_some_and(|ap| {
+                            ap.is_complete()
+                                || matches!(
+                                    ap.phase,
+                                    chess_state::train::PuzzlePhase::Failed { .. }
+                                )
+                        });
+                    (comp, next)
+                };
+                match key {
+                    gdk::Key::Left if is_complete => {
+                        handle_train_action(&rt, TrainAction::PuzzleStepSolution(-1));
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::Right if is_complete => {
+                        handle_train_action(&rt, TrainAction::PuzzleStepSolution(1));
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::space | gdk::Key::Return if can_next => {
+                        handle_train_action(&rt, TrainAction::PuzzleLoadNext);
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
             }
             if hub == Hub::Repertoire && rt.borrow().repertoire.drill.is_none() {
                 match key {
@@ -2816,6 +3634,7 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         &switcher,
         &brand_label,
         &study_view,
+        &studies_view,
         &games_view,
         &train_view,
         &repertoire_view,
@@ -2831,6 +3650,7 @@ fn maybe_schedule_look_screenshot(
     switcher: &adw::ViewSwitcher,
     brand_label: &gtk::Label,
     study_view: &Rc<StudyView>,
+    studies_view: &Rc<StudiesView>,
     games_view: &Rc<GamesView>,
     train_view: &Rc<TrainView>,
     repertoire_view: &Rc<RepertoireView>,
@@ -2862,6 +3682,8 @@ fn maybe_schedule_look_screenshot(
     }
     study_view.disable_transitions_for_capture();
     study_view.set_layout_width(w <= 760, w <= 1100);
+    studies_view.disable_transitions_for_capture();
+    studies_view.set_narrow(w <= 760);
     games_view.disable_transitions_for_capture();
     games_view.set_narrow(w <= 760);
     train_view.disable_transitions_for_capture();
@@ -2935,9 +3757,18 @@ fn apply_look_actions(rt: &Rc<RefCell<AppRuntime>>, win: &adw::ApplicationWindow
             "Ctrl+," => open_settings(rt),
             "?" => palette::show_shortcuts_dialog(win),
             "Ctrl+1" => rt.borrow().switch_hub(Hub::Study),
-            "Ctrl+2" => rt.borrow().switch_hub(Hub::Games),
-            "Ctrl+3" => rt.borrow().switch_hub(Hub::Train),
-            "Ctrl+4" => rt.borrow().switch_hub(Hub::Repertoire),
+            "Ctrl+2" => {
+                rt.borrow_mut().refresh_studies();
+                rt.borrow().switch_hub(Hub::Studies);
+            }
+            "Ctrl+3" => rt.borrow().switch_hub(Hub::Games),
+            "Ctrl+4" => rt.borrow().switch_hub(Hub::Train),
+            "Ctrl+5" => rt.borrow().switch_hub(Hub::Repertoire),
+            "studies" => {
+                rt.borrow_mut().refresh_studies();
+                rt.borrow().switch_hub(Hub::Studies);
+            }
+            "study:save_copy" => handle_study_action(rt, StudyAction::SaveCopyAsStudy),
             "f" | "F" => handle_study_action(rt, StudyAction::FlipBoard),
             "e" | "E" => {
                 let next = !rt.borrow().study.engine_enabled;
@@ -2949,6 +3780,17 @@ fn apply_look_actions(rt: &Rc<RefCell<AppRuntime>>, win: &adw::ApplicationWindow
             "End" => handle_study_action(rt, StudyAction::StepLast),
             "tab:moves" => handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Moves)),
             "tab:explorer" => handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Explorer)),
+            "explorer:masters" => {
+                handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Explorer));
+                handle_study_action(
+                    rt,
+                    StudyAction::ExplorerSetSource(ExplorerSource::LichessMasters),
+                );
+            }
+            "explorer:local" => {
+                handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Explorer));
+                handle_study_action(rt, StudyAction::ExplorerSetSource(ExplorerSource::Local));
+            }
             "tab:engine" => handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Engine)),
             "tab:review" => handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Review)),
             "games:games" => {
@@ -2975,6 +3817,30 @@ fn apply_look_actions(rt: &Rc<RefCell<AppRuntime>>, win: &adw::ApplicationWindow
                 rt.borrow().switch_hub(Hub::Games);
                 open_accounts_dialog(rt);
             }
+            "games:masters_dialog" => {
+                rt.borrow().switch_hub(Hub::Games);
+                open_masters_dialog(rt);
+            }
+            "games:multi_speed" => {
+                rt.borrow().switch_hub(Hub::Games);
+                handle_games_action(
+                    rt,
+                    GamesAction::ToggleSpeed {
+                        speed: "classical".into(),
+                        active: true,
+                    },
+                );
+                handle_games_action(
+                    rt,
+                    GamesAction::ToggleSpeed {
+                        speed: "rapid".into(),
+                        active: true,
+                    },
+                );
+                if let Some(ref gv) = rt.borrow().games_view {
+                    gv.open_speed_popover();
+                }
+            }
             "rep:home" => {
                 rt.borrow_mut().refresh_repertoire();
                 rt.borrow().switch_hub(Hub::Repertoire);
@@ -2988,6 +3854,32 @@ fn apply_look_actions(rt: &Rc<RefCell<AppRuntime>>, win: &adw::ApplicationWindow
                 rt.borrow_mut().refresh_train();
                 rt.borrow().switch_hub(Hub::Train);
                 handle_train_action(rt, TrainAction::SwitchTab(TrainTab::Gym));
+            }
+            "train:gym_tactics" => {
+                rt.borrow_mut().refresh_train();
+                rt.borrow().switch_hub(Hub::Train);
+                handle_train_action(rt, TrainAction::SwitchTab(TrainTab::Gym));
+                handle_train_action(rt, TrainAction::GymStart("tactics".into()));
+            }
+            "train:gym_reveal" => {
+                handle_train_action(rt, TrainAction::GymReveal);
+            }
+            "train:puzzles" => {
+                rt.borrow_mut().refresh_train();
+                rt.borrow().switch_hub(Hub::Train);
+                handle_train_action(rt, TrainAction::SwitchTab(TrainTab::Puzzles));
+            }
+            "train:puzzles_daily" => {
+                rt.borrow_mut().refresh_train();
+                rt.borrow().switch_hub(Hub::Train);
+                handle_train_action(rt, TrainAction::SwitchTab(TrainTab::Puzzles));
+                handle_train_action(rt, TrainAction::PuzzleLoadDaily);
+            }
+            "train:puzzles_pack_dialog" => {
+                rt.borrow_mut().refresh_train();
+                rt.borrow().switch_hub(Hub::Train);
+                handle_train_action(rt, TrainAction::SwitchTab(TrainTab::Puzzles));
+                open_puzzle_pack_dialog(rt);
             }
             "train:guess" => {
                 rt.borrow_mut().refresh_train();
@@ -3061,8 +3953,8 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
                         .is_some_and(|n| n.san.contains('x'));
                     let added_node = r.study.game.nodes.len() != prev_len;
                     r.play_move_sound(is_cap);
-                    if added_node && r.study.chapter_source.is_some() {
-                        r.schedule_game_save();
+                    if added_node {
+                        r.record_study_edit(true);
                     }
                     r.on_position_changed(added_node, true);
                 }
@@ -3125,6 +4017,8 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             r.study.active_tab = tab;
             if tab == StudyTab::Explorer {
                 r.study.explorer_result = None;
+                r.study.master_explorer_result = None;
+                r.study.explorer_error = None;
                 r.trigger_explorer();
             }
             r.sync_study(SyncFlags {
@@ -3151,6 +4045,80 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
         }
         StudyAction::ImportPgn => prompt_import_pgn(rt),
         StudyAction::ExportPgn => prompt_export_pgn(rt),
+        StudyAction::SaveCopyAsStudy => {
+            let mut r = rt.borrow_mut();
+            if r.pending_game_save_at.is_some() {
+                r.flush_game_save();
+            }
+            let source_game_id = r
+                .study
+                .game_id
+                .or_else(|| r.study.study_source.as_ref().and_then(|s| s.source_game_id));
+            let title = if let Some(ref src) = r.study.study_source {
+                format!("{} (copy)", src.title)
+            } else if let Some(ref ch) = r.study.chapter_source {
+                ch.title.clone()
+            } else {
+                default_study_title_for_game(&r.study.game)
+            };
+            let pgn = r.study.game.to_pgn();
+            let db_path = r.paths.database.clone();
+            match store::save_study(&db_path, None, &title, source_game_id, false, &pgn) {
+                Ok(id) => {
+                    let game = r.study.game.clone();
+                    let cur_node = r.study.current_node;
+                    let orient = r.study.orientation;
+                    let prev_tab = r.study.active_tab;
+                    let review_json = r
+                        .study
+                        .review_json
+                        .clone()
+                        .filter(|rev| review_matches_game(&game, rev));
+                    let source = StudySource {
+                        id,
+                        title: title.clone(),
+                        source_game_id,
+                        is_draft: false,
+                    };
+                    r.study.load_study(
+                        source,
+                        game,
+                        cur_node,
+                        review_json,
+                        Some(BackLink {
+                            label: "Back to Studies".into(),
+                            hub: Hub::Studies,
+                        }),
+                    );
+                    r.study.orientation = orient;
+                    r.study.active_tab = if prev_tab == StudyTab::Review
+                        && r.study.review_summary.is_some()
+                    {
+                        StudyTab::Review
+                    } else {
+                        prev_tab
+                    };
+                    r.refresh_studies();
+                    r.on_position_changed(true, false);
+                    r.show_toast(&format!("Saved unlocked copy \"{title}\" in Studies."));
+                }
+                Err(err) => r.show_toast(&format!("Could not save study: {err}")),
+            }
+        }
+        StudyAction::OpenLinkedStudy(study_id) => {
+            rt.borrow_mut().open_study_in_study(study_id, true);
+        }
+        StudyAction::RenameActiveStudy => {
+            let target = rt
+                .borrow()
+                .study
+                .study_source
+                .as_ref()
+                .map(|s| (s.id, s.title.clone()));
+            if let Some((id, current_title)) = target {
+                prompt_rename_study(rt, id, &current_title);
+            }
+        }
         StudyAction::SaveLineToRepertoire => prompt_save_repertoire_line(rt),
         StudyAction::CommentChanged(text) => {
             let mut r = rt.borrow_mut();
@@ -3159,7 +4127,9 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             let show_inline = r.study.show_inline_comments;
             let nid = r.study.current_node;
             r.study.set_current_comment(text);
-            r.schedule_game_save();
+            if !(was_empty && now_empty) {
+                r.record_study_edit(false);
+            }
             if was_empty != now_empty {
                 r.sync_study(SyncFlags {
                     rebuild_moves: true,
@@ -3178,7 +4148,7 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             // Unfocus TextView so sync_study clears any buffer contents immediately.
             gtk::prelude::GtkWindowExt::set_focus(&r.window, gtk::Widget::NONE);
             if changed {
-                r.schedule_game_save();
+                r.record_study_edit(false);
             }
             r.sync_study(SyncFlags {
                 rebuild_moves: changed,
@@ -3196,7 +4166,7 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
         StudyAction::ToggleMoveNag(nag) => {
             let mut r = rt.borrow_mut();
             if r.study.toggle_move_nag(nag) {
-                r.schedule_game_save();
+                r.record_study_edit(false);
                 r.sync_study(SyncFlags {
                     rebuild_moves: true,
                     ..SyncFlags::BOARD_ONLY
@@ -3208,7 +4178,9 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             let had_marks = r.study.current_board_mark_count() > 0;
             let has_marks = !highlights.is_empty() || !arrows.is_empty();
             r.study.set_current_board_annotations(highlights, arrows);
-            r.schedule_game_save();
+            if had_marks || has_marks {
+                r.record_study_edit(false);
+            }
             r.sync_study(SyncFlags {
                 rebuild_moves: had_marks != has_marks,
                 ..SyncFlags::BOARD_ONLY
@@ -3217,7 +4189,7 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
         StudyAction::ClearBoardAnnotations => {
             let mut r = rt.borrow_mut();
             if r.study.clear_current_board_annotations() {
-                r.schedule_game_save();
+                r.record_study_edit(false);
                 r.sync_study(SyncFlags {
                     rebuild_moves: true,
                     ..SyncFlags::BOARD_ONLY
@@ -3237,7 +4209,7 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
         StudyAction::PromoteVariation(node_id) => {
             let mut r = rt.borrow_mut();
             if r.study.promote_variation(node_id) {
-                r.schedule_game_save();
+                r.record_study_edit(false);
                 r.sync_study(SyncFlags {
                     rebuild_moves: true,
                     ..SyncFlags::BOARD_ONLY
@@ -3247,7 +4219,7 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
         StudyAction::MakeMainline(node_id) => {
             let mut r = rt.borrow_mut();
             if r.study.make_mainline(node_id) {
-                r.schedule_game_save();
+                r.record_study_edit(false);
                 r.sync_study(SyncFlags {
                     rebuild_moves: true,
                     ..SyncFlags::BOARD_ONLY
@@ -3259,7 +4231,7 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             let mut r = rt.borrow_mut();
             let prev = r.study.current_node;
             if r.study.delete_from_node(node_id) {
-                r.schedule_game_save();
+                r.record_study_edit(false);
                 if r.study.current_node != prev {
                     r.on_position_changed(true, false);
                 } else {
@@ -3276,7 +4248,7 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
                 if r.study.current_node == node_id {
                     gtk::prelude::GtkWindowExt::set_focus(&r.window, gtk::Widget::NONE);
                 }
-                r.schedule_game_save();
+                r.record_study_edit(false);
                 r.sync_study(SyncFlags {
                     rebuild_moves: true,
                     ..SyncFlags::BOARD_ONLY
@@ -3286,7 +4258,7 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
         StudyAction::ClearNodeBoardMarks(node_id) => {
             let mut r = rt.borrow_mut();
             if r.study.clear_node_board_annotations(node_id) {
-                r.schedule_game_save();
+                r.record_study_edit(false);
                 r.sync_study(SyncFlags {
                     rebuild_moves: true,
                     ..SyncFlags::BOARD_ONLY
@@ -3326,6 +4298,21 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             if let Some(uci) = best {
                 handle_study_action(rt, StudyAction::PlayUci(uci));
             }
+        }
+        StudyAction::ExplorerSetSource(source) => {
+            let mut r = rt.borrow_mut();
+            r.study.explorer_source = source;
+            r.study.explorer_error = None;
+            if source == ExplorerSource::Local {
+                r.study.explorer_result = None;
+            } else {
+                r.study.master_explorer_result = None;
+            }
+            r.trigger_explorer();
+            r.sync_study(SyncFlags {
+                explorer: true,
+                ..SyncFlags::BOARD_ONLY
+            });
         }
         StudyAction::ExplorerSelectDb(name) => {
             let mut r = rt.borrow_mut();
@@ -3371,6 +4358,7 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
                     }
                     r.study
                         .load_game(Some(game_id), col, game, target_node, saved_review, None);
+                    r.study.linked_study = r.lookup_linked_study(game_id);
                     if r.study.active_tab == StudyTab::Explorer || r.study.review_summary.is_none()
                     {
                         r.study.active_tab = StudyTab::Moves;
@@ -3379,6 +4367,38 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
                 }
                 Err(err) => r.show_toast(&format!("Could not load game: {err}")),
             }
+        }
+        StudyAction::ExplorerOpenMasterGame(id) => {
+            let (db_path, token, target_key, tx) = {
+                let r = rt.borrow();
+                let fen = r.study.current_fen();
+                let target_key =
+                    chess::position_key(fen).unwrap_or_else(|_| fen.as_bytes().to_vec());
+                r.show_toast("Loading master game from Lichess…");
+                (
+                    r.paths.database.clone(),
+                    r.config.borrow().lichess_token.clone(),
+                    target_key,
+                    r.tx.clone(),
+                )
+            };
+            thread::spawn(move || {
+                let cancel = AtomicBool::new(false);
+                let result = lichess::fetch_master_game_pgn(&id, token.as_deref(), &cancel)
+                    .and_then(|pgn| {
+                        chess::parse_games(pgn.as_bytes())?
+                            .drain(..)
+                            .next()
+                            .ok_or_else(|| "Master game PGN had no moves.".to_string())
+                    })
+                    .and_then(|mut game| {
+                        lichess::prepare_master_game_for_storage(&mut game);
+                        let gid =
+                            store::import_single_game(&db_path, lichess::MASTERS_COLLECTION, &game)?;
+                        Ok((gid, game))
+                    });
+                let _ = tx.send(AppEvent::MasterGameLoaded { target_key, result });
+            });
         }
         StudyAction::EngineToggle(enabled) => {
             let mut r = rt.borrow_mut();
@@ -3401,6 +4421,7 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
             }
             r.sync_study(SyncFlags {
                 engine: true,
+                review: true,
                 ..SyncFlags::BOARD_ONLY
             });
         }
@@ -3421,11 +4442,25 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
         StudyAction::EngineAppendPv(pv) => {
             let mut r = rt.borrow_mut();
             if let Ok(Some(_)) = r.study.append_pv(&pv, 6) {
-                if r.study.chapter_source.is_some() {
-                    r.schedule_game_save();
-                }
+                r.record_study_edit(true);
                 r.on_position_changed(true, false);
             }
+        }
+        StudyAction::ReviewStepMoment {
+            node,
+            pv_root,
+            pv,
+            max_plies,
+            start_in_pv,
+        } => {
+            let mut r = rt.borrow_mut();
+            let added = r
+                .study
+                .step_review_moment(node, pv_root, &pv, max_plies, start_in_pv);
+            if added {
+                r.record_study_edit(true);
+            }
+            r.on_position_changed(added, false);
         }
         StudyAction::PlayVsEngineStart(mode) => {
             let mut r = rt.borrow_mut();
@@ -3485,6 +4520,7 @@ fn open_palette(rt: &Rc<RefCell<AppRuntime>>) {
     let rt_cb = Rc::clone(rt);
     palette::show_command_palette(&parent, move |cmd| match cmd {
         CommandId::GoStudy => rt_cb.borrow().switch_hub(Hub::Study),
+        CommandId::GoStudies => rt_cb.borrow().switch_hub(Hub::Studies),
         CommandId::GoGames => rt_cb.borrow().switch_hub(Hub::Games),
         CommandId::GoTrain => rt_cb.borrow().switch_hub(Hub::Train),
         CommandId::GoRepertoire => rt_cb.borrow().switch_hub(Hub::Repertoire),
@@ -3535,10 +4571,31 @@ fn open_palette(rt: &Rc<RefCell<AppRuntime>>) {
                 open_accounts_dialog(&rt_cb);
             }
         }
+        CommandId::PullLichessMasters => open_masters_dialog(&rt_cb),
+        CommandId::ExplorerToggleSource => {
+            let next = match rt_cb.borrow().study.explorer_source {
+                ExplorerSource::Local => ExplorerSource::LichessMasters,
+                ExplorerSource::LichessMasters => ExplorerSource::Local,
+            };
+            rt_cb.borrow().switch_hub(Hub::Study);
+            handle_study_action(&rt_cb, StudyAction::SwitchTab(StudyTab::Explorer));
+            handle_study_action(&rt_cb, StudyAction::ExplorerSetSource(next));
+        }
         CommandId::TrainTabGym => {
             rt_cb.borrow_mut().refresh_train();
             rt_cb.borrow().switch_hub(Hub::Train);
             handle_train_action(&rt_cb, TrainAction::SwitchTab(TrainTab::Gym));
+        }
+        CommandId::TrainTabPuzzles => {
+            rt_cb.borrow_mut().refresh_train();
+            rt_cb.borrow().switch_hub(Hub::Train);
+            handle_train_action(&rt_cb, TrainAction::SwitchTab(TrainTab::Puzzles));
+        }
+        CommandId::PullLichessPuzzles => {
+            rt_cb.borrow_mut().refresh_train();
+            rt_cb.borrow().switch_hub(Hub::Train);
+            handle_train_action(&rt_cb, TrainAction::SwitchTab(TrainTab::Puzzles));
+            open_puzzle_pack_dialog(&rt_cb);
         }
         CommandId::TrainTabGuessMove => {
             rt_cb.borrow_mut().refresh_train();
@@ -3589,6 +4646,10 @@ fn open_palette(rt: &Rc<RefCell<AppRuntime>>) {
         CommandId::CopyFen => handle_study_action(&rt_cb, StudyAction::CopyFen),
         CommandId::ImportPgn => prompt_import_pgn(&rt_cb),
         CommandId::ExportPgn => prompt_export_pgn(&rt_cb),
+        CommandId::SaveCopyAsStudy => {
+            rt_cb.borrow().switch_hub(Hub::Study);
+            handle_study_action(&rt_cb, StudyAction::SaveCopyAsStudy);
+        }
         CommandId::SaveLineToRepertoire => prompt_save_repertoire_line(&rt_cb),
         CommandId::ReviewCurrentGame => handle_study_action(&rt_cb, StudyAction::StartGameReview),
         CommandId::OpenSettings => open_settings(&rt_cb),
@@ -3706,9 +4767,20 @@ fn handle_games_action(rt: &Rc<RefCell<AppRuntime>>, action: GamesAction) {
             });
             r.refresh_active_games_tab();
         }
-        GamesAction::SetSpeed(speed) => {
+        GamesAction::ToggleSpeed { speed, active } => {
             let mut r = rt.borrow_mut();
-            r.games.filters.time_category = speed;
+            r.games.filters.toggle_speed(&speed, active);
+            r.games.reset_page_and_selection();
+            r.invalidate_games_caches();
+            r.sync_games(GamesSyncFlags {
+                filters: true,
+                ..GamesSyncFlags::CHROME_ONLY
+            });
+            r.refresh_active_games_tab();
+        }
+        GamesAction::ClearSpeeds => {
+            let mut r = rt.borrow_mut();
+            r.games.filters.clear_speeds();
             r.games.reset_page_and_selection();
             r.invalidate_games_caches();
             r.sync_games(GamesSyncFlags {
@@ -3732,6 +4804,10 @@ fn handle_games_action(rt: &Rc<RefCell<AppRuntime>>, action: GamesAction) {
             let mut r = rt.borrow_mut();
             r.games.filters.search_query = q;
             r.games.reset_page_and_selection();
+            if r.games.active_tab != GamesTab::Games {
+                r.games.search_result = None;
+                r.games.search_error = None;
+            }
             r.pending_games_search_at = Some(Instant::now() + Duration::from_millis(160));
         }
         GamesAction::ApplyAdvanced(input) => {
@@ -3853,6 +4929,7 @@ fn handle_games_action(rt: &Rc<RefCell<AppRuntime>>, action: GamesAction) {
         }
         GamesAction::DeleteGame(id) => confirm_delete_game(rt, id),
         GamesAction::ImportPgn => prompt_import_pgn(rt),
+        GamesAction::OpenMastersDialog => open_masters_dialog(rt),
         GamesAction::OpenAccountsDialog => open_accounts_dialog(rt),
         GamesAction::SyncActiveAccount { full } => {
             let aid = rt.borrow().games.active_account().map(|a| a.id);
@@ -3936,7 +5013,7 @@ fn handle_games_action(rt: &Rc<RefCell<AppRuntime>>, action: GamesAction) {
             let mut r = rt.borrow_mut();
             match drilldown {
                 chess_state::games::BreakdownDrilldown::TimeClass(speed) => {
-                    r.games.filters.time_category = Some(speed);
+                    r.games.filters.set_single_speed(Some(speed));
                 }
                 chess_state::games::BreakdownDrilldown::Side(side) => {
                     r.games.filters.side = Some(side);
@@ -4188,6 +5265,9 @@ fn prompt_set_fen(rt: &Rc<RefCell<AppRuntime>>) {
             let text = entry.text().to_string();
             let res = {
                 let mut r = rt.borrow_mut();
+                if r.pending_game_save_at.is_some() {
+                    r.flush_game_save();
+                }
                 match r.study.set_fen(&text) {
                     Ok(()) => {
                         r.on_position_changed(true, false);
@@ -4678,6 +5758,12 @@ fn handle_train_action(rt: &Rc<RefCell<AppRuntime>>, action: TrainAction) {
             } else {
                 r.sync_train();
             }
+            if tab == TrainTab::Puzzles
+                && r.train.active_puzzle.is_none()
+                && !r.train.puzzle_loading
+            {
+                r.start_puzzle_load(false);
+            }
         }
         TrainAction::GymSelectAccount(id) => {
             let mut r = rt.borrow_mut();
@@ -4820,6 +5906,266 @@ fn handle_train_action(rt: &Rc<RefCell<AppRuntime>>, action: TrainAction) {
             r.refresh_train();
         }
         TrainAction::OpenAccountsDialog => open_accounts_dialog(rt),
+
+        // ── Lichess Puzzles ──
+        TrainAction::PuzzleSetSource(source) => {
+            let open_dialog = {
+                let mut r = rt.borrow_mut();
+                if source == PuzzleSource::Offline && r.train.puzzle_pack.total == 0 {
+                    r.sync_train();
+                    true
+                } else {
+                    r.train.puzzle_source = source;
+                    let reload_now = r
+                        .train
+                        .active_puzzle
+                        .as_ref()
+                        .is_none_or(|ap| ap.step == 0 && !ap.outcome_recorded);
+                    if reload_now {
+                        r.start_puzzle_load(false);
+                    } else {
+                        r.sync_train();
+                    }
+                    false
+                }
+            };
+            if open_dialog {
+                open_puzzle_pack_dialog(rt);
+            }
+        }
+        TrainAction::PuzzleSetMode(mode) => {
+            let mut r = rt.borrow_mut();
+            r.train.puzzle_mode = mode;
+            let reload_now = r
+                .train
+                .active_puzzle
+                .as_ref()
+                .is_none_or(|ap| ap.step == 0 && !ap.outcome_recorded);
+            if reload_now {
+                r.start_puzzle_load(false);
+            } else {
+                r.sync_train();
+            }
+        }
+        TrainAction::PuzzleSetRatingRange { min, max } => {
+            let mut r = rt.borrow_mut();
+            r.train.puzzle_min_rating = min.clamp(600, 3000);
+            r.train.puzzle_max_rating = max.clamp(r.train.puzzle_min_rating, 3000);
+            if r.train.puzzle_source == PuzzleSource::Offline
+                && r.train
+                    .active_puzzle
+                    .as_ref()
+                    .is_none_or(|ap| ap.step == 0 && !ap.outcome_recorded)
+            {
+                r.start_puzzle_load(false);
+            } else {
+                r.sync_train();
+            }
+        }
+        TrainAction::PuzzleToggleTheme { theme, active } => {
+            let mut r = rt.borrow_mut();
+            r.train.toggle_puzzle_theme(&theme, active);
+            let reload_now = r
+                .train
+                .active_puzzle
+                .as_ref()
+                .is_none_or(|ap| ap.step == 0 && !ap.outcome_recorded);
+            if reload_now {
+                r.start_puzzle_load(false);
+            } else {
+                r.sync_train();
+            }
+        }
+        TrainAction::PuzzleClearThemes => {
+            let mut r = rt.borrow_mut();
+            r.train.clear_puzzle_themes();
+            let reload_now = r
+                .train
+                .active_puzzle
+                .as_ref()
+                .is_none_or(|ap| ap.step == 0 && !ap.outcome_recorded);
+            if reload_now {
+                r.start_puzzle_load(false);
+            } else {
+                r.sync_train();
+            }
+        }
+        TrainAction::PuzzleLoadNext => {
+            rt.borrow_mut().start_puzzle_load(false);
+        }
+        TrainAction::PuzzleLoadDaily => {
+            rt.borrow_mut().start_puzzle_load(true);
+        }
+        TrainAction::PuzzleMove(uci) => {
+            let reply_sched = {
+                let mut r = rt.borrow_mut();
+                let res = r
+                    .train
+                    .active_puzzle
+                    .as_mut()
+                    .and_then(|ap| ap.submit_move(&uci).ok());
+                let Some(step_res) = res else {
+                    r.sync_train();
+                    return;
+                };
+                match step_res {
+                    PuzzleStepResult::ContinueWaitingReply { san } => {
+                        r.play_move_sound(san.contains('x'));
+                        let pid = r
+                            .train
+                            .active_puzzle
+                            .as_ref()
+                            .map(|ap| ap.puzzle.id.clone())
+                            .unwrap_or_default();
+                        let expected_step = r
+                            .train
+                            .active_puzzle
+                            .as_ref()
+                            .map(|ap| ap.step)
+                            .unwrap_or(0);
+                        r.sync_train();
+                        Some((pid, expected_step))
+                    }
+                    PuzzleStepResult::Solved {
+                        san,
+                        record_outcome,
+                        rated,
+                    } => {
+                        r.play_move_sound(san.contains('x'));
+                        if record_outcome
+                            && let Some(p) =
+                                r.train.active_puzzle.as_ref().map(|ap| ap.puzzle.clone())
+                            && let Ok((prof, delta)) =
+                                puzzles::record_attempt(&r.paths.database, &p, true, rated)
+                        {
+                            r.train.puzzle_profile = prof;
+                            if let Some(ap) = r.train.active_puzzle.as_mut() {
+                                ap.set_rating_delta(delta);
+                            }
+                        }
+                        r.sync_train();
+                        None
+                    }
+                    PuzzleStepResult::Wrong {
+                        record_outcome,
+                        rated,
+                        ..
+                    } => {
+                        if record_outcome
+                            && let Some(p) =
+                                r.train.active_puzzle.as_ref().map(|ap| ap.puzzle.clone())
+                            && let Ok((prof, delta)) =
+                                puzzles::record_attempt(&r.paths.database, &p, false, rated)
+                        {
+                            r.train.puzzle_profile = prof;
+                            if let Some(ap) = r.train.active_puzzle.as_mut() {
+                                ap.set_rating_delta(delta);
+                            }
+                        }
+                        r.sync_train();
+                        None
+                    }
+                }
+            };
+            if let Some((pid, expected_step)) = reply_sched {
+                let rt_cb = Rc::clone(rt);
+                glib::timeout_add_local_once(Duration::from_millis(220), move || {
+                    let mut r = rt_cb.borrow_mut();
+                    let matches = r
+                        .train
+                        .active_puzzle
+                        .as_ref()
+                        .is_some_and(|ap| ap.puzzle.id == pid && ap.step == expected_step);
+                    if !matches {
+                        return;
+                    }
+                    let is_cap = r
+                        .train
+                        .active_puzzle
+                        .as_ref()
+                        .and_then(|ap| ap.solution_line_san.get(ap.step))
+                        .is_some_and(|s| s.contains('x'));
+                    if let Some(ap) = r.train.active_puzzle.as_mut()
+                        && let Ok(Some(_)) = ap.apply_opponent_reply()
+                    {
+                        r.play_move_sound(is_cap);
+                    }
+                    r.sync_train();
+                });
+            }
+        }
+        TrainAction::PuzzleHint => {
+            let mut r = rt.borrow_mut();
+            if let Some(ap) = r.train.active_puzzle.as_mut() {
+                let _ = ap.use_hint();
+            }
+            r.sync_train();
+        }
+        TrainAction::PuzzleReveal => {
+            let mut r = rt.borrow_mut();
+            let outcome = r.train.active_puzzle.as_mut().map(|ap| ap.reveal());
+            if let Some((true, rated)) = outcome
+                && let Some(p) = r.train.active_puzzle.as_ref().map(|ap| ap.puzzle.clone())
+                && let Ok((prof, delta)) =
+                    puzzles::record_attempt(&r.paths.database, &p, false, rated)
+            {
+                r.train.puzzle_profile = prof;
+                if let Some(ap) = r.train.active_puzzle.as_mut() {
+                    ap.set_rating_delta(delta);
+                }
+            }
+            r.sync_train();
+        }
+        TrainAction::PuzzleRetry => {
+            let mut r = rt.borrow_mut();
+            if let Some(ap) = r.train.active_puzzle.as_mut() {
+                ap.retry_after_mistake();
+            }
+            r.sync_train();
+        }
+        TrainAction::PuzzleReplay => {
+            let mut r = rt.borrow_mut();
+            if let Some(ap) = r.train.active_puzzle.as_mut() {
+                ap.replay_from_start();
+            }
+            r.sync_train();
+        }
+        TrainAction::PuzzleStepSolution(delta) => {
+            let mut r = rt.borrow_mut();
+            if let Some(ap) = r.train.active_puzzle.as_mut() {
+                ap.step_solution(delta);
+            }
+            r.sync_train();
+        }
+        TrainAction::PuzzleOpenInStudy => {
+            let mut r = rt.borrow_mut();
+            let Some(ref ap) = r.train.active_puzzle else {
+                return;
+            };
+            let include_sol = ap.is_complete();
+            let orient = ap.orientation();
+            match puzzles::puzzle_to_study_game(&ap.puzzle, include_sol) {
+                Ok((game, start_node)) => {
+                    r.study.load_game(
+                        None,
+                        None,
+                        game,
+                        start_node,
+                        None,
+                        Some(BackLink {
+                            label: "Back to Puzzles".into(),
+                            hub: Hub::Train,
+                        }),
+                    );
+                    r.study.orientation = orient;
+                    r.study.active_tab = StudyTab::Moves;
+                    r.switch_hub(Hub::Study);
+                    r.on_position_changed(true, false);
+                }
+                Err(err) => r.show_toast(&format!("Could not open puzzle in Study: {err}")),
+            }
+        }
+        TrainAction::PuzzleOpenPackDialog => open_puzzle_pack_dialog(rt),
 
         // ── Guess the Move ──
         TrainAction::PickerSelectDb(name) => {
@@ -5117,6 +6463,7 @@ fn handle_train_action(rt: &Rc<RefCell<AppRuntime>>, action: TrainAction) {
                     hub: Hub::Train,
                 }),
             );
+            r.study.linked_study = r.lookup_linked_study(game_id);
             r.study.orientation = orient;
             r.study.active_tab = StudyTab::Moves;
             r.switch_hub(Hub::Study);
@@ -5245,4 +6592,714 @@ fn run_gym_attempt_action(rt: &Rc<RefCell<AppRuntime>>, kind: &str, uci: &str) {
         }
         Err(err) => r.show_toast(&format!("Gym error: {err}")),
     }
+}
+
+fn handle_studies_action(rt: &Rc<RefCell<AppRuntime>>, action: StudiesAction) {
+    match action {
+        StudiesAction::NewStudy => {
+            let mut r = rt.borrow_mut();
+            if r.pending_game_save_at.is_some() {
+                r.flush_game_save();
+            }
+            r.study.new_board();
+            r.study.back_link = Some(BackLink {
+                label: "Back to Studies".into(),
+                hub: Hub::Studies,
+            });
+            r.switch_hub(Hub::Study);
+            r.on_position_changed(true, false);
+        }
+        StudiesAction::OpenStudy(id) => {
+            rt.borrow_mut().open_study_in_study(id, true);
+        }
+        StudiesAction::RenameStudy { id, current_title } => {
+            prompt_rename_study(rt, id, &current_title);
+        }
+        StudiesAction::DuplicateStudy(id) => {
+            let mut r = rt.borrow_mut();
+            if r.pending_game_save_at.is_some() {
+                r.flush_game_save();
+            }
+            let db = r.paths.database.clone();
+            match store::load_study(&db, id) {
+                Ok(saved) => {
+                    let copy_title = format!("{} (copy)", saved.title);
+                    match store::save_study(
+                        &db,
+                        None,
+                        &copy_title,
+                        saved.source_game_id,
+                        false,
+                        &saved.pgn,
+                    ) {
+                        Ok(_) => {
+                            if let Some(gid) = r.study.game_id {
+                                r.study.linked_study = r.lookup_linked_study(gid);
+                                if let Some(ref sv) = r.study_view {
+                                    sv.sync_context_bar(&r.study);
+                                }
+                            }
+                            r.refresh_studies();
+                            r.show_toast(&format!("Duplicated \"{copy_title}\"."));
+                        }
+                        Err(err) => r.show_toast(&format!("Could not duplicate study: {err}")),
+                    }
+                }
+                Err(err) => r.show_toast(&format!("Could not load study: {err}")),
+            }
+        }
+        StudiesAction::DeleteStudy(id) => {
+            let (parent, title) = {
+                let r = rt.borrow();
+                let title = r
+                    .studies
+                    .items
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| i.title.clone())
+                    .unwrap_or_else(|| "this study".into());
+                (r.window.clone(), title)
+            };
+            let alert = adw::AlertDialog::builder()
+                .heading("Delete study?")
+                .body(format!(
+                    "\"{title}\" will be permanently removed from Studies. Played games in your Games library are never affected."
+                ))
+                .build();
+            alert.add_response("cancel", "Cancel");
+            alert.add_response("delete", "Delete");
+            alert.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+            alert.set_default_response(Some("cancel"));
+            alert.set_close_response("cancel");
+            let rt_cb = Rc::clone(rt);
+            alert.connect_response(None, move |_, resp| {
+                if resp == "delete" {
+                    let db = rt_cb.borrow().paths.database.clone();
+                    match store::delete_study(&db, id) {
+                        Ok(_) => {
+                            let mut r = rt_cb.borrow_mut();
+                            if r.study.study_source.as_ref().is_some_and(|s| s.id == id) {
+                                r.study.study_source = None;
+                                r.pending_game_save_at = None;
+                                if let Some(ref sv) = r.study_view {
+                                    sv.sync_context_bar(&r.study);
+                                }
+                            }
+                            if let Some(gid) = r.study.game_id {
+                                r.study.linked_study = r.lookup_linked_study(gid);
+                                if let Some(ref sv) = r.study_view {
+                                    sv.sync_context_bar(&r.study);
+                                }
+                            }
+                            r.refresh_studies();
+                            r.show_toast(&format!("Deleted study \"{title}\"."));
+                        }
+                        Err(err) => rt_cb
+                            .borrow()
+                            .show_toast(&format!("Could not delete study: {err}")),
+                    }
+                }
+            });
+            alert.present(Some(&parent));
+        }
+        StudiesAction::SetFilter(filter) => {
+            let mut r = rt.borrow_mut();
+            r.studies.filter = filter;
+            r.sync_studies();
+        }
+        StudiesAction::SetSearch(query) => {
+            let mut r = rt.borrow_mut();
+            r.studies.search = query;
+            r.sync_studies();
+        }
+        StudiesAction::ClearFilters => {
+            let mut r = rt.borrow_mut();
+            r.studies.filter = chess_state::studies::StudiesFilter::All;
+            r.studies.search.clear();
+            r.sync_studies();
+        }
+    }
+}
+
+fn prompt_rename_study(rt: &Rc<RefCell<AppRuntime>>, study_id: i64, current_title: &str) {
+    let parent = rt.borrow().window.clone();
+    if parent.visible_dialog().is_some() {
+        return;
+    }
+    let dialog = adw::Dialog::builder()
+        .title("Rename Study")
+        .content_width(440)
+        .build();
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+
+    let box_ = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(12)
+        .margin_bottom(16)
+        .build();
+    let entry = gtk::Entry::builder()
+        .text(current_title)
+        .placeholder_text("Study title")
+        .build();
+    let err_lbl = gtk::Label::builder()
+        .xalign(0.0)
+        .visible(false)
+        .css_classes(["caption", "error"])
+        .build();
+    let save_btn = gtk::Button::builder()
+        .label("Save title")
+        .halign(gtk::Align::End)
+        .css_classes(["suggested-action"])
+        .build();
+    box_.append(&entry);
+    box_.append(&err_lbl);
+    box_.append(&save_btn);
+    toolbar.set_content(Some(&box_));
+    dialog.set_child(Some(&toolbar));
+
+    let submit = {
+        let rt = Rc::clone(rt);
+        let entry = entry.clone();
+        let err_lbl = err_lbl.clone();
+        let dialog = dialog.clone();
+        move || {
+            let next_title = entry.text().trim().to_string();
+            let res = {
+                let mut r = rt.borrow_mut();
+                let db = r.paths.database.clone();
+                match store::rename_study(&db, study_id, &next_title, true) {
+                    Ok(_) => {
+                        if let Some(ref mut src) = r.study.study_source
+                            && src.id == study_id
+                        {
+                            src.title = next_title.clone();
+                            src.is_draft = false;
+                            if let Some(ref sv) = r.study_view {
+                                sv.sync_context_bar(&r.study);
+                            }
+                        }
+                        if let Some((sid, ref mut title)) = r.study.linked_study
+                            && sid == study_id
+                        {
+                            *title = next_title.clone();
+                            if let Some(ref sv) = r.study_view {
+                                sv.sync_context_bar(&r.study);
+                            }
+                        }
+                        r.refresh_studies();
+                        r.show_toast(&format!("Saved study \"{next_title}\"."));
+                        Ok(())
+                    }
+                    Err(msg) => Err(msg),
+                }
+            };
+            match res {
+                Ok(()) => {
+                    dialog.close();
+                }
+                Err(msg) => {
+                    err_lbl.set_label(&msg);
+                    err_lbl.set_visible(true);
+                }
+            }
+        }
+    };
+    {
+        let s = submit.clone();
+        save_btn.connect_clicked(move |_| s());
+    }
+    entry.connect_activate(move |_| submit());
+    dialog.present(Some(&parent));
+    entry.grab_focus();
+    entry.select_region(0, -1);
+}
+
+fn review_matches_game(game: &chess::Game, review: &Json) -> bool {
+    let Some(moves) = review["moves"].as_array() else {
+        return false;
+    };
+    !moves.is_empty()
+        && moves.iter().all(|m| {
+            let Some(child) = m["child"].as_u64().map(|n| n as usize) else {
+                return false;
+            };
+            let Some(played) = m["played"].as_str() else {
+                return false;
+            };
+            game.nodes.get(child).is_some_and(|n| n.san == played)
+        })
+}
+
+fn open_masters_dialog(rt: &Rc<RefCell<AppRuntime>>) {
+    let (parent, current_count, busy) = {
+        let r = rt.borrow();
+        let count = store::collections(&r.paths.database)
+            .ok()
+            .and_then(|cols| {
+                cols.into_iter()
+                    .find(|(n, _)| n == lichess::MASTERS_COLLECTION)
+                    .map(|(_, c)| c)
+            })
+            .unwrap_or(0);
+        (r.window.clone(), count, r.job.is_active())
+    };
+    if parent.visible_dialog().is_some() {
+        return;
+    }
+
+    let dialog = adw::Dialog::builder()
+        .title("Pull Lichess Masters")
+        .content_width(560)
+        .build();
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(12)
+        .margin_bottom(16)
+        .build();
+
+    let intro = gtk::Label::builder()
+        .label(
+            "Download FIDE-rated over-the-board master games from Lichess Broadcasts into a separate \"Lichess Masters\" database. Already-completed months and duplicate games are skipped automatically, and the searchable index is built when the download finishes.",
+        )
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .css_classes(["dim-label"])
+        .build();
+    content.append(&intro);
+
+    let group = adw::PreferencesGroup::new();
+
+    const CAP_OPTS: &[(&str, usize)] = &[
+        ("1,000 more games", 1_000),
+        ("3,000 more games", 3_000),
+        ("5,000 more games", 5_000),
+        ("10,000 more games", 10_000),
+    ];
+    let cap_labels: Vec<&str> = CAP_OPTS.iter().map(|(l, _)| *l).collect();
+    let cap_row = adw::ComboRow::builder()
+        .title("New games to add")
+        .subtitle("Continues through older monthly archives until reached")
+        .model(&gtk::StringList::new(&cap_labels))
+        .selected(1)
+        .build();
+    group.add(&cap_row);
+
+    const ELO_OPTS: &[(&str, i64)] = &[
+        ("2200+ FIDE (Master / IM / GM)", 2200),
+        ("2400+ FIDE (IM / GM)", 2400),
+        ("2500+ FIDE (Grandmaster)", 2500),
+    ];
+    let elo_labels: Vec<&str> = ELO_OPTS.iter().map(|(l, _)| *l).collect();
+    let elo_row = adw::ComboRow::builder()
+        .title("Minimum rating")
+        .subtitle("Both players must meet this rating")
+        .model(&gtk::StringList::new(&elo_labels))
+        .selected(0)
+        .build();
+    group.add(&elo_row);
+
+    let speed_row = adw::ActionRow::builder()
+        .title("Time controls")
+        .subtitle("Select one or more speeds")
+        .build();
+    let speed_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(4)
+        .valign(gtk::Align::Center)
+        .css_classes(["linked", "chess-tab-strip"])
+        .build();
+    let make_speed_btn = |label: &str, active: bool| {
+        let btn = gtk::ToggleButton::builder()
+            .label(label)
+            .active(active)
+            .can_focus(false)
+            .build();
+        speed_box.append(&btn);
+        btn
+    };
+    let tc_classical = make_speed_btn("Classical", true);
+    let tc_rapid = make_speed_btn("Rapid", true);
+    let tc_blitz = make_speed_btn("Blitz", false);
+    let tc_bullet = make_speed_btn("Bullet", false);
+    speed_row.add_suffix(&speed_box);
+    group.add(&speed_row);
+
+    content.append(&group);
+
+    if current_count > 0 {
+        content.append(
+            &gtk::Label::builder()
+                .label(format!(
+                    "Currently stored in Lichess Masters: {current_count} games."
+                ))
+                .xalign(0.0)
+                .css_classes(["caption", "dim-label", "tabular-nums"])
+                .build(),
+        );
+    }
+
+    let footer = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .margin_top(4)
+        .build();
+    if current_count > 0 {
+        let reset_btn = gtk::Button::builder()
+            .label("Reset Masters DB")
+            .sensitive(!busy)
+            .tooltip_text("Delete all Lichess Masters games and clear download history")
+            .css_classes(["destructive-action"])
+            .build();
+        {
+            let rt = Rc::clone(rt);
+            let dlg = dialog.clone();
+            let parent_win = parent.clone();
+            reset_btn.connect_clicked(move |_| {
+                dlg.close();
+                let alert = adw::AlertDialog::builder()
+                    .heading("Reset Lichess Masters database?")
+                    .body(format!(
+                        "All {current_count} master games and download history will be removed so you can re-import with new filters. Your Chess.com games, Studies, and Repertoire are never affected."
+                    ))
+                    .build();
+                alert.add_response("cancel", "Cancel");
+                alert.add_response("reset", "Reset");
+                alert.set_response_appearance("reset", adw::ResponseAppearance::Destructive);
+                alert.set_default_response(Some("cancel"));
+                alert.set_close_response("cancel");
+                let rt_cb = Rc::clone(&rt);
+                alert.connect_response(None, move |_, resp| {
+                    if resp == "reset" {
+                        rt_cb.borrow_mut().start_masters_reset();
+                    }
+                });
+                alert.present(Some(&parent_win));
+            });
+        }
+        footer.append(&reset_btn);
+    }
+    footer.append(&gtk::Box::builder().hexpand(true).build());
+    let cancel_btn = gtk::Button::builder().label("Cancel").build();
+    {
+        let dlg = dialog.clone();
+        cancel_btn.connect_clicked(move |_| {
+            dlg.close();
+        });
+    }
+    let start_btn = gtk::Button::builder()
+        .label("Download & index")
+        .sensitive(!busy)
+        .css_classes(["suggested-action"])
+        .build();
+    {
+        let start_ref = start_btn.clone();
+        let c1 = tc_classical.clone();
+        let c2 = tc_rapid.clone();
+        let c3 = tc_blitz.clone();
+        let c4 = tc_bullet.clone();
+        let update_sens = move || {
+            let any = c1.is_active() || c2.is_active() || c3.is_active() || c4.is_active();
+            start_ref.set_sensitive(!busy && any);
+        };
+        for b in [&tc_classical, &tc_rapid, &tc_blitz, &tc_bullet] {
+            let u = update_sens.clone();
+            b.connect_toggled(move |_| u());
+        }
+    }
+    {
+        let rt = Rc::clone(rt);
+        let dlg = dialog.clone();
+        let elo_row = elo_row.clone();
+        let cap_row = cap_row.clone();
+        let c1 = tc_classical.clone();
+        let c2 = tc_rapid.clone();
+        let c3 = tc_blitz.clone();
+        let c4 = tc_bullet.clone();
+        start_btn.connect_clicked(move |_| {
+            let min_elo = ELO_OPTS
+                .get(elo_row.selected() as usize)
+                .map(|(_, v)| *v)
+                .unwrap_or(2200);
+            let max_new = CAP_OPTS
+                .get(cap_row.selected() as usize)
+                .map(|(_, v)| *v)
+                .unwrap_or(3_000);
+            let mut speeds = Vec::new();
+            if c1.is_active() {
+                speeds.push("classical".to_string());
+            }
+            if c2.is_active() {
+                speeds.push("rapid".to_string());
+            }
+            if c3.is_active() {
+                speeds.push("blitz".to_string());
+            }
+            if c4.is_active() {
+                speeds.push("bullet".to_string());
+            }
+            dlg.close();
+            rt.borrow_mut().start_masters_pull(min_elo, speeds, max_new);
+        });
+    }
+    footer.append(&cancel_btn);
+    footer.append(&start_btn);
+    content.append(&footer);
+
+    toolbar.set_content(Some(&content));
+    dialog.set_child(Some(&toolbar));
+    dialog.present(Some(&parent));
+}
+
+fn open_puzzle_pack_dialog(rt: &Rc<RefCell<AppRuntime>>) {
+    let (parent, busy, pack, profile) = {
+        let r = rt.borrow();
+        (
+            r.window.clone(),
+            r.job.is_active(),
+            r.train.puzzle_pack.clone(),
+            r.train.puzzle_profile.clone(),
+        )
+    };
+    let dialog = adw::Dialog::builder()
+        .title("Offline Lichess Puzzle Pack")
+        .content_width(580)
+        .build();
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .margin_start(18)
+        .margin_end(18)
+        .margin_top(14)
+        .margin_bottom(18)
+        .build();
+
+    content.append(
+        &gtk::Label::builder()
+            .label("Stream curated puzzles from Lichess's open CC0 puzzle database into local storage for instant offline rating-range and multi-theme filtering. Already-stored puzzles are skipped automatically so you can add more anytime.")
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["body", "dim-label"])
+            .build(),
+    );
+
+    let group = adw::PreferencesGroup::new();
+
+    const COUNT_OPTS: &[(&str, usize)] = &[
+        ("5,000 puzzles", 5_000),
+        ("15,000 puzzles", 15_000),
+        ("50,000 puzzles", 50_000),
+        ("100,000 puzzles", 100_000),
+    ];
+    let count_labels: Vec<&str> = COUNT_OPTS.iter().map(|(l, _)| *l).collect();
+    let count_row = adw::ComboRow::builder()
+        .title("Puzzles to download")
+        .subtitle("Streams directly without downloading the full 300 MB archive")
+        .model(&gtk::StringList::new(&count_labels))
+        .selected(1)
+        .build();
+    group.add(&count_row);
+
+    const BAND_OPTS: &[(&str, i64, i64)] = &[
+        ("All (600–3000)", 600, 3000),
+        ("Beginner (600–1300)", 600, 1300),
+        ("Club (1200–1900)", 1200, 1900),
+        ("Strong (1700–2400)", 1700, 2400),
+        ("Master (2200+)", 2200, 3000),
+    ];
+    let band_labels: Vec<&str> = BAND_OPTS.iter().map(|(l, _, _)| *l).collect();
+    let band_row = adw::ComboRow::builder()
+        .title("Rating band")
+        .subtitle("Target difficulty range for downloaded puzzles")
+        .model(&gtk::StringList::new(&band_labels))
+        .selected(0)
+        .build();
+    group.add(&band_row);
+
+    const POP_OPTS: &[(&str, i64)] = &[
+        ("85+ (Curated)", 85),
+        ("70+ (Broader)", 70),
+        ("Any", -100),
+    ];
+    let pop_labels: Vec<&str> = POP_OPTS.iter().map(|(l, _)| *l).collect();
+    let pop_row = adw::ComboRow::builder()
+        .title("Minimum quality")
+        .subtitle("Filters out low-popularity puzzles")
+        .model(&gtk::StringList::new(&pop_labels))
+        .selected(0)
+        .build();
+    group.add(&pop_row);
+
+    content.append(&group);
+
+    let summary_text = if pack.total > 0 {
+        let range = match (pack.min_rating, pack.max_rating) {
+            (Some(lo), Some(hi)) => format!(" (rating {lo}–{hi})"),
+            _ => String::new(),
+        };
+        format!(
+            "Stored offline: {} puzzles{range} · Local rating: {} ({} solved).",
+            pack.total,
+            profile.rounded_rating(),
+            profile.solved
+        )
+    } else {
+        format!(
+            "No offline puzzles downloaded yet · Local rating: {} ({} solved).",
+            profile.rounded_rating(),
+            profile.solved
+        )
+    };
+    content.append(
+        &gtk::Label::builder()
+            .label(summary_text)
+            .xalign(0.0)
+            .wrap(true)
+            .css_classes(["caption", "dim-label", "tabular-nums"])
+            .build(),
+    );
+
+    let footer = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .margin_top(4)
+        .build();
+
+    if pack.total > 0 {
+        let reset_pack_btn = gtk::Button::builder()
+            .label("Reset Pack")
+            .sensitive(!busy)
+            .tooltip_text("Delete downloaded offline puzzles (keeps your rating & streak)")
+            .css_classes(["destructive-action"])
+            .build();
+        {
+            let rt = Rc::clone(rt);
+            let dlg = dialog.clone();
+            let parent_win = parent.clone();
+            let total = pack.total;
+            reset_pack_btn.connect_clicked(move |_| {
+                dlg.close();
+                let alert = adw::AlertDialog::builder()
+                    .heading("Clear offline Lichess puzzles?")
+                    .body(format!(
+                        "All {total} downloaded offline puzzles will be removed. Your local puzzle rating and streak will be preserved."
+                    ))
+                    .build();
+                alert.add_response("cancel", "Cancel");
+                alert.add_response("clear", "Clear pack");
+                alert.set_response_appearance("clear", adw::ResponseAppearance::Destructive);
+                alert.set_default_response(Some("cancel"));
+                alert.set_close_response("cancel");
+                let rt_cb = Rc::clone(&rt);
+                alert.connect_response(None, move |_, resp| {
+                    if resp == "clear" {
+                        rt_cb.borrow_mut().start_puzzle_pack_reset();
+                    }
+                });
+                alert.present(Some(&parent_win));
+            });
+        }
+        footer.append(&reset_pack_btn);
+    }
+
+    if profile.total_attempts() > 0 {
+        let reset_rating_btn = gtk::Button::builder()
+            .label("Reset Rating")
+            .tooltip_text("Reset local puzzle rating to 1500 and clear streak/history")
+            .css_classes(["flat"])
+            .build();
+        {
+            let rt = Rc::clone(rt);
+            let dlg = dialog.clone();
+            let parent_win = parent.clone();
+            reset_rating_btn.connect_clicked(move |_| {
+                dlg.close();
+                let alert = adw::AlertDialog::builder()
+                    .heading("Reset puzzle rating & streak?")
+                    .body("Your local puzzle rating will reset to 1500 and your streak and attempt history will be cleared. Downloaded puzzles are kept.")
+                    .build();
+                alert.add_response("cancel", "Cancel");
+                alert.add_response("reset", "Reset");
+                alert.set_response_appearance("reset", adw::ResponseAppearance::Destructive);
+                alert.set_default_response(Some("cancel"));
+                alert.set_close_response("cancel");
+                let rt_cb = Rc::clone(&rt);
+                alert.connect_response(None, move |_, resp| {
+                    if resp == "reset" {
+                        let mut r = rt_cb.borrow_mut();
+                        match puzzles::reset_profile(&r.paths.database) {
+                            Ok(prof) => {
+                                r.train.puzzle_profile = prof;
+                                r.train.puzzle_pack =
+                                    puzzles::pack_stats(&r.paths.database).unwrap_or_default();
+                                r.sync_train();
+                                r.show_toast("Puzzle rating reset to 1500.");
+                            }
+                            Err(e) => r.show_toast(&format!("Could not reset rating: {e}")),
+                        }
+                    }
+                });
+                alert.present(Some(&parent_win));
+            });
+        }
+        footer.append(&reset_rating_btn);
+    }
+
+    footer.append(&gtk::Box::builder().hexpand(true).build());
+    let cancel_btn = gtk::Button::builder().label("Cancel").build();
+    {
+        let dlg = dialog.clone();
+        cancel_btn.connect_clicked(move |_| {
+            dlg.close();
+        });
+    }
+    let start_btn = gtk::Button::builder()
+        .label("Download Pack")
+        .sensitive(!busy)
+        .css_classes(["suggested-action"])
+        .build();
+    {
+        let rt = Rc::clone(rt);
+        let dlg = dialog.clone();
+        let count_row = count_row.clone();
+        let band_row = band_row.clone();
+        let pop_row = pop_row.clone();
+        start_btn.connect_clicked(move |_| {
+            let max_new = COUNT_OPTS
+                .get(count_row.selected() as usize)
+                .map(|(_, v)| *v)
+                .unwrap_or(15_000);
+            let (min_r, max_r) = BAND_OPTS
+                .get(band_row.selected() as usize)
+                .map(|(_, lo, hi)| (*lo, *hi))
+                .unwrap_or((600, 3000));
+            let min_pop = POP_OPTS
+                .get(pop_row.selected() as usize)
+                .map(|(_, v)| *v)
+                .unwrap_or(85);
+            dlg.close();
+            rt.borrow_mut()
+                .start_puzzle_pack_pull(min_r, max_r, min_pop, max_new);
+        });
+    }
+    footer.append(&cancel_btn);
+    footer.append(&start_btn);
+    content.append(&footer);
+
+    toolbar.set_content(Some(&content));
+    dialog.set_child(Some(&toolbar));
+    dialog.present(Some(&parent));
 }

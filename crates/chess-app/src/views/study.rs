@@ -9,10 +9,10 @@ use crate::{
     },
 };
 use chess_state::{
-    EngineWorkerState, ExplorerScope, PieceSet, StudyTab,
+    EngineWorkerState, ExplorerScope, ExplorerSource, PieceSet, StudyTab,
     board::{AnnotationColor, Arrow, Highlight, Piece, PieceColor, PieceRole, parse_uci_squares},
     config::AppConfig,
-    eval::{EvalScore, GradeCounts},
+    eval::{EvalScore, GradeCounts, MoveGrade},
     study::{PlayVsEngine, StudyState},
 };
 use chess_theme::OmarchyPalette;
@@ -70,6 +70,9 @@ pub enum StudyAction {
     CopyFen,
     ImportPgn,
     ExportPgn,
+    SaveCopyAsStudy,
+    OpenLinkedStudy(i64),
+    RenameActiveStudy,
     SaveLineToRepertoire,
     CommentChanged(String),
     ClearComment,
@@ -88,13 +91,22 @@ pub enum StudyAction {
     EnterVariation,
     ExitVariation,
     PlayBestEngineMove,
+    ExplorerSetSource(ExplorerSource),
     ExplorerSelectDb(String),
     ExplorerSetScope(ExplorerScope),
     ExplorerToggleVariations(bool),
     ExplorerOpenGame(i64, usize),
+    ExplorerOpenMasterGame(String),
     EngineToggle(bool),
     EngineSetMultiPv(usize),
     EngineAppendPv(Vec<String>),
+    ReviewStepMoment {
+        node: usize,
+        pv_root: usize,
+        pv: Vec<String>,
+        max_plies: usize,
+        start_in_pv: bool,
+    },
     PlayVsEngineStart(PlayVsEngine),
     PlayVsEngineStop,
     StartGameReview,
@@ -103,11 +115,33 @@ pub enum StudyAction {
 
 type CaptureSlot = Rc<RefCell<(Vec<PieceRole>, PieceColor, PieceSet, bool)>>;
 
+struct KeyMomentPvLineRef {
+    pv_root: usize,
+    pv: Vec<String>,
+    max_plies: usize,
+    prefix: &'static str,
+    tokens: Vec<String>,
+    label: gtk::Label,
+}
+
+struct KeyMomentCardRef {
+    node: usize,
+    card: gtk::Box,
+    refutation: Option<KeyMomentPvLineRef>,
+    best: Option<KeyMomentPvLineRef>,
+}
+
 pub struct StudyView {
     root: gtk::Box,
     board_col: gtk::Box,
     tool_col: gtk::Box,
+    context_bar: gtk::Box,
     back_btn: gtk::Button,
+    study_badge_btn: gtk::Button,
+    study_badge_lbl: gtk::Label,
+    open_linked_study_btn: gtk::Button,
+    linked_study_id: Rc<Cell<Option<i64>>>,
+    save_study_btn: gtk::Button,
     top_dot: gtk::Box,
     top_player: gtk::Label,
     top_cap_area: gtk::DrawingArea,
@@ -130,6 +164,7 @@ pub struct StudyView {
     nav_next: gtk::Button,
     nav_last: gtk::Button,
     eval_toggle: gtk::ToggleButton,
+    best_move_toggle: gtk::ToggleButton,
     tab_stack: gtk::Stack,
     tab_buttons: [(StudyTab, gtk::ToggleButton); 4],
 
@@ -153,13 +188,18 @@ pub struct StudyView {
     personal_record_label: gtk::Label,
 
     // Explorer tab
+    explorer_source_local: gtk::ToggleButton,
+    explorer_source_masters: gtk::ToggleButton,
+    explorer_local_controls: gtk::Box,
     explorer_db_dropdown: gtk::DropDown,
     explorer_db_names: Rc<RefCell<Vec<String>>>,
+    explorer_db_labels: RefCell<Vec<String>>,
     explorer_scope_pos: gtk::ToggleButton,
     explorer_scope_eco: gtk::ToggleButton,
     explorer_vars_check: gtk::CheckButton,
     explorer_summary: gtk::Label,
     explorer_cont_box: gtk::Box,
+    explorer_games_heading: gtk::Label,
     explorer_games_box: gtk::Box,
 
     // Engine tab
@@ -184,6 +224,9 @@ pub struct StudyView {
     time_chart_box: gtk::Box,
     time_chart: TimeChartWidget,
     key_moments_box: gtk::Box,
+    moments_lane_hdr: gtk::Box,
+    review_engine_switch: gtk::Switch,
+    key_moment_buttons: RefCell<Vec<KeyMomentCardRef>>,
     review_details_box: gtk::Box,
 
     // Change tracking to preserve live board interaction and tab scroll positions
@@ -230,9 +273,15 @@ impl StudyView {
             .vexpand(true)
             .build();
 
+        let context_bar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .visible(false)
+            .build();
         let back_btn = gtk::Button::builder()
             .label("← Back")
             .halign(gtk::Align::Start)
+            .can_focus(false)
             .visible(false)
             .css_classes(["flat", "chess-back-pill"])
             .build();
@@ -240,6 +289,59 @@ impl StudyView {
             let cb = Rc::clone(&on_action);
             back_btn.connect_clicked(move |_| cb(StudyAction::BackClicked));
         }
+        context_bar.append(&back_btn);
+        context_bar.append(&gtk::Box::builder().hexpand(true).build());
+
+        let study_badge_lbl = gtk::Label::builder()
+            .label("Study")
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .max_width_chars(28)
+            .build();
+        let study_badge_btn = gtk::Button::builder()
+            .child(&study_badge_lbl)
+            .can_focus(false)
+            .visible(false)
+            .tooltip_text("Click to rename study (auto-saved in Studies)")
+            .css_classes(["flat", "chess-chip"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            study_badge_btn.connect_clicked(move |_| cb(StudyAction::RenameActiveStudy));
+        }
+        context_bar.append(&study_badge_btn);
+
+        let linked_study_id: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
+        let open_linked_study_btn = gtk::Button::builder()
+            .label("Open study")
+            .can_focus(false)
+            .visible(false)
+            .tooltip_text("Open the unlocked study saved from this game")
+            .css_classes(["flat", "chess-chip"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            let slot = Rc::clone(&linked_study_id);
+            open_linked_study_btn.connect_clicked(move |_| {
+                if let Some(id) = slot.get() {
+                    cb(StudyAction::OpenLinkedStudy(id));
+                }
+            });
+        }
+        context_bar.append(&open_linked_study_btn);
+
+        let save_study_btn = gtk::Button::builder()
+            .label("Save as Study")
+            .can_focus(false)
+            .visible(false)
+            .tooltip_text("Save an unlocked copy in Studies so you can freely edit the mainline")
+            .css_classes(["flat", "chess-back-pill"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            save_study_btn.connect_clicked(move |_| cb(StudyAction::SaveCopyAsStudy));
+        }
+        context_bar.append(&save_study_btn);
+
         let wrap_clamp = |child: &gtk::Widget| -> adw::Clamp {
             adw::Clamp::builder()
                 .maximum_size(680)
@@ -249,8 +351,8 @@ impl StudyView {
                 .child(child)
                 .build()
         };
-        let back_clamp = wrap_clamp(back_btn.upcast_ref());
-        back_btn
+        let back_clamp = wrap_clamp(context_bar.upcast_ref());
+        context_bar
             .bind_property("visible", &back_clamp, "visible")
             .sync_create()
             .build();
@@ -479,6 +581,23 @@ impl StudyView {
             });
         }
         nav_bar.append(&eval_toggle);
+
+        let best_move_toggle = gtk::ToggleButton::builder()
+            .label("Engine")
+            .tooltip_text("Toggle engine, best-move arrow, and Review continuations (E)")
+            .can_focus(false)
+            .active(initial.engine_enabled)
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            let guard = Rc::clone(&syncing_ui);
+            best_move_toggle.connect_toggled(move |b| {
+                if !guard.get() {
+                    cb(StudyAction::EngineToggle(b.is_active()));
+                }
+            });
+        }
+        nav_bar.append(&best_move_toggle);
 
         // Overflow menu (secondary actions tucked cleanly away)
         let more_popover = build_board_more_popover(Rc::clone(&on_action));
@@ -900,6 +1019,8 @@ impl StudyView {
         let personal_record_label = gtk::Label::builder()
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(32)
             .visible(false)
             .css_classes(["caption", "dim-label", "tabular-nums"])
             .build();
@@ -914,6 +1035,55 @@ impl StudyView {
             .margin_end(8)
             .margin_bottom(8)
             .build();
+
+        let source_strip = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .homogeneous(true)
+            .css_classes(["linked", "chess-tab-strip"])
+            .build();
+        let explorer_source_local = gtk::ToggleButton::builder()
+            .label("My games")
+            .can_focus(false)
+            .active(initial.explorer_source == ExplorerSource::Local)
+            .tooltip_text("Explore continuations from your local databases")
+            .build();
+        let explorer_source_masters = gtk::ToggleButton::builder()
+            .label("Masters")
+            .can_focus(false)
+            .active(initial.explorer_source == ExplorerSource::LichessMasters)
+            .tooltip_text("Live Lichess Masters Opening Explorer (~2.5M FIDE 2200+ OTB games)")
+            .build();
+        explorer_source_masters.set_group(Some(&explorer_source_local));
+        {
+            let cb = Rc::clone(&on_action);
+            let guard = Rc::clone(&syncing_ui);
+            explorer_source_local.connect_toggled(move |b| {
+                if !guard.get() && b.is_active() {
+                    cb(StudyAction::ExplorerSetSource(ExplorerSource::Local));
+                }
+            });
+        }
+        {
+            let cb = Rc::clone(&on_action);
+            let guard = Rc::clone(&syncing_ui);
+            explorer_source_masters.connect_toggled(move |b| {
+                if !guard.get() && b.is_active() {
+                    cb(StudyAction::ExplorerSetSource(
+                        ExplorerSource::LichessMasters,
+                    ));
+                }
+            });
+        }
+        source_strip.append(&explorer_source_local);
+        source_strip.append(&explorer_source_masters);
+        explorer_page.append(&source_strip);
+
+        let explorer_local_controls = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .visible(initial.explorer_source == ExplorerSource::Local)
+            .build();
+
         let explorer_db_names: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         let explorer_db_dropdown = gtk::DropDown::from_strings(&["No database"]);
         explorer_db_dropdown.set_hexpand(true);
@@ -927,11 +1097,12 @@ impl StudyView {
                 }
                 let selected_name = names.borrow().get(dd.selected() as usize).cloned();
                 if let Some(name) = selected_name {
-                    cb(StudyAction::ExplorerSelectDb(name));
+                    let cb = Rc::clone(&cb);
+                    gtk::glib::idle_add_local_once(move || cb(StudyAction::ExplorerSelectDb(name)));
                 }
             });
         }
-        explorer_page.append(&explorer_db_dropdown);
+        explorer_local_controls.append(&explorer_db_dropdown);
 
         let scope_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let scope_group = gtk::Box::builder()
@@ -981,12 +1152,15 @@ impl StudyView {
             });
         }
         scope_row.append(&explorer_vars_check);
-        explorer_page.append(&scope_row);
+        explorer_local_controls.append(&scope_row);
+        explorer_page.append(&explorer_local_controls);
 
         let explorer_summary = gtk::Label::builder()
             .label("Select or import a database to explore continuations.")
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(32)
             .css_classes(["caption", "dim-label", "tabular-nums"])
             .build();
         explorer_page.append(&explorer_summary);
@@ -1030,7 +1204,7 @@ impl StudyView {
             .build();
         let engine_top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let engine_lbl = gtk::Label::builder()
-            .label("Live engine")
+            .label("Engine")
             .css_classes(["heading"])
             .xalign(0.0)
             .build();
@@ -1091,6 +1265,8 @@ impl StudyView {
             .label("Engine off · press E to analyze, Space to play best move")
             .xalign(0.0)
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(32)
             .css_classes(["caption", "dim-label", "tabular-nums"])
             .build();
         engine_page.append(&engine_status_label);
@@ -1219,6 +1395,8 @@ impl StudyView {
         let review_hint_label = gtk::Label::builder()
             .label("Open a game from Explorer and run a local Stockfish review to see the evaluation graph and Key Moments.")
             .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(32)
             .justify(gtk::Justification::Center)
             .css_classes(["dim-label"])
             .build();
@@ -1263,12 +1441,82 @@ impl StudyView {
         }
         review_content_box.append(eval_chart.widget());
 
+        let moments_header_group = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .build();
+        let moments_title_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .build();
         let moments_head = gtk::Label::builder()
             .label("Key moments")
             .xalign(0.0)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
             .css_classes(["heading"])
             .build();
-        review_content_box.append(&moments_head);
+        let review_engine_lbl = gtk::Label::builder()
+            .label("Engine")
+            .xalign(0.0)
+            .valign(gtk::Align::Center)
+            .css_classes(["heading"])
+            .build();
+        let review_engine_switch = gtk::Switch::builder()
+            .valign(gtk::Align::Center)
+            .active(initial.engine_enabled)
+            .tooltip_text("Toggle live evaluation and Key Moment continuations (E)")
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            let guard = Rc::clone(&syncing_ui);
+            review_engine_switch.connect_active_notify(move |sw| {
+                if !guard.get() {
+                    cb(StudyAction::EngineToggle(sw.is_active()));
+                }
+            });
+        }
+        moments_title_row.append(&moments_head);
+        moments_title_row.append(&review_engine_lbl);
+        moments_title_row.append(&review_engine_switch);
+        moments_header_group.append(&moments_title_row);
+
+        let moments_lane_hdr = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .margin_start(2)
+            .margin_end(2)
+            .visible(false)
+            .build();
+        moments_lane_hdr.append(
+            &gtk::Box::builder()
+                .valign(gtk::Align::Center)
+                .css_classes(["chess-side-dot", "white", "chess-lane-dot"])
+                .build(),
+        );
+        moments_lane_hdr.append(
+            &gtk::Label::builder()
+                .label("WHITE")
+                .xalign(0.0)
+                .hexpand(true)
+                .css_classes(["chess-section-label"])
+                .build(),
+        );
+        moments_lane_hdr.append(
+            &gtk::Label::builder()
+                .label("BLACK")
+                .xalign(1.0)
+                .css_classes(["chess-section-label"])
+                .build(),
+        );
+        moments_lane_hdr.append(
+            &gtk::Box::builder()
+                .valign(gtk::Align::Center)
+                .css_classes(["chess-side-dot", "black", "chess-lane-dot"])
+                .build(),
+        );
+        moments_header_group.append(&moments_lane_hdr);
+        review_content_box.append(&moments_header_group);
 
         let review_scroll_inner = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -1339,7 +1587,13 @@ impl StudyView {
             root,
             board_col,
             tool_col,
+            context_bar,
             back_btn,
+            study_badge_btn,
+            study_badge_lbl,
+            open_linked_study_btn,
+            linked_study_id,
+            save_study_btn,
             top_dot,
             top_player,
             top_cap_area,
@@ -1362,6 +1616,7 @@ impl StudyView {
             nav_next,
             nav_last,
             eval_toggle,
+            best_move_toggle,
             tab_stack,
             tab_buttons: [
                 (StudyTab::Moves, b_moves),
@@ -1386,13 +1641,18 @@ impl StudyView {
             marks_status_label,
             clear_marks_btn,
             personal_record_label,
+            explorer_source_local,
+            explorer_source_masters,
+            explorer_local_controls,
             explorer_db_dropdown,
             explorer_db_names,
+            explorer_db_labels: RefCell::new(vec!["No database".into()]),
             explorer_scope_pos,
             explorer_scope_eco,
             explorer_vars_check,
             explorer_summary,
             explorer_cont_box,
+            explorer_games_heading,
             explorer_games_box,
             engine_switch,
             engine_status_label,
@@ -1413,6 +1673,9 @@ impl StudyView {
             time_chart_box,
             time_chart,
             key_moments_box,
+            moments_lane_hdr,
+            review_engine_switch,
+            key_moment_buttons: RefCell::new(Vec::new()),
             review_details_box,
             last_position: RefCell::new(initial_pos),
             dirty_explorer: Cell::new(true),
@@ -1441,6 +1704,59 @@ impl StudyView {
 
     pub fn update_inline_comment(&self, node_id: usize, comment: &str) {
         self.moves_widget.update_inline_comment(node_id, comment);
+    }
+
+    pub fn sync_context_bar(&self, st: &StudyState) {
+        if let Some(ref link) = st.back_link {
+            self.back_btn.set_label(&format!("← {}", link.label));
+            self.back_btn.set_visible(true);
+        } else {
+            self.back_btn.set_visible(false);
+        }
+
+        if let Some(ref src) = st.study_source {
+            let label = if src.is_draft {
+                if src.title.starts_with("Draft") {
+                    src.title.clone()
+                } else {
+                    format!("Draft · {}", src.title)
+                }
+            } else {
+                format!("Study · {}", src.title)
+            };
+            self.study_badge_lbl.set_label(&label);
+            self.study_badge_btn.set_tooltip_text(Some(if src.is_draft {
+                "Auto-saved draft in Studies — click to rename into a saved study"
+            } else {
+                "Auto-saved in Studies — click to rename"
+            }));
+            self.study_badge_btn.set_visible(true);
+        } else {
+            self.study_badge_btn.set_visible(false);
+        }
+
+        if st.game_id.is_some() {
+            if let Some((sid, ref title)) = st.linked_study {
+                self.linked_study_id.set(Some(sid));
+                self.open_linked_study_btn
+                    .set_tooltip_text(Some(&format!("Open unlocked study \"{title}\"")));
+                self.open_linked_study_btn.set_visible(true);
+                self.save_study_btn.set_label("Save copy");
+            } else {
+                self.linked_study_id.set(None);
+                self.open_linked_study_btn.set_visible(false);
+                self.save_study_btn.set_label("Save as Study");
+            }
+            self.save_study_btn.set_visible(true);
+        } else {
+            self.linked_study_id.set(None);
+            self.open_linked_study_btn.set_visible(false);
+            self.save_study_btn.set_visible(false);
+        }
+
+        let show_bar =
+            st.back_link.is_some() || st.game_id.is_some() || st.study_source.is_some();
+        self.context_bar.set_visible(show_bar);
     }
 
     pub fn disable_transitions_for_capture(&self) {
@@ -1497,10 +1813,15 @@ impl StudyView {
                 .unwrap_or(0) as u32;
             (labels, idx)
         };
-        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-        let model = gtk::StringList::new(&refs);
-        self.explorer_db_dropdown.set_model(Some(&model));
-        self.explorer_db_dropdown.set_selected(idx);
+        if *self.explorer_db_labels.borrow() != labels {
+            let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let model = gtk::StringList::new(&refs);
+            self.explorer_db_dropdown.set_model(Some(&model));
+            *self.explorer_db_labels.borrow_mut() = labels;
+        }
+        if self.explorer_db_dropdown.selected() != idx {
+            self.explorer_db_dropdown.set_selected(idx);
+        }
         self.explorer_db_dropdown.set_sensitive(!dbs.is_empty());
         self.syncing_ui.set(false);
     }
@@ -1525,13 +1846,8 @@ impl StudyView {
             self.dirty_review.set(true);
         }
 
-        // Back pill
-        if let Some(ref link) = st.back_link {
-            self.back_btn.set_label(&format!("← {}", link.label));
-            self.back_btn.set_visible(true);
-        } else {
-            self.back_btn.set_visible(false);
-        }
+        // Context bar (Back pill + active Study/Draft pill or Save as Study / Open study pills)
+        self.sync_context_bar(st);
 
         // Player banners + true-color piece dots + crisp status/result pill
         let (top, bottom) = st.player_banners();
@@ -1717,8 +2033,11 @@ impl StudyView {
         self.nav_next.set_sensitive(can_forward);
         self.nav_last.set_sensitive(can_forward);
 
-        // Eval bar toggle state (bar renders directly hugged beside the chessboard)
+        // Eval bar & synced live-engine toggles
         self.eval_toggle.set_active(st.show_eval_bar);
+        self.best_move_toggle.set_active(st.engine_enabled);
+        self.engine_switch.set_active(st.engine_enabled);
+        self.review_engine_switch.set_active(st.engine_enabled);
         let displayed_eval = st.displayed_eval();
 
         // Board widget — preserve live drag, selection, arrows, focus cursor & promotion popover
@@ -1786,6 +2105,8 @@ impl StudyView {
         self.inline_comments_btn.set_active(st.show_inline_comments);
         self.moves_widget
             .set_show_inline_comments(st.show_inline_comments);
+        self.moves_widget
+            .set_mainline_locked(st.is_mainline_locked());
         self.opening_help.set_visible(true);
 
         let move_lbl = st.current_move_label();
@@ -1908,11 +2229,13 @@ impl StudyView {
                 self.sync_play_controls(st);
             }
             StudyTab::Review => {
+                self.review_engine_switch.set_active(st.engine_enabled);
                 if self.dirty_review.replace(false) {
                     self.render_review(st, palette, review_running);
                 } else if position_changed && let Some(ref summary) = st.review_summary {
                     self.eval_chart
                         .update(summary.points.clone(), st.current_node, palette);
+                    self.sync_active_key_moment(st, palette);
                 }
             }
         }
@@ -1965,10 +2288,199 @@ impl StudyView {
         clear_box(&self.explorer_cont_box);
         clear_box(&self.explorer_games_box);
 
+        let is_masters = st.explorer_source == ExplorerSource::LichessMasters;
+        self.explorer_source_local.set_active(!is_masters);
+        self.explorer_source_masters.set_active(is_masters);
+        self.explorer_local_controls.set_visible(!is_masters);
+        self.explorer_games_heading.set_label(if is_masters {
+            "TOP MASTER GAMES"
+        } else {
+            "MATCHING GAMES"
+        });
+
         if let Some(ref err) = st.explorer_error {
             self.explorer_summary.set_label(err);
             return;
         }
+
+        if is_masters {
+            let Some(ref res) = st.master_explorer_result else {
+                self.explorer_summary.set_label("Querying Lichess Masters…");
+                return;
+            };
+            let total = res.total();
+            let opening_part = match (res.opening_eco.as_deref(), res.opening_name.as_deref()) {
+                (Some(eco), Some(name)) => format!(" · {eco} {name}"),
+                (None, Some(name)) => format!(" · {name}"),
+                (Some(eco), None) => format!(" · {eco}"),
+                (None, None) => String::new(),
+            };
+            self.explorer_summary.set_label(&format!(
+                "{} master games{opening_part}",
+                format_thousands(total)
+            ));
+
+            if res.moves.is_empty() {
+                self.explorer_cont_box.append(
+                    &gtk::Label::builder()
+                        .label("No master games reached this position.")
+                        .xalign(0.0)
+                        .css_classes(["dim-label", "caption"])
+                        .build(),
+                );
+            } else {
+                let hdr = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .spacing(6)
+                    .margin_start(8)
+                    .margin_end(8)
+                    .margin_bottom(2)
+                    .build();
+                hdr.append(
+                    &gtk::Label::builder()
+                        .label("MOVE")
+                        .width_chars(6)
+                        .xalign(0.0)
+                        .css_classes(["chess-section-label"])
+                        .build(),
+                );
+                hdr.append(
+                    &gtk::Label::builder()
+                        .label("GAMES")
+                        .width_chars(5)
+                        .xalign(1.0)
+                        .css_classes(["chess-section-label"])
+                        .build(),
+                );
+                hdr.append(
+                    &gtk::Label::builder()
+                        .label("AVG")
+                        .width_chars(4)
+                        .xalign(1.0)
+                        .css_classes(["chess-section-label"])
+                        .build(),
+                );
+                hdr.append(
+                    &gtk::Label::builder()
+                        .label("W / D / B")
+                        .hexpand(true)
+                        .xalign(0.5)
+                        .css_classes(["chess-section-label"])
+                        .build(),
+                );
+                self.explorer_cont_box.append(&hdr);
+
+                for mv in res.moves.iter().take(12) {
+                    let row_box = gtk::Box::builder()
+                        .orientation(gtk::Orientation::Horizontal)
+                        .spacing(6)
+                        .build();
+                    row_box.append(
+                        &gtk::Label::builder()
+                            .label(&mv.san)
+                            .width_chars(6)
+                            .xalign(0.0)
+                            .css_classes(["heading", "tabular-nums"])
+                            .build(),
+                    );
+                    row_box.append(
+                        &gtk::Label::builder()
+                            .label(format_compact_count(mv.total()))
+                            .width_chars(5)
+                            .xalign(1.0)
+                            .css_classes(["chess-wdl-label"])
+                            .build(),
+                    );
+                    let avg_str = mv
+                        .average_rating
+                        .map(|r| r.to_string())
+                        .unwrap_or_else(|| "—".into());
+                    row_box.append(
+                        &gtk::Label::builder()
+                            .label(&avg_str)
+                            .width_chars(4)
+                            .xalign(1.0)
+                            .css_classes(["caption", "dim-label", "tabular-nums"])
+                            .build(),
+                    );
+                    row_box.append(&make_wdl_bar(
+                        mv.white,
+                        mv.draws,
+                        mv.black,
+                        palette.clone(),
+                    ));
+
+                    let btn = gtk::Button::builder()
+                        .can_focus(false)
+                        .css_classes(["flat", "chess-row-btn"])
+                        .child(&row_box)
+                        .build();
+                    let uci = mv.uci.clone();
+                    let cb = Rc::clone(&self.on_action);
+                    btn.connect_clicked(move |_| cb(StudyAction::PlayUci(uci.clone())));
+                    self.explorer_cont_box.append(&btn);
+                }
+            }
+
+            if res.top_games.is_empty() {
+                self.explorer_games_box.append(
+                    &gtk::Label::builder()
+                        .label("No top master games listed for this position.")
+                        .xalign(0.0)
+                        .css_classes(["dim-label", "caption"])
+                        .build(),
+                );
+            } else {
+                for g in res.top_games.iter().take(12) {
+                    let line = gtk::Box::builder()
+                        .orientation(gtk::Orientation::Horizontal)
+                        .spacing(6)
+                        .build();
+                    let title = gtk::Label::builder()
+                        .label(format!("{} – {}", g.white_name, g.black_name))
+                        .xalign(0.0)
+                        .hexpand(true)
+                        .ellipsize(gtk::pango::EllipsizeMode::End)
+                        .build();
+                    let year_txt = g.year.map(|y| y.to_string()).unwrap_or_default();
+                    let meta_str = if year_txt.is_empty() {
+                        g.result_label().to_string()
+                    } else {
+                        format!("{} · {year_txt}", g.result_label())
+                    };
+                    let meta = gtk::Label::builder()
+                        .label(&meta_str)
+                        .css_classes(["caption", "dim-label", "tabular-nums"])
+                        .build();
+                    line.append(&title);
+                    line.append(&meta);
+
+                    let w_elo = g
+                        .white_rating
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
+                    let b_elo = g
+                        .black_rating
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default();
+                    let btn = gtk::Button::builder()
+                        .can_focus(false)
+                        .tooltip_text(format!(
+                            "{}{w_elo} – {}{b_elo} · Load game & save to Lichess Masters",
+                            g.white_name, g.black_name
+                        ))
+                        .css_classes(["flat", "chess-row-btn"])
+                        .child(&line)
+                        .build();
+                    let id = g.id.clone();
+                    let cb = Rc::clone(&self.on_action);
+                    btn.connect_clicked(move |_| cb(StudyAction::ExplorerOpenMasterGame(id.clone())));
+                    self.explorer_games_box.append(&btn);
+                }
+            }
+            return;
+        }
+
         let Some(ref res) = st.explorer_result else {
             if st.explorer_db.is_none() {
                 self.explorer_summary
@@ -2196,13 +2708,29 @@ impl StudyView {
                 .spacing(8)
                 .css_classes(["chess-key-moment"])
                 .build();
+            let eval_side_cls = if let Some(m) = score.mate_white {
+                match m.cmp(&0) {
+                    std::cmp::Ordering::Greater => Some("white"),
+                    std::cmp::Ordering::Less => Some("black"),
+                    std::cmp::Ordering::Equal => None,
+                }
+            } else {
+                match score.cp_white {
+                    Some(cp) if cp >= 5 => Some("white"),
+                    Some(cp) if cp <= -5 => Some("black"),
+                    _ => None,
+                }
+            };
             let badge = gtk::Label::builder()
                 .label(score.format_label())
                 .width_chars(6)
                 .margin_top(4)
                 .valign(gtk::Align::Start)
-                .css_classes(["chess-pill", "tabular-nums"])
+                .css_classes(["chess-pill", "chess-eval-pill", "tabular-nums"])
                 .build();
+            if let Some(side_cls) = eval_side_cls {
+                badge.add_css_class(side_cls);
+            }
             let pv_btn = gtk::Button::builder()
                 .hexpand(true)
                 .can_focus(false)
@@ -2278,6 +2806,9 @@ impl StudyView {
             .update(summary.points.clone(), st.current_node, palette);
 
         clear_box(&self.key_moments_box);
+        self.key_moment_buttons.borrow_mut().clear();
+        self.moments_lane_hdr
+            .set_visible(!summary.key_moments.is_empty());
         if summary.key_moments.is_empty() {
             self.key_moments_box.append(
                 &gtk::Label::builder()
@@ -2289,48 +2820,279 @@ impl StudyView {
             );
         } else {
             for moment in &summary.key_moments {
-                let card = gtk::Box::builder()
-                    .orientation(gtk::Orientation::Horizontal)
-                    .spacing(8)
+                let is_black = moment.side.eq_ignore_ascii_case("black");
+                let side_cls = if is_black { "black" } else { "white" };
+                let side_label = if is_black { "Black" } else { "White" };
+                let moment_grade_cls = match moment.grade {
+                    MoveGrade::Brilliant => "moment-brilliant",
+                    MoveGrade::Great => "moment-great",
+                    MoveGrade::Mistake => "moment-mistake",
+                    MoveGrade::Blunder => "moment-blunder",
+                    _ => "moment-mistake",
+                };
+                let text_xalign = if is_black { 1.0 } else { 0.0 };
+                let text_justify = if is_black {
+                    gtk::Justification::Right
+                } else {
+                    gtk::Justification::Left
+                };
+
+                let pill_col = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Vertical)
+                    .spacing(3)
+                    .valign(gtk::Align::Center)
+                    .width_request(76)
+                    .build();
+                let side_pill = gtk::Label::builder()
+                    .label(side_label)
+                    .halign(gtk::Align::Fill)
+                    .xalign(0.5)
+                    .css_classes(["chess-side-pill", side_cls])
                     .build();
                 let grade_pill = gtk::Label::builder()
                     .label(moment.grade.label())
-                    .valign(gtk::Align::Center)
-                    .css_classes([moment.grade.css_class(), "caption"])
+                    .halign(gtk::Align::Fill)
+                    .xalign(0.5)
+                    .css_classes([moment.grade.css_class(), "chess-moment-grade"])
                     .build();
+                pill_col.append(&side_pill);
+                pill_col.append(&grade_pill);
+
+                let target = moment.node;
+                let pre_node = moment.pre_node;
+                let show_continuations = st.engine_enabled;
+                let has_refutation = show_continuations
+                    && !moment.refutation_pv_tokens.is_empty()
+                    && !moment.refutation_pv.is_empty();
+                let has_best = show_continuations
+                    && !moment.best_pv_tokens.is_empty()
+                    && !moment.best_pv.is_empty();
+
+                // Clicking the card header/pills always jumps (or reverts) directly to
+                // the key moment move itself; clicking `Allows:` / `Best:` / `Line:` steps
+                // through that continuation on the board.
+                let card_tip = if !show_continuations {
+                    format!(
+                        "Jump to {} · enable Engine (E) to show continuations",
+                        moment.move_label
+                    )
+                } else {
+                    format!("Jump to {}", moment.move_label)
+                };
+                let pill_btn = gtk::Button::builder()
+                    .can_focus(false)
+                    .valign(gtk::Align::Fill)
+                    .css_classes(["flat", "chess-moment-hit"])
+                    .tooltip_text(&card_tip)
+                    .child(&pill_col)
+                    .build();
+                pill_btn.set_cursor_from_name(Some("pointer"));
+                {
+                    let cb = Rc::clone(&self.on_action);
+                    pill_btn.connect_clicked(move |_| cb(StudyAction::SelectNode(target)));
+                }
+
+                let move_btn_child: gtk::Widget = if show_continuations {
+                    let move_row = gtk::Box::builder()
+                        .orientation(gtk::Orientation::Horizontal)
+                        .spacing(6)
+                        .halign(if is_black {
+                            gtk::Align::End
+                        } else {
+                            gtk::Align::Start
+                        })
+                        .build();
+                    let move_lbl = gtk::Label::builder()
+                        .label(&moment.move_label)
+                        .css_classes(["tabular-nums", "chess-moment-move"])
+                        .build();
+                    let loss_lbl = gtk::Label::builder()
+                        .label(&moment.loss_label)
+                        .valign(gtk::Align::Baseline)
+                        .css_classes(["caption", "dim-label", "tabular-nums"])
+                        .build();
+                    if is_black {
+                        move_row.append(&loss_lbl);
+                        move_row.append(&move_lbl);
+                    } else {
+                        move_row.append(&move_lbl);
+                        move_row.append(&loss_lbl);
+                    }
+                    move_row.upcast()
+                } else {
+                    let summary_col = gtk::Box::builder()
+                        .orientation(gtk::Orientation::Vertical)
+                        .spacing(2)
+                        .hexpand(true)
+                        .build();
+                    summary_col.append(
+                        &gtk::Label::builder()
+                            .label(&moment.move_label)
+                            .xalign(text_xalign)
+                            .justify(text_justify)
+                            .css_classes(["tabular-nums", "chess-moment-move"])
+                            .build(),
+                    );
+                    summary_col.append(
+                        &gtk::Label::builder()
+                            .label(&moment.loss_label)
+                            .xalign(text_xalign)
+                            .justify(text_justify)
+                            .css_classes(["caption", "dim-label", "tabular-nums"])
+                            .build(),
+                    );
+                    summary_col.upcast()
+                };
+                let move_btn = gtk::Button::builder()
+                    .can_focus(false)
+                    .hexpand(true)
+                    .halign(gtk::Align::Fill)
+                    .css_classes(["flat", "chess-moment-header-btn"])
+                    .tooltip_text(&card_tip)
+                    .child(&move_btn_child)
+                    .build();
+                move_btn.set_cursor_from_name(Some("pointer"));
+                {
+                    let cb = Rc::clone(&self.on_action);
+                    move_btn.connect_clicked(move |_| cb(StudyAction::SelectNode(target)));
+                }
+
                 let text_col = gtk::Box::builder()
                     .orientation(gtk::Orientation::Vertical)
                     .spacing(1)
                     .hexpand(true)
+                    .valign(gtk::Align::Center)
                     .build();
-                text_col.append(
-                    &gtk::Label::builder()
-                        .label(&moment.move_label)
-                        .xalign(0.0)
-                        .css_classes(["heading", "tabular-nums"])
-                        .build(),
-                );
-                text_col.append(
-                    &gtk::Label::builder()
-                        .label(&moment.detail)
-                        .xalign(0.0)
-                        .wrap(true)
-                        .css_classes(["caption", "dim-label"])
-                        .build(),
-                );
-                card.append(&grade_pill);
-                card.append(&text_col);
+                text_col.append(&move_btn);
 
-                let btn = gtk::Button::builder()
-                    .css_classes(["flat", "chess-key-moment"])
-                    .tooltip_text("Jump to pre-move position")
-                    .child(&card)
+                let make_pv_row = |prefix: &'static str,
+                                   line_san: &str,
+                                   tokens: &[String],
+                                   pv_root: usize,
+                                   pv_uci: &[String],
+                                   extra_cls: Option<&str>,
+                                   tip: &str| {
+                    let max_plies = tokens.len().max(1);
+                    let escaped = gtk::glib::markup_escape_text(line_san);
+                    let lbl = gtk::Label::builder()
+                        .use_markup(true)
+                        .label(format!("<b>{prefix}:</b> {escaped}"))
+                        .xalign(text_xalign)
+                        .justify(text_justify)
+                        .wrap(true)
+                        .wrap_mode(gtk::pango::WrapMode::WordChar)
+                        .css_classes(["tabular-nums"])
+                        .build();
+                    let btn = gtk::Button::builder()
+                        .can_focus(false)
+                        .hexpand(true)
+                        .halign(gtk::Align::Fill)
+                        .css_classes(["flat", "chess-moment-pv"])
+                        .tooltip_text(tip)
+                        .child(&lbl)
+                        .build();
+                    if let Some(cls) = extra_cls {
+                        btn.add_css_class(cls);
+                    }
+                    btn.set_cursor_from_name(Some("pointer"));
+                    let pv_click = pv_uci.to_vec();
+                    let cb = Rc::clone(&self.on_action);
+                    btn.connect_clicked(move |_| {
+                        cb(StudyAction::ReviewStepMoment {
+                            node: target,
+                            pv_root,
+                            pv: pv_click.clone(),
+                            max_plies,
+                            start_in_pv: true,
+                        });
+                    });
+                    let line_ref = KeyMomentPvLineRef {
+                        pv_root,
+                        pv: pv_uci.to_vec(),
+                        max_plies,
+                        prefix,
+                        tokens: tokens.to_vec(),
+                        label: lbl,
+                    };
+                    (btn, line_ref)
+                };
+
+                let mut refutation_ref = None;
+                let mut best_ref = None;
+                if has_refutation {
+                    let (btn, line_ref) = make_pv_row(
+                        "Allows",
+                        &moment.refutation_line_san,
+                        &moment.refutation_pv_tokens,
+                        target,
+                        &moment.refutation_pv,
+                        Some("refutation"),
+                        "Click to step through how this blunder is punished",
+                    );
+                    text_col.append(&btn);
+                    refutation_ref = Some(line_ref);
+                }
+                if has_best {
+                    let prefix = match moment.grade {
+                        MoveGrade::Brilliant | MoveGrade::Great => "Line",
+                        _ => "Best",
+                    };
+                    let tip = if matches!(moment.grade, MoveGrade::Brilliant | MoveGrade::Great) {
+                        "Click to step through continuation on board"
+                    } else {
+                        "Click to step through best continuation instead"
+                    };
+                    let (btn, line_ref) = make_pv_row(
+                        prefix,
+                        &moment.best_line_san,
+                        &moment.best_pv_tokens,
+                        pre_node,
+                        &moment.best_pv,
+                        None,
+                        tip,
+                    );
+                    text_col.append(&btn);
+                    best_ref = Some(line_ref);
+                }
+                if show_continuations && !has_refutation && !has_best {
+                    text_col.append(
+                        &gtk::Label::builder()
+                            .label(&moment.detail)
+                            .xalign(text_xalign)
+                            .justify(text_justify)
+                            .wrap(true)
+                            .wrap_mode(gtk::pango::WrapMode::WordChar)
+                            .margin_start(5)
+                            .margin_end(5)
+                            .css_classes(["caption", "dim-label", "chess-moment-detail"])
+                            .build(),
+                    );
+                }
+
+                let card = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .spacing(6)
+                    .css_classes(["chess-review-moment", side_cls, moment_grade_cls])
                     .build();
-                let target = moment.pre_node;
-                let cb = Rc::clone(&self.on_action);
-                btn.connect_clicked(move |_| cb(StudyAction::SelectNode(target)));
-                self.key_moments_box.append(&btn);
+                if is_black {
+                    card.append(&text_col);
+                    card.append(&pill_btn);
+                } else {
+                    card.append(&pill_btn);
+                    card.append(&text_col);
+                }
+
+                self.key_moment_buttons
+                    .borrow_mut()
+                    .push(KeyMomentCardRef {
+                        node: moment.node,
+                        card: card.clone(),
+                        refutation: refutation_ref,
+                        best: best_ref,
+                    });
+                self.key_moments_box.append(&card);
             }
+            self.sync_active_key_moment(st, palette);
         }
 
         clear_box(&self.review_details_box);
@@ -2390,6 +3152,75 @@ impl StudyView {
             }
         }
     }
+
+    fn sync_active_key_moment(&self, st: &StudyState, palette: &OmarchyPalette) {
+        let tokens = palette.semantic();
+        let target = if palette.is_light {
+            chess_theme::Rgb::new(0x10, 0x11, 0x16)
+        } else {
+            chess_theme::Rgb::new(0xf7, 0xf8, 0xfb)
+        };
+        let accent_hex = tokens
+            .accent
+            .ensure_contrast(tokens.surface_card, target, 4.5)
+            .to_hex();
+
+        let render_pv_markup = |line: &KeyMomentPvLineRef, active_idx: Option<usize>| {
+            let mut markup = format!("<b>{}:</b>", line.prefix);
+            for (i, tok) in line.tokens.iter().enumerate() {
+                let esc = gtk::glib::markup_escape_text(tok);
+                markup.push(' ');
+                if active_idx == Some(i) {
+                    markup.push_str(&format!(
+                        "<span foreground=\"{accent_hex}\" weight=\"bold\" underline=\"single\">{esc}</span>"
+                    ));
+                } else {
+                    markup.push_str(&esc);
+                }
+            }
+            line.label.set_markup(&markup);
+        };
+
+        let cards = self.key_moment_buttons.borrow();
+        let exact_match = cards.iter().any(|e| e.node == st.current_node);
+
+        for entry in cards.iter() {
+            let ref_idx = if exact_match {
+                None
+            } else {
+                entry.refutation.as_ref().and_then(|line| {
+                    st.existing_pv_nodes(line.pv_root, &line.pv, line.max_plies)
+                        .iter()
+                        .position(|&id| id == st.current_node)
+                })
+            };
+            let best_idx = entry.best.as_ref().and_then(|line| {
+                let idx = st
+                    .existing_pv_nodes(line.pv_root, &line.pv, line.max_plies)
+                    .iter()
+                    .position(|&id| id == st.current_node);
+                if exact_match && entry.node != st.current_node {
+                    None
+                } else {
+                    idx
+                }
+            });
+
+            let is_active =
+                st.current_node == entry.node || ref_idx.is_some() || best_idx.is_some();
+            if is_active {
+                entry.card.add_css_class("active");
+            } else {
+                entry.card.remove_css_class("active");
+            }
+            if let Some(ref line) = entry.refutation {
+                render_pv_markup(line, ref_idx);
+            }
+            if let Some(ref line) = entry.best {
+                render_pv_markup(line, best_idx);
+            }
+        }
+    }
 }
 
 fn detail_row(name: &str, white: &str, black: &str) -> gtk::Box {
@@ -2437,6 +3268,7 @@ fn build_board_more_popover(on_action: Rc<dyn Fn(StudyAction)>) -> gtk::Popover 
         ("Copy FEN", StudyAction::CopyFen),
         ("Import PGN file…", StudyAction::ImportPgn),
         ("Export PGN…", StudyAction::ExportPgn),
+        ("Save copy as Study", StudyAction::SaveCopyAsStudy),
         (
             "Save line to repertoire…",
             StudyAction::SaveLineToRepertoire,
@@ -2658,4 +3490,28 @@ fn clear_box(container: &gtk::Box) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
+}
+
+fn format_compact_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 10_000 {
+        format!("{}k", n / 1_000)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
 }

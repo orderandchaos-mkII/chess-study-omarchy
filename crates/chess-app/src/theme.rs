@@ -99,23 +99,56 @@ fn apply_to_gtk(provider: &gtk::CssProvider, palette: &OmarchyPalette) {
     } else {
         palette.gtk_css()
     };
-    let (accent_ref, muted_ref, s2_ref, s3_ref, border_ref, accent_soft_ref) = if modern {
+    let sem = palette.semantic();
+    let win_bg = sem.grades.best.to_rgba(0.18);
+    let win_border = sem.grades.best.to_rgba(0.45);
+    let loss_bg = sem.grades.blunder.to_rgba(0.18);
+    let loss_border = sem.grades.blunder.to_rgba(0.48);
+    let (
+        fg_ref,
+        accent_ref,
+        muted_ref,
+        s2_ref,
+        s3_ref,
+        border_ref,
+        border_strong_ref,
+        accent_soft_ref,
+        g_brilliant_ref,
+        g_great_ref,
+        g_best_ref,
+        g_mistake_ref,
+        g_blunder_ref,
+    ) = if modern {
         (
+            "var(--chess-fg)",
             "var(--chess-accent-text)",
             "var(--chess-muted)",
             "var(--chess-surface-2)",
             "var(--chess-surface-3)",
             "var(--chess-border)",
+            "var(--chess-border-strong)",
             "var(--chess-accent-soft)",
+            "var(--chess-grade-brilliant)",
+            "var(--chess-grade-great)",
+            "var(--chess-grade-best)",
+            "var(--chess-grade-mistake)",
+            "var(--chess-grade-blunder)",
         )
     } else {
         (
+            "@chess_fg",
             "@chess_accent_text",
             "@chess_muted",
             "@chess_surface_2",
             "@chess_surface_3",
             "alpha(@chess_fg, 0.14)",
+            "alpha(@chess_fg, 0.24)",
             "alpha(@chess_accent, 0.16)",
+            "@chess_grade_brilliant",
+            "@chess_grade_great",
+            "@chess_grade_best",
+            "@chess_grade_mistake",
+            "@chess_grade_blunder",
         )
     };
     css.push_str(&format!(
@@ -165,6 +198,157 @@ fn apply_to_gtk(provider: &gtk::CssProvider, palette: &OmarchyPalette) {
 }}
 .chess-key-moment:hover {{
   background-color: {s3_ref};
+}}
+.chess-review-moment {{
+  background-color: {s2_ref};
+  border: 1px solid {border_ref};
+  border-radius: 9px;
+  padding: 6px 10px;
+  min-height: 0;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}}
+.chess-review-moment.white {{
+  border-left-width: 3px;
+  border-radius: 4px 10px 10px 4px;
+}}
+.chess-review-moment.black {{
+  border-right-width: 3px;
+  border-radius: 10px 4px 4px 10px;
+}}
+.chess-review-moment:hover {{
+  background-color: {s3_ref};
+  border-top-color: {border_strong_ref};
+  border-bottom-color: {border_strong_ref};
+}}
+.chess-review-moment.white:hover {{
+  border-right-color: {border_strong_ref};
+}}
+.chess-review-moment.black:hover {{
+  border-left-color: {border_strong_ref};
+}}
+.chess-review-moment.active {{
+  background-color: {accent_soft_ref};
+  border-top-color: {accent_ref};
+  border-bottom-color: {accent_ref};
+}}
+.chess-review-moment.white.active {{
+  border-right-color: {accent_ref};
+}}
+.chess-review-moment.black.active {{
+  border-left-color: {accent_ref};
+}}
+.chess-review-moment.white.moment-brilliant {{
+  border-left-color: {g_brilliant_ref};
+}}
+.chess-review-moment.black.moment-brilliant {{
+  border-right-color: {g_brilliant_ref};
+}}
+.chess-review-moment.white.moment-great {{
+  border-left-color: {g_great_ref};
+}}
+.chess-review-moment.black.moment-great {{
+  border-right-color: {g_great_ref};
+}}
+.chess-review-moment.white.moment-mistake {{
+  border-left-color: {g_mistake_ref};
+}}
+.chess-review-moment.black.moment-mistake {{
+  border-right-color: {g_mistake_ref};
+}}
+.chess-review-moment.white.moment-blunder {{
+  border-left-color: {g_blunder_ref};
+}}
+.chess-review-moment.black.moment-blunder {{
+  border-right-color: {g_blunder_ref};
+}}
+button.flat.chess-moment-hit,
+button.flat.chess-moment-hit:hover,
+button.flat.chess-moment-hit:active {{
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  min-height: 0;
+  min-width: 0;
+}}
+button.flat.chess-moment-header-btn,
+button.flat.chess-moment-header-btn:hover,
+button.flat.chess-moment-header-btn:active {{
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0 5px;
+  min-height: 0;
+  min-width: 0;
+}}
+button.flat.chess-moment-pv {{
+  background-color: transparent;
+  border: none;
+  box-shadow: none;
+  border-radius: 5px;
+  padding: 1px 5px;
+  min-height: 0;
+  min-width: 0;
+  color: {muted_ref};
+  font-size: 0.78em;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 110ms ease, color 110ms ease;
+}}
+button.flat.chess-moment-pv.refutation {{
+  color: {fg_ref};
+}}
+button.flat.chess-moment-pv:hover {{
+  background-color: {accent_soft_ref};
+  color: {accent_ref};
+}}
+.chess-side-pill {{
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 0.72em;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  border: 1px solid transparent;
+}}
+.chess-side-pill.white {{
+  background-color: #f4f2ed;
+  color: #18191e;
+  border-color: rgba(20, 20, 24, 0.28);
+}}
+.chess-side-pill.black {{
+  background-color: #16171c;
+  color: #f2f1ec;
+  border-color: rgba(240, 240, 245, 0.32);
+}}
+.chess-eval-pill {{
+  font-weight: 700;
+}}
+.chess-eval-pill.white {{
+  background-color: #f4f2ed;
+  color: #18191e;
+  border-color: rgba(20, 20, 24, 0.28);
+}}
+.chess-eval-pill.black {{
+  background-color: #16171c;
+  color: #f2f1ec;
+  border-color: rgba(240, 240, 245, 0.32);
+}}
+.chess-moment-grade {{
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 0.74em;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}}
+.chess-moment-move {{
+  font-size: 0.96em;
+  font-weight: 700;
+}}
+.chess-moment-detail {{
+  font-size: 0.80em;
+}}
+.chess-side-dot.chess-lane-dot {{
+  min-width: 8px;
+  min-height: 8px;
 }}
 .chess-wdl-label {{
   font-size: 0.82em;
@@ -264,6 +448,34 @@ fn apply_to_gtk(provider: &gtk::CssProvider, palette: &OmarchyPalette) {
 }}
 .chess-games-row:hover {{
   background-color: {s2_ref};
+}}
+.chess-reviewed-badge {{
+  color: {accent_ref};
+  background-color: {accent_soft_ref};
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-weight: 700;
+}}
+.chess-side-dot.chess-games-dot {{
+  min-width: 9px;
+  min-height: 9px;
+}}
+.chess-result-pill {{
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}}
+.chess-result-pill.win {{
+  color: {g_best_ref};
+  background-color: {win_bg};
+  border-color: {win_border};
+}}
+.chess-result-pill.loss {{
+  color: {g_blunder_ref};
+  background-color: {loss_bg};
+  border-color: {loss_border};
+}}
+.chess-result-pill.draw {{
+  color: {muted_ref};
 }}
 .chess-stat-card {{
   background-color: {s2_ref};
