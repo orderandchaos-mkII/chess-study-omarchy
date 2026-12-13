@@ -76,6 +76,7 @@ pub enum StudyAction {
     SaveLineToRepertoire,
     CommentChanged(String),
     ClearComment,
+    ToggleDictateComment,
     ToggleInlineComments,
     ToggleMoveNag(u8),
     BoardAnnotationsChanged(Vec<Highlight>, Vec<Arrow>),
@@ -97,6 +98,9 @@ pub enum StudyAction {
     ExplorerToggleVariations(bool),
     ExplorerOpenGame(i64, usize),
     ExplorerOpenMasterGame(String),
+    ExplorerGuessFromPosition,
+    ExplorerGuessGame(i64, usize),
+    ExplorerGuessMasterGame(String),
     EngineToggle(bool),
     EngineSetMultiPv(usize),
     EngineAppendPv(Vec<String>),
@@ -178,6 +182,7 @@ pub struct StudyView {
     pos_nag_menu_btn: gtk::MenuButton,
     pos_nag_label: gtk::Label,
     pos_nag_buttons: [(u8, &'static str, gtk::ToggleButton); 8],
+    dictate_comment_btn: gtk::Button,
     clear_comment_btn: gtk::Button,
     comment_view: gtk::TextView,
     comment_placeholder: gtk::Label,
@@ -853,6 +858,19 @@ impl StudyView {
         nag_row.append(&pos_nag_menu_btn);
         note_hdr.append(&nag_row);
 
+        let dictate_comment_btn = gtk::Button::builder()
+            .icon_name("audio-input-microphone-symbolic")
+            .tooltip_text("Dictate comment with Superwhisper")
+            .can_focus(false)
+            .visible(false)
+            .css_classes(["flat", "chess-nag-btn"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            dictate_comment_btn.connect_clicked(move |_| cb(StudyAction::ToggleDictateComment));
+        }
+        note_hdr.append(&dictate_comment_btn);
+
         let clear_comment_btn = gtk::Button::builder()
             .icon_name("user-trash-symbolic")
             .tooltip_text("Remove comment on this move")
@@ -879,6 +897,7 @@ impl StudyView {
             .vexpand(false)
             .css_classes(["chess-note-view"])
             .build();
+        comment_view.update_property(&[gtk::accessible::Property::Label("Move comment")]);
         let comment_placeholder = gtk::Label::builder()
             .label("Write a note on this move…")
             .xalign(0.0)
@@ -1155,15 +1174,35 @@ impl StudyView {
         explorer_local_controls.append(&scope_row);
         explorer_page.append(&explorer_local_controls);
 
+        let explorer_summary_row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
         let explorer_summary = gtk::Label::builder()
             .label("Select or import a database to explore continuations.")
             .xalign(0.0)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
             .wrap(true)
             .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .max_width_chars(32)
+            .max_width_chars(24)
             .css_classes(["caption", "dim-label", "tabular-nums"])
             .build();
-        explorer_page.append(&explorer_summary);
+        let explorer_guess_pos_btn = gtk::Button::builder()
+            .label("Guess from here")
+            .tooltip_text("Filter Train → Guess the Move to games reaching this exact position")
+            .can_focus(false)
+            .valign(gtk::Align::Center)
+            .css_classes(["caption"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            explorer_guess_pos_btn
+                .connect_clicked(move |_| cb(StudyAction::ExplorerGuessFromPosition));
+        }
+        explorer_summary_row.append(&explorer_summary);
+        explorer_summary_row.append(&explorer_guess_pos_btn);
+        explorer_page.append(&explorer_summary_row);
 
         let explorer_scroll_inner = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -1633,6 +1672,7 @@ impl StudyView {
             pos_nag_menu_btn,
             pos_nag_label,
             pos_nag_buttons,
+            dictate_comment_btn,
             clear_comment_btn,
             comment_view,
             comment_placeholder,
@@ -1690,8 +1730,8 @@ impl StudyView {
         &self.root
     }
 
-    pub fn board_has_focus(&self) -> bool {
-        self.board.has_focus()
+    pub fn board(&self) -> &BoardWidget {
+        &self.board
     }
 
     pub fn escape_board_layer(&self) -> bool {
@@ -1699,7 +1739,64 @@ impl StudyView {
     }
 
     pub fn focus_comment(&self) {
+        if !self.comment_view.has_focus() {
+            self.comment_view.grab_focus();
+        }
+    }
+
+    pub fn current_comment_text(&self) -> String {
+        let buf = self.comment_view.buffer();
+        buf.text(&buf.start_iter(), &buf.end_iter(), false)
+            .to_string()
+    }
+
+    pub fn insert_dictated_comment(&self, dictated: &str) {
+        let buf = self.comment_view.buffer();
+        let insert_mark = buf.get_insert();
+        let mut iter = buf.iter_at_mark(&insert_mark);
+        let before = buf.text(&buf.start_iter(), &iter, false).to_string();
+        let after = buf.text(&iter, &buf.end_iter(), false).to_string();
+        let chunk = crate::superwhisper::format_insertion(&before, &after, dictated);
+        if !chunk.is_empty() {
+            buf.insert(&mut iter, &chunk);
+        }
         self.comment_view.grab_focus();
+    }
+
+    pub fn set_dictation_ui(&self, available: bool, phase: &str, shortcut: Option<&str>) {
+        self.dictate_comment_btn.set_visible(available);
+        if !available {
+            return;
+        }
+        self.dictate_comment_btn
+            .remove_css_class("destructive-action");
+        match phase {
+            "recording" => {
+                self.dictate_comment_btn
+                    .set_icon_name("media-playback-stop-symbolic");
+                self.dictate_comment_btn.add_css_class("destructive-action");
+                self.dictate_comment_btn.set_sensitive(true);
+                self.dictate_comment_btn
+                    .set_tooltip_text(Some("Stop Superwhisper dictation"));
+            }
+            "transcribing" => {
+                self.dictate_comment_btn
+                    .set_icon_name("audio-input-microphone-symbolic");
+                self.dictate_comment_btn.set_sensitive(false);
+                self.dictate_comment_btn
+                    .set_tooltip_text(Some("Transcribing with Superwhisper…"));
+            }
+            _ => {
+                self.dictate_comment_btn
+                    .set_icon_name("audio-input-microphone-symbolic");
+                self.dictate_comment_btn.set_sensitive(true);
+                let tip = match shortcut {
+                    Some(sc) if !sc.is_empty() => format!("Dictate with Superwhisper ({sc})"),
+                    _ => "Dictate with Superwhisper".into(),
+                };
+                self.dictate_comment_btn.set_tooltip_text(Some(&tip));
+            }
+        }
     }
 
     pub fn update_inline_comment(&self, node_id: usize, comment: &str) {
@@ -1754,8 +1851,7 @@ impl StudyView {
             self.save_study_btn.set_visible(false);
         }
 
-        let show_bar =
-            st.back_link.is_some() || st.game_id.is_some() || st.study_source.is_some();
+        let show_bar = st.back_link.is_some() || st.game_id.is_some() || st.study_source.is_some();
         self.context_bar.set_visible(show_bar);
     }
 
@@ -2067,9 +2163,7 @@ impl StudyView {
             m.legal_moves = st.board_state.legal_moves.clone();
             m.orientation = st.orientation;
             if position_changed {
-                let saved_cursor = m.interaction.cursor;
                 m.interaction = st.interaction.clone();
-                m.interaction.cursor = saved_cursor;
             } else {
                 m.interaction.last_move = st.interaction.last_move;
                 m.interaction.highlights = st.interaction.highlights.clone();
@@ -2403,12 +2497,7 @@ impl StudyView {
                             .css_classes(["caption", "dim-label", "tabular-nums"])
                             .build(),
                     );
-                    row_box.append(&make_wdl_bar(
-                        mv.white,
-                        mv.draws,
-                        mv.black,
-                        palette.clone(),
-                    ));
+                    row_box.append(&make_wdl_bar(mv.white, mv.draws, mv.black, palette.clone()));
 
                     let btn = gtk::Button::builder()
                         .can_focus(false)
@@ -2464,9 +2553,10 @@ impl StudyView {
                         .map(|r| format!(" ({r})"))
                         .unwrap_or_default();
                     let btn = gtk::Button::builder()
+                        .hexpand(true)
                         .can_focus(false)
                         .tooltip_text(format!(
-                            "{}{w_elo} – {}{b_elo} · Load game & save to Lichess Masters",
+                            "{}{w_elo} – {}{b_elo} · Open in Study & save to Lichess Masters",
                             g.white_name, g.black_name
                         ))
                         .css_classes(["flat", "chess-row-btn"])
@@ -2474,8 +2564,30 @@ impl StudyView {
                         .build();
                     let id = g.id.clone();
                     let cb = Rc::clone(&self.on_action);
-                    btn.connect_clicked(move |_| cb(StudyAction::ExplorerOpenMasterGame(id.clone())));
-                    self.explorer_games_box.append(&btn);
+                    btn.connect_clicked(move |_| {
+                        cb(StudyAction::ExplorerOpenMasterGame(id.clone()))
+                    });
+
+                    let gtm_btn = gtk::Button::builder()
+                        .icon_name("media-playback-start-symbolic")
+                        .can_focus(false)
+                        .valign(gtk::Align::Center)
+                        .tooltip_text("Guess the Move from this position (playing as winner)")
+                        .css_classes(["flat"])
+                        .build();
+                    let id_gtm = g.id.clone();
+                    let cb_gtm = Rc::clone(&self.on_action);
+                    gtm_btn.connect_clicked(move |_| {
+                        cb_gtm(StudyAction::ExplorerGuessMasterGame(id_gtm.clone()))
+                    });
+
+                    let row_wrap = gtk::Box::builder()
+                        .orientation(gtk::Orientation::Horizontal)
+                        .spacing(2)
+                        .build();
+                    row_wrap.append(&btn);
+                    row_wrap.append(&gtm_btn);
+                    self.explorer_games_box.append(&row_wrap);
                 }
             }
             return;
@@ -2619,6 +2731,7 @@ impl StudyView {
                 line.append(&meta);
 
                 let btn = gtk::Button::builder()
+                    .hexpand(true)
                     .can_focus(false)
                     .css_classes(["flat", "chess-row-btn"])
                     .child(&line)
@@ -2627,7 +2740,24 @@ impl StudyView {
                 let node = g.node;
                 let cb = Rc::clone(&self.on_action);
                 btn.connect_clicked(move |_| cb(StudyAction::ExplorerOpenGame(gid, node)));
-                self.explorer_games_box.append(&btn);
+
+                let gtm_btn = gtk::Button::builder()
+                    .icon_name("media-playback-start-symbolic")
+                    .can_focus(false)
+                    .valign(gtk::Align::Center)
+                    .tooltip_text("Guess the Move from this position (playing as winner)")
+                    .css_classes(["flat"])
+                    .build();
+                let cb_gtm = Rc::clone(&self.on_action);
+                gtm_btn.connect_clicked(move |_| cb_gtm(StudyAction::ExplorerGuessGame(gid, node)));
+
+                let row_wrap = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .spacing(2)
+                    .build();
+                row_wrap.append(&btn);
+                row_wrap.append(&gtm_btn);
+                self.explorer_games_box.append(&row_wrap);
             }
         }
     }
@@ -3082,14 +3212,12 @@ impl StudyView {
                     card.append(&text_col);
                 }
 
-                self.key_moment_buttons
-                    .borrow_mut()
-                    .push(KeyMomentCardRef {
-                        node: moment.node,
-                        card: card.clone(),
-                        refutation: refutation_ref,
-                        best: best_ref,
-                    });
+                self.key_moment_buttons.borrow_mut().push(KeyMomentCardRef {
+                    node: moment.node,
+                    card: card.clone(),
+                    refutation: refutation_ref,
+                    best: best_ref,
+                });
                 self.key_moments_box.append(&card);
             }
             self.sync_active_key_moment(st, palette);

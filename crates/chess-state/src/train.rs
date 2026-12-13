@@ -11,7 +11,7 @@ use crate::{
 };
 use chess_core::{
     chess::{self, BoardState, Game, START_FEN},
-    gym, puzzles,
+    gym, openings, puzzles,
     store::{GameSummary, MasterSessionRecord},
 };
 use serde::{Deserialize, Serialize};
@@ -321,7 +321,8 @@ impl ActivePuzzle {
         let record_outcome = !self.outcome_recorded;
         let rated = self.rated && record_outcome;
         self.outcome_recorded = true;
-        self.interaction.reset_for_position(self.last_move.as_deref());
+        self.interaction
+            .reset_for_position(self.last_move.as_deref());
         self.phase = PuzzlePhase::Revealed {
             rated,
             rating_delta: 0,
@@ -333,7 +334,8 @@ impl ActivePuzzle {
     /// Lets the solver keep trying after a mistake (unscored practice).
     pub fn retry_after_mistake(&mut self) {
         if matches!(self.phase, PuzzlePhase::Failed { .. }) {
-            self.interaction.reset_for_position(self.last_move.as_deref());
+            self.interaction
+                .reset_for_position(self.last_move.as_deref());
             self.phase = PuzzlePhase::Solving;
         }
     }
@@ -459,9 +461,238 @@ pub enum MasterPhase {
     Explaining {
         guess_uci: String,
         guess_san: String,
+        guess_fen: String,
     },
     Revealed,
     Complete,
+}
+
+/// Selected opening family / ECO range filter inside `Train → Guess the Move`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickerOpeningFilter {
+    pub name: String,
+    pub eco_from: String,
+    pub eco_to: String,
+}
+
+/// Interactive inline position board state for filtering `Train → Guess the Move` games.
+#[derive(Clone, Debug)]
+pub struct PickerPositionState {
+    pub game: Game,
+    pub current_node: usize,
+    pub board_state: BoardState,
+    pub interaction: BoardInteraction,
+    pub orientation: Orientation,
+}
+
+impl Default for PickerPositionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PickerPositionState {
+    pub fn new() -> Self {
+        let game = Game::new(START_FEN).expect("valid START_FEN");
+        let board_state = chess::board_state(START_FEN).expect("valid START_FEN");
+        Self {
+            game,
+            current_node: 0,
+            board_state,
+            interaction: BoardInteraction::default(),
+            orientation: Orientation::White,
+        }
+    }
+
+    /// Initializes the picker position by copying the mainline path from `root..=target_node`
+    /// of another `Game` (e.g. from `Study → Explorer`).
+    pub fn from_game_position(source: &Game, target_node: usize, orientation: Orientation) -> Self {
+        let start_fen = source
+            .nodes
+            .first()
+            .map(|n| n.fen.as_str())
+            .unwrap_or(START_FEN);
+        let Ok(mut game) = Game::new(start_fen) else {
+            return Self::new();
+        };
+        let mut path = Vec::new();
+        let mut cur = target_node.min(source.nodes.len().saturating_sub(1));
+        while cur > 0 {
+            if let Some(n) = source.nodes.get(cur) {
+                path.push(n.uci.clone());
+                cur = n.parent.unwrap_or(0);
+            } else {
+                break;
+            }
+        }
+        path.reverse();
+        let mut node = 0;
+        for uci in path {
+            if uci.is_empty() {
+                break;
+            }
+            match game.add_move(node, &uci) {
+                Ok(next) => node = next,
+                Err(_) => break,
+            }
+        }
+        let mut s = Self {
+            game,
+            current_node: node,
+            board_state: chess::board_state(START_FEN).expect("valid START_FEN"),
+            interaction: BoardInteraction::default(),
+            orientation,
+        };
+        s.refresh_board();
+        s
+    }
+
+    pub fn play_uci(&mut self, uci: &str) -> Result<(), String> {
+        let next = self.game.add_move(self.current_node, uci)?;
+        self.current_node = next;
+        self.refresh_board();
+        Ok(())
+    }
+
+    pub fn step_back(&mut self) -> bool {
+        let Some(parent) = self
+            .game
+            .nodes
+            .get(self.current_node)
+            .and_then(|n| n.parent)
+        else {
+            return false;
+        };
+        self.current_node = parent;
+        self.refresh_board();
+        true
+    }
+
+    pub fn step_forward(&mut self) -> bool {
+        let Some(&child) = self
+            .game
+            .nodes
+            .get(self.current_node)
+            .and_then(|n| n.children.first())
+        else {
+            return false;
+        };
+        self.current_node = child;
+        self.refresh_board();
+        true
+    }
+
+    pub fn flip(&mut self) {
+        self.orientation = self.orientation.flip();
+    }
+
+    pub fn reset(&mut self) {
+        let orient = self.orientation;
+        *self = Self::new();
+        self.orientation = orient;
+    }
+
+    pub fn is_filtered(&self) -> bool {
+        self.current_node != 0
+    }
+
+    pub fn current_fen(&self) -> &str {
+        self.game
+            .nodes
+            .get(self.current_node)
+            .map(|n| n.fen.as_str())
+            .unwrap_or(START_FEN)
+    }
+
+    pub fn can_step_back(&self) -> bool {
+        self.current_node != 0
+    }
+
+    pub fn can_step_forward(&self) -> bool {
+        self.game
+            .nodes
+            .get(self.current_node)
+            .is_some_and(|n| !n.children.is_empty())
+    }
+
+    /// Number of plies from root to `current_node`.
+    pub fn ply(&self) -> usize {
+        let mut depth = 0;
+        let mut cur = self.current_node;
+        while cur > 0 {
+            depth += 1;
+            cur = self.game.nodes.get(cur).and_then(|n| n.parent).unwrap_or(0);
+        }
+        depth
+    }
+
+    /// Deepest recognized ECO + opening name along the path to `current_node`.
+    pub fn opening_label(&self) -> String {
+        if !self.is_filtered() {
+            return "Starting position — play moves to filter games".into();
+        }
+        let mut cur = self.current_node;
+        let mut found = None;
+        while let Some(node) = self.game.nodes.get(cur) {
+            if let Some(oref) = openings::lookup(&node.fen) {
+                found = Some(format!("{} {}", oref.eco, oref.name));
+                break;
+            }
+            if cur == 0 {
+                break;
+            }
+            cur = node.parent.unwrap_or(0);
+        }
+        let ply = self.ply();
+        let move_num = ply.div_ceil(2).max(1);
+        match found {
+            Some(name) => format!("{name} (move {move_num})"),
+            None => format!("Custom position (move {move_num})"),
+        }
+    }
+
+    /// Compact chip label for active position filter badge.
+    pub fn chip_label(&self) -> String {
+        format!("Position: {}", self.opening_label())
+    }
+
+    /// Compact SAN line from root to `current_node` (e.g. `1. e4 c5 2. Nf3 d6`).
+    pub fn line_san(&self) -> String {
+        let mut sans = Vec::new();
+        let mut cur = self.current_node;
+        while cur > 0 {
+            if let Some(n) = self.game.nodes.get(cur) {
+                sans.push(n.san.clone());
+                cur = n.parent.unwrap_or(0);
+            } else {
+                break;
+            }
+        }
+        sans.reverse();
+        let mut parts = Vec::new();
+        for (i, san) in sans.iter().enumerate() {
+            if i % 2 == 0 {
+                parts.push(format!("{}. {san}", i / 2 + 1));
+            } else {
+                parts.push(san.clone());
+            }
+        }
+        parts.join(" ")
+    }
+
+    fn refresh_board(&mut self) {
+        let fen = self.current_fen().to_string();
+        if let Ok(bs) = chess::board_state(&fen) {
+            self.board_state = bs;
+        }
+        let last_uci = self
+            .game
+            .nodes
+            .get(self.current_node)
+            .map(|n| n.uci.as_str())
+            .filter(|s| !s.is_empty());
+        self.interaction.reset_for_position(last_uci);
+    }
 }
 
 /// In-memory projection of a SQLite-persisted `MasterSessionRecord`.
@@ -484,11 +715,63 @@ pub struct ActiveMasterSession {
     pub pending_note: String,
     pub checking_eval: bool,
     pub seconds_left: u64,
+    /// Optional label for the opponent's move auto-played before the first guess
+    /// when starting from a position where it was the opponent's turn.
+    pub intro_opponent_move: Option<String>,
     pub board_state: BoardState,
     pub interaction: BoardInteraction,
 }
 
 impl ActiveMasterSession {
+    /// Resolves `"winner"`, `"white"`, or `"black"` into a concrete `"white"` / `"black"` side.
+    pub fn resolve_side(game: &Game, side_pref: &str, fallback_side: &str) -> &'static str {
+        if side_pref.eq_ignore_ascii_case("white") {
+            return "white";
+        }
+        if side_pref.eq_ignore_ascii_case("black") {
+            return "black";
+        }
+        if side_pref.eq_ignore_ascii_case("winner") {
+            match game.headers.get("Result").map(|s| s.trim()) {
+                Some("1-0") => return "white",
+                Some("0-1") => return "black",
+                _ => {}
+            }
+        }
+        if fallback_side.eq_ignore_ascii_case("black") {
+            "black"
+        } else {
+            "white"
+        }
+    }
+
+    /// Locates the mainline ply index matching `target_node` or `target_fen` (by position key).
+    pub fn find_position_ply(
+        game: &Game,
+        target_node: Option<usize>,
+        target_fen: Option<&str>,
+    ) -> Option<usize> {
+        let mainline = game.mainline();
+        if let Some(nid) = target_node
+            && nid > 0
+            && let Some(pos) = mainline.iter().position(|&n| n == nid)
+        {
+            return Some(pos);
+        }
+        if let Some(fen) = target_fen
+            && let Ok(target_key) = chess::position_key(fen)
+        {
+            for (ply, &nid) in mainline.iter().enumerate() {
+                if let Some(node) = game.nodes.get(nid)
+                    && chess::position_key(&node.fen).ok().as_deref() == Some(target_key.as_slice())
+                {
+                    return Some(ply);
+                }
+            }
+        }
+        None
+    }
+
     pub fn start_new(
         id: String,
         game_id: i64,
@@ -502,23 +785,63 @@ impl ActiveMasterSession {
         if mainline.len() < 2 {
             return Err("Selected game has no moves to guess.".into());
         }
-        let clean_side = if side.eq_ignore_ascii_case("black") {
-            "black"
-        } else {
-            "white"
-        };
+        let clean_side = Self::resolve_side(&game, side, "white");
         let mut start_ply =
             (start_move.saturating_sub(1) as usize) * 2 + usize::from(clean_side == "black");
         if start_ply + 1 >= mainline.len() {
             start_ply = usize::from(clean_side == "black").min(mainline.len() - 2);
         }
-        let cursor = advance_to_side_turn(&game, &mainline, start_ply, clean_side);
-        let phase = if cursor + 1 >= mainline.len() {
-            MasterPhase::Complete
+        Self::start_new_at_ply(
+            id, game_id, game, clean_side, "white", start_ply, seconds, now,
+        )
+    }
+
+    /// Starts a Guess the Move session from an exact mainline `start_ply`.
+    /// If `side_pref` is `"winner"`, plays as the winning player (falling back to
+    /// `fallback_side` on draws). If it is the opponent's turn at `start_ply`,
+    /// automatically plays the opponent's move first so the user guesses from there.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_new_at_ply(
+        id: String,
+        game_id: i64,
+        game: Game,
+        side_pref: &str,
+        fallback_side: &str,
+        start_ply: usize,
+        seconds: u64,
+        now: i64,
+    ) -> Result<Self, String> {
+        let mainline = game.mainline();
+        if mainline.len() < 2 {
+            return Err("Selected game has no moves to guess.".into());
+        }
+        let clean_side = Self::resolve_side(&game, side_pref, fallback_side);
+        let clamped_start = start_ply.min(mainline.len().saturating_sub(1));
+        let cursor = advance_to_side_turn(&game, &mainline, clamped_start, clean_side);
+        if cursor + 1 >= mainline.len() {
+            let side_name = if clean_side == "black" {
+                "Black"
+            } else {
+                "White"
+            };
+            return Err(format!(
+                "No remaining moves for {side_name} to guess after this position."
+            ));
+        }
+        let intro_opponent_move = if cursor > clamped_start {
+            game.nodes.get(mainline[cursor]).map(|n| {
+                let move_num = cursor.div_ceil(2);
+                if cursor % 2 == 1 {
+                    format!("{move_num}. {}", n.san)
+                } else {
+                    format!("{move_num}… {}", n.san)
+                }
+            })
         } else {
-            MasterPhase::Choosing
+            None
         };
         let title = format_game_title(&game);
+        let secs = seconds.min(600);
         let mut s = Self {
             id,
             game_id,
@@ -526,16 +849,17 @@ impl ActiveMasterSession {
             game,
             mainline,
             side: clean_side.to_string(),
-            start_ply,
-            seconds: seconds.max(15),
+            start_ply: cursor,
+            seconds: secs,
             cursor,
-            phase,
+            phase: MasterPhase::Choosing,
             started_at: now,
             entries: Vec::new(),
             pending_audio: None,
             pending_note: String::new(),
             checking_eval: false,
-            seconds_left: seconds.max(15),
+            seconds_left: secs,
+            intro_opponent_move,
             board_state: chess::board_state(START_FEN).expect("valid START_FEN"),
             interaction: BoardInteraction::default(),
         };
@@ -574,15 +898,25 @@ impl ActiveMasterSession {
                         .map(|m| m.san)
                 })
                 .unwrap_or_else(|| uci.clone());
+            let guess_fen = chess::play(fen, &uci)
+                .map(|bs| bs.fen)
+                .unwrap_or_else(|_| fen.to_string());
             MasterPhase::Explaining {
                 guess_uci: uci,
                 guess_san: san,
+                guess_fen,
             }
         } else {
             MasterPhase::Choosing
         };
 
         let title = format_game_title(&game);
+        let secs = rec.seconds.min(600);
+        let seconds_left = if matches!(phase, MasterPhase::Choosing) {
+            secs
+        } else {
+            0
+        };
         let mut s = Self {
             id: rec.id,
             game_id: rec.game_id,
@@ -591,7 +925,7 @@ impl ActiveMasterSession {
             mainline,
             side: rec.side,
             start_ply: rec.start_ply as usize,
-            seconds: rec.seconds.max(15),
+            seconds: secs,
             cursor,
             phase,
             started_at: rec.started_at,
@@ -599,7 +933,8 @@ impl ActiveMasterSession {
             pending_audio,
             pending_note: String::new(),
             checking_eval: false,
-            seconds_left: rec.seconds.max(15),
+            seconds_left,
+            intro_opponent_move: None,
             board_state: chess::board_state(START_FEN).expect("valid START_FEN"),
             interaction: BoardInteraction::default(),
         };
@@ -622,7 +957,7 @@ impl ActiveMasterSession {
             game_id: self.game_id,
             side: self.side.clone(),
             start_ply: self.start_ply as u64,
-            seconds: self.seconds.max(1),
+            seconds: self.seconds,
             cursor: self.cursor as u64,
             guessed_move,
             audio_json,
@@ -661,6 +996,16 @@ impl ActiveMasterSession {
             .unwrap_or(START_FEN)
     }
 
+    /// Board FEN rendered to the user: during `Explaining`, shows the candidate move
+    /// played on the board; otherwise matches `current_fen()`.
+    pub fn display_fen(&self) -> &str {
+        if let MasterPhase::Explaining { ref guess_fen, .. } = self.phase {
+            guess_fen.as_str()
+        } else {
+            self.current_fen()
+        }
+    }
+
     pub fn current_move_number(&self) -> u32 {
         let node = self.mainline.get(self.cursor).copied().unwrap_or(0);
         self.game
@@ -690,10 +1035,41 @@ impl ActiveMasterSession {
         self.entries.iter().filter(|e| e.matched_master).count()
     }
 
-    /// Accepts a legal guess from the board during `Choosing`, transitioning into `Explaining`.
+    /// Returns `true` while the thinking countdown is still preventing premature moves.
+    pub fn is_thinking_locked(&self) -> bool {
+        matches!(self.phase, MasterPhase::Choosing) && self.seconds_left > 0
+    }
+
+    /// Resets the thinking clock to the full configured duration (`0..=600`s)
+    /// when starting or resuming a `Choosing` turn.
+    pub fn reset_thinking_clock(&mut self, seconds: u64) {
+        let clamped = seconds.min(600);
+        self.seconds = clamped;
+        self.seconds_left = if matches!(self.phase, MasterPhase::Choosing) {
+            clamped
+        } else {
+            0
+        };
+    }
+
+    /// Returns `true` when the user has explained their candidate move via text or voice audio.
+    pub fn has_explanation(&self) -> bool {
+        !self.pending_note.trim().is_empty() || self.pending_audio.is_some()
+    }
+
+    /// Accepts a legal guess from the board during `Choosing`, transitioning into `Explaining`
+    /// and showing the candidate move on the board. Preserves any draft note/audio from the
+    /// current turn so the user can change moves without losing their recorded thoughts.
     pub fn submit_guess(&mut self, uci: &str) -> Result<String, String> {
         if !matches!(self.phase, MasterPhase::Choosing) {
             return Err("Not awaiting a guess right now.".into());
+        }
+        if self.seconds_left > 0 {
+            return Err(format!(
+                "Thinking timer active ({:02}:{:02} left) — calculate before moving.",
+                self.seconds_left / 60,
+                self.seconds_left % 60
+            ));
         }
         let clean = uci.trim().to_ascii_lowercase();
         let lm = self
@@ -703,25 +1079,42 @@ impl ActiveMasterSession {
             .find(|m| m.uci == clean)
             .ok_or_else(|| "Illegal move.".to_string())?;
         let san = lm.san.clone();
+        let played = chess::play(self.current_fen(), &clean)?;
         self.phase = MasterPhase::Explaining {
             guess_uci: clean,
             guess_san: san.clone(),
+            guess_fen: played.fen,
         };
-        self.pending_audio = None;
-        self.pending_note.clear();
         self.refresh_board();
         Ok(san)
     }
 
+    /// Undoes the candidate move during `Explaining`, returning to `Choosing` with the
+    /// board unlocked (`seconds_left = 0`) while keeping any draft text or audio note.
+    pub fn undo_guess(&mut self) -> bool {
+        if !matches!(self.phase, MasterPhase::Explaining { .. }) || self.checking_eval {
+            return false;
+        }
+        self.phase = MasterPhase::Choosing;
+        self.seconds_left = 0;
+        self.refresh_board();
+        true
+    }
+
     /// Commits the current `Explaining` guess, reveals the master move, and appends a `MasterEntry`.
+    /// Requires either a non-empty text explanation or a recorded voice note.
     pub fn reveal(&mut self, eval_note: String) -> Option<&MasterEntry> {
         let MasterPhase::Explaining {
             guess_uci,
             guess_san,
+            ..
         } = self.phase.clone()
         else {
             return None;
         };
+        if !self.has_explanation() {
+            return None;
+        }
         let parent_id = *self.mainline.get(self.cursor)?;
         let master_id = *self.mainline.get(self.cursor + 1)?;
         let master = self.game.nodes.get(master_id)?;
@@ -754,6 +1147,8 @@ impl ActiveMasterSession {
 
     /// Advances past the master move + opponent's reply to the user's next turn.
     pub fn next_turn(&mut self) {
+        self.pending_note.clear();
+        self.pending_audio = None;
         if self.cursor + 1 >= self.mainline.len() {
             self.phase = MasterPhase::Complete;
             self.refresh_board();
@@ -788,16 +1183,19 @@ impl ActiveMasterSession {
     }
 
     pub fn refresh_board(&mut self) {
-        let fen = self.current_fen().to_string();
+        let fen = self.display_fen().to_string();
         if let Ok(bs) = chess::board_state(&fen) {
             self.board_state = bs;
         }
         let cursor = self.interaction.cursor;
-        let last_move = self
-            .game
-            .nodes
-            .get(self.current_node_id())
-            .and_then(|n| parse_uci_squares(&n.uci));
+        let last_move = match &self.phase {
+            MasterPhase::Explaining { guess_uci, .. } => parse_uci_squares(guess_uci),
+            _ => self
+                .game
+                .nodes
+                .get(self.current_node_id())
+                .and_then(|n| parse_uci_squares(&n.uci)),
+        };
         self.interaction = BoardInteraction {
             cursor,
             last_move,
@@ -959,7 +1357,12 @@ pub struct TrainState {
     // Guess the Move
     pub picker_db: Option<String>,
     pub picker_query: String,
+    pub picker_opening: Option<PickerOpeningFilter>,
+    pub picker_position_open: bool,
+    pub picker_position: PickerPositionState,
     pub picker_games: Vec<GameSummary>,
+    pub picker_total: u64,
+    pub picker_loading: bool,
     pub picker_side: String,
     pub picker_start_move: u32,
     pub picker_seconds: u64,
@@ -980,7 +1383,7 @@ impl TrainState {
         Self {
             puzzle_min_rating: 1200,
             puzzle_max_rating: 1800,
-            picker_side: "white".into(),
+            picker_side: "winner".into(),
             picker_start_move: 6,
             picker_seconds: 120,
             ..Default::default()
@@ -1136,19 +1539,66 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.phase, MasterPhase::Choosing);
-        assert_eq!(s.submit_guess("d2d4").unwrap(), "d4");
+        // Move submission is blocked while the thinking timer is still counting down.
+        assert!(s.is_thinking_locked());
+        assert!(s.submit_guess("d2d4").is_err());
+
+        // Exiting during Choosing and resuming the same game resets the clock and re-locks the board.
+        s.seconds_left = 12;
+        let paused_rec = s.to_record(1_700_000_005);
+        let mut resumed_choosing = ActiveMasterSession::from_record(paused_rec, g.clone()).unwrap();
+        resumed_choosing.reset_thinking_clock(120);
+        assert_eq!(resumed_choosing.seconds_left, 120);
+        assert!(resumed_choosing.is_thinking_locked());
+        assert!(resumed_choosing.submit_guess("d2d4").is_err());
+
+        s.seconds_left = 0;
+        assert!(!s.is_thinking_locked());
+        let pre_fen = s.current_fen().to_string();
+        assert_eq!(s.submit_guess("e2e3").unwrap(), "e3");
         assert!(matches!(s.phase, MasterPhase::Explaining { .. }));
+        // Candidate move is shown on the board while explaining, while `current_fen` stays pre-move.
+        assert_eq!(s.current_fen(), pre_fen);
+        assert_ne!(s.display_fen(), pre_fen);
+        assert_eq!(s.interaction.last_move, parse_uci_squares("e2e3"));
+
+        // Revealing is blocked until either a written note or a voice recording is provided.
+        assert!(!s.has_explanation());
+        assert!(s.reveal("+0.0".into()).is_none());
+        s.pending_note = "   \n\t ".into();
+        assert!(!s.has_explanation());
+        assert!(s.reveal("+0.0".into()).is_none());
+        assert!(matches!(s.phase, MasterPhase::Explaining { .. }));
+        s.pending_note.clear();
         s.pending_audio = Some(MasterAudioNote {
             recording_id: "note-1.wav".into(),
             duration_secs: 4.5,
             transcript: Some("Controls the centre".into()),
         });
+        assert!(s.has_explanation());
         s.pending_note = "Candidate queen pawn".into();
+
+        // Undoing the candidate move restores pre-move position, unlocks immediately, and keeps note/audio.
+        assert!(s.undo_guess());
+        assert_eq!(s.phase, MasterPhase::Choosing);
+        assert_eq!(s.seconds_left, 0);
+        assert!(!s.is_thinking_locked());
+        assert_eq!(s.display_fen(), pre_fen);
+        assert_eq!(s.pending_note, "Candidate queen pawn");
+        assert!(s.pending_audio.is_some());
+
+        // Switching to a new candidate move shows it on the board and preserves the draft explanation.
+        assert_eq!(s.submit_guess("d2d4").unwrap(), "d4");
+        assert_ne!(s.display_fen(), pre_fen);
+        assert_eq!(s.interaction.last_move, parse_uci_squares("d2d4"));
+        assert_eq!(s.pending_note, "Candidate queen pawn");
+        assert!(s.pending_audio.is_some());
 
         // Persist mid-explanation & restore across restart
         let rec = s.to_record(1_700_000_010);
         let mut restored = ActiveMasterSession::from_record(rec, g).unwrap();
         assert!(matches!(restored.phase, MasterPhase::Explaining { .. }));
+        assert_eq!(restored.seconds_left, 0);
         assert_eq!(
             restored.pending_audio.as_ref().unwrap().recording_id,
             "note-1.wav"
@@ -1266,5 +1716,90 @@ mod tests {
         assert_eq!(ts.puzzle_themes_button_label(), "2 themes");
         ts.clear_puzzle_themes();
         assert_eq!(ts.puzzle_themes_button_label(), "All themes");
+    }
+
+    #[test]
+    fn winner_side_and_exact_ply_start_plays_opponent_move_first_when_needed() {
+        let white_win = b"[White \"W\"]\n[Black \"B\"]\n[Result \"1-0\"]\n\n1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 1-0";
+        let g_w = chess::parse_games(&white_win[..]).unwrap().remove(0);
+
+        // Position after 1. e4 (ply 1, Black/opponent to move) -> plays 1... c5 first, starts on 2. Nf3.
+        let s1 = ActiveMasterSession::start_new_at_ply(
+            "s1".into(),
+            1,
+            g_w.clone(),
+            "winner",
+            "white",
+            1,
+            120,
+            0,
+        )
+        .unwrap();
+        assert_eq!(s1.side, "white");
+        assert_eq!(s1.cursor, 2);
+        assert_eq!(s1.intro_opponent_move.as_deref(), Some("1… c5"));
+        assert_eq!(s1.board_state.turn, "white");
+
+        // Position after 1... c5 (ply 2, White/winner to move) -> starts directly at ply 2.
+        let s2 = ActiveMasterSession::start_new_at_ply(
+            "s2".into(),
+            1,
+            g_w.clone(),
+            "winner",
+            "white",
+            2,
+            120,
+            0,
+        )
+        .unwrap();
+        assert_eq!(s2.side, "white");
+        assert_eq!(s2.cursor, 2);
+        assert_eq!(s2.intro_opponent_move, None);
+
+        // Black win (`0-1`): position after 1... c5 (ply 2, White/opponent to move) -> plays 2. Nf3 first, starts on 2... d6.
+        let black_win =
+            b"[White \"W\"]\n[Black \"B\"]\n[Result \"0-1\"]\n\n1. e4 c5 2. Nf3 d6 3. d4 cxd4 0-1";
+        let g_b = chess::parse_games(&black_win[..]).unwrap().remove(0);
+        let s3 = ActiveMasterSession::start_new_at_ply(
+            "s3".into(),
+            2,
+            g_b.clone(),
+            "winner",
+            "white",
+            2,
+            120,
+            0,
+        )
+        .unwrap();
+        assert_eq!(s3.side, "black");
+        assert_eq!(s3.cursor, 3);
+        assert_eq!(s3.intro_opponent_move.as_deref(), Some("2. Nf3"));
+        assert_eq!(s3.board_state.turn, "black");
+
+        // `PickerPositionState` plays moves, detects opening, steps back/forward, and resets cleanly.
+        let mut pp = PickerPositionState::new();
+        assert!(!pp.is_filtered());
+        for uci in [
+            "e2e4", "c7c5", "g1f3", "d7d6", "d2d4", "c5d4", "f3d4", "g8f6", "b1c3", "a7a6",
+        ] {
+            pp.play_uci(uci).unwrap();
+        }
+        assert!(pp.is_filtered());
+        assert_eq!(pp.ply(), 10);
+        assert!(pp.opening_label().contains("Najdorf"));
+        assert_eq!(
+            ActiveMasterSession::find_position_ply(
+                &g_w,
+                None,
+                Some(pp.game.nodes[pp.game.mainline()[4]].fen.as_str())
+            ),
+            Some(4)
+        );
+        assert!(pp.step_back());
+        assert_eq!(pp.ply(), 9);
+        assert!(pp.step_forward());
+        assert_eq!(pp.ply(), 10);
+        pp.reset();
+        assert!(!pp.is_filtered());
     }
 }

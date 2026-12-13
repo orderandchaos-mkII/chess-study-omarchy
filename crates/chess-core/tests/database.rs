@@ -1887,7 +1887,11 @@ fn v18_masters_dedup_archive_tracking_and_prewarm_index() {
     let removed = store::clear_collection(&db, chess_core::lichess::MASTERS_COLLECTION).unwrap();
     assert_eq!(removed, 2);
     store::clear_lichess_broadcast_archives(&db).unwrap();
-    assert!(store::lichess_broadcast_archive(&db, url).unwrap().is_none());
+    assert!(
+        store::lichess_broadcast_archive(&db, url)
+            .unwrap()
+            .is_none()
+    );
     assert!(
         !store::collections(&db)
             .unwrap()
@@ -1995,6 +1999,78 @@ fn multi_time_category_search_filters_correctly() {
         )
         .is_err()
     );
+
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn v19_to_v20_migration_allows_zero_second_master_sessions_and_preserves_rows() {
+    let (db, _) = fixture();
+    let pgn = "[Event \"T\"]\n[White \"A\"]\n[Black \"B\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0\n";
+    let g = chess::parse_games(pgn.as_bytes()).unwrap().remove(0);
+    let gid = store::import_single_game(&db, "M", &g).unwrap();
+
+    // Simulate a v19 database with the old CHECK(seconds > 0) table and an existing row.
+    {
+        let conn = store::open(&db).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE master_sessions;
+             CREATE TABLE master_sessions (
+               id TEXT PRIMARY KEY,
+               game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+               side TEXT NOT NULL CHECK(side IN ('white','black')),
+               start_ply INTEGER NOT NULL DEFAULT 0,
+               seconds INTEGER NOT NULL CHECK(seconds > 0),
+               cursor INTEGER NOT NULL DEFAULT 0,
+               guessed_move TEXT,
+               audio_json TEXT,
+               revealed INTEGER NOT NULL DEFAULT 0,
+               started_at INTEGER NOT NULL,
+               review_json TEXT NOT NULL DEFAULT '[]',
+               updated INTEGER NOT NULL
+             );
+             INSERT INTO master_sessions(id,game_id,side,start_ply,seconds,cursor,revealed,started_at,review_json,updated)
+             VALUES('legacy-sess', {gid}, 'white', 0, 60, 0, 0, 1700000000, '[]', 1700000000);
+             PRAGMA user_version=19;"
+        ))
+        .unwrap();
+    }
+
+    store::initialize(&db).unwrap();
+    let conn = store::open(&db).unwrap();
+    let ver: u32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, store::CURRENT_SCHEMA_VERSION);
+    drop(conn);
+
+    // Existing row survived migration.
+    let legacy = store::load_master_session(&db, "legacy-sess")
+        .unwrap()
+        .expect("legacy session preserved");
+    assert_eq!(legacy.seconds, 60);
+
+    // Zero-second (timer-off) sessions now persist and reload cleanly.
+    let zero = store::MasterSessionRecord {
+        id: "timer-off-sess".into(),
+        game_id: gid,
+        side: "white".into(),
+        start_ply: 0,
+        seconds: 0,
+        cursor: 0,
+        guessed_move: Some("e2e4".into()),
+        audio_json: None,
+        revealed: false,
+        started_at: 1_700_000_010,
+        review_json: "[]".into(),
+        updated: 1_700_000_010,
+    };
+    store::save_master_session(&db, &zero).unwrap();
+    let loaded = store::load_master_session(&db, "timer-off-sess")
+        .unwrap()
+        .expect("zero-second session loaded");
+    assert_eq!(loaded.seconds, 0);
+    assert_eq!(loaded.guessed_move.as_deref(), Some("e2e4"));
 
     std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
 }

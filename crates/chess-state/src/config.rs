@@ -152,6 +152,8 @@ pub struct AppConfig {
     pub whisper_language: String,
     pub default_database: Option<String>,
     pub lichess_token: Option<String>,
+    /// Minimum thinking countdown (seconds) before playing a move in Guess the Move (`0` = off).
+    pub guess_think_seconds: u64,
 }
 
 impl Default for AppConfig {
@@ -175,6 +177,7 @@ impl Default for AppConfig {
             whisper_language: "en".into(),
             default_database: None,
             lichess_token: None,
+            guess_think_seconds: 120,
         }
     }
 }
@@ -189,6 +192,7 @@ impl AppConfig {
             .engine_nodes
             .clamp(5_000, chess_core::engine::MAX_ENGINE_NODES);
         self.engine_multipv = self.engine_multipv.clamp(1, 3);
+        self.guess_think_seconds = self.guess_think_seconds.min(600);
         let lang = self.whisper_language.trim();
         if lang.is_empty()
             || lang.len() > 16

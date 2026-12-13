@@ -294,10 +294,6 @@ pub fn show_shortcuts_dialog(parent: &adw::ApplicationWindow) {
                 ("c / Shift+C", "Focus note editor / toggle inline comments"),
                 ("d", "Toggle Draw mode (left-click/drag marks)"),
                 (
-                    "Tab → Arrows → Space",
-                    "Keyboard roving cursor & move entry",
-                ),
-                (
                     "Right-click / drag board",
                     "Highlight square or draw arrow (Shift/Ctrl/Alt colors)",
                 ),

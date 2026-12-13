@@ -312,7 +312,9 @@ impl DatabaseJob {
             } => Some(if *scanned == 0 {
                 "Connecting to Lichess Puzzle database…".into()
             } else {
-                format!("Downloading Lichess Puzzles ({imported}/{target} saved · {scanned} scanned)…")
+                format!(
+                    "Downloading Lichess Puzzles ({imported}/{target} saved · {scanned} scanned)…"
+                )
             }),
         }
     }

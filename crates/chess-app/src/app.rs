@@ -5,6 +5,7 @@
 use crate::{
     assets::AssetCache,
     audio::{AudioPlayer, VoiceRecorderController},
+    superwhisper,
     theme::ThemeController,
     views::{
         games::{
@@ -46,9 +47,9 @@ use chess_state::{
     studies::{StudiesState, default_draft_title, default_study_title_for_game},
     study::{StudySource, StudyState},
     train::{
-        ActiveMasterSession, ActivePuzzle, MasterAudioNote, MasterPhase, PuzzleMode, PuzzleSource,
-        PuzzleStepResult, TrainState, TrainTab, export_review_pgn, format_game_title,
-        gym_study_game, parse_saved_reviews,
+        ActiveMasterSession, ActivePuzzle, MasterAudioNote, MasterPhase, PickerPositionState,
+        PuzzleMode, PuzzleSource, PuzzleStepResult, TrainState, TrainTab, export_review_pgn,
+        format_game_title, gym_study_game, parse_saved_reviews,
     },
     worker::{EngineEvent, EngineService},
 };
@@ -84,6 +85,11 @@ enum AppEvent {
         target_key: Vec<u8>,
         result: Result<(i64, chess::Game), String>,
     },
+    ExplorerGuessMasterGameLoaded {
+        target_fen: String,
+        fallback_side: String,
+        result: Result<(i64, chess::Game), String>,
+    },
     MastersPullProgress {
         generation: u64,
         progress: MastersSyncProgress,
@@ -99,6 +105,7 @@ enum AppEvent {
     PickerGamesDone {
         generation: u64,
         games: Vec<store::GameSummary>,
+        total: u64,
     },
     RecordDone {
         generation: u64,
@@ -228,10 +235,65 @@ enum AppEvent {
     PuzzlePackResetDone {
         result: Result<u64, String>,
     },
+    SuperwhisperReady {
+        shortcut: Option<String>,
+    },
+    DictationPhase {
+        generation: u64,
+        phase: String,
+    },
+    DictationDone {
+        generation: u64,
+        outcome: Result<superwhisper::DictationOutcome, String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum DictationTarget {
+    StudyComment {
+        node: usize,
+        baseline: String,
+    },
+    MasterNote {
+        session_id: String,
+        cursor: usize,
+        baseline: String,
+    },
+}
+
+impl DictationTarget {
+    fn is_study(&self) -> bool {
+        matches!(self, Self::StudyComment { .. })
+    }
+
+    fn is_master(&self) -> bool {
+        matches!(self, Self::MasterNote { .. })
+    }
+
+    fn same_slot(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::StudyComment { .. }, Self::StudyComment { .. }) => true,
+            (
+                Self::MasterNote {
+                    session_id: a,
+                    cursor: ca,
+                    ..
+                },
+                Self::MasterNote {
+                    session_id: b,
+                    cursor: cb,
+                    ..
+                },
+            ) => a == b && ca == cb,
+            _ => false,
+        }
+    }
 }
 
 struct AppRuntime {
     paths: AppPaths,
+    quiet: bool,
+    recent_toasts: RefCell<Vec<String>>,
     config: Rc<RefCell<AppConfig>>,
     theme: Option<ThemeController>,
     audio_player: AudioPlayer,
@@ -250,6 +312,12 @@ struct AppRuntime {
     job_cancel: Option<Arc<AtomicBool>>,
     gym_check_cancel: Arc<AtomicBool>,
     whisper_cancel: Arc<AtomicBool>,
+    superwhisper_exe: Option<PathBuf>,
+    superwhisper_shortcut: Option<String>,
+    dictation_gen: GenCounter,
+    dictation_cancel: Arc<AtomicBool>,
+    dictation_active: Option<(DictationTarget, String)>,
+    pending_dictation_insert: Option<(Instant, DictationTarget, String)>,
     record_gen: GenCounter,
     picker_gen: GenCounter,
     picker_cancel: Arc<AtomicBool>,
@@ -284,6 +352,13 @@ struct AppRuntime {
 
 impl AppRuntime {
     fn show_toast(&self, msg: &str) {
+        {
+            let mut log = self.recent_toasts.borrow_mut();
+            log.push(msg.to_string());
+            if log.len() > 32 {
+                log.remove(0);
+            }
+        }
         let toast = adw::Toast::builder().title(msg).use_markup(false).build();
         self.toast_overlay.add_toast(toast);
     }
@@ -411,6 +486,7 @@ impl AppRuntime {
         self.games_list_cancel.store(true, Ordering::Relaxed);
         self.gym_check_cancel.store(true, Ordering::Relaxed);
         self.whisper_cancel.store(true, Ordering::Relaxed);
+        self.cancel_active_dictation();
         self.voice_recorder.cancel();
         self.audio_player.stop_all();
         if let Some(flag) = self.job_cancel.take() {
@@ -497,7 +573,9 @@ impl AppRuntime {
     }
 
     fn play_move_sound(&self, is_capture: bool) {
-        if self.config.borrow().move_sound && std::env::var_os("OMARCHY_LOOK_SCREENSHOT").is_none()
+        if !self.quiet
+            && self.config.borrow().move_sound
+            && std::env::var_os("OMARCHY_LOOK_SCREENSHOT").is_none()
         {
             self.audio_player.play_move_tap(is_capture);
         }
@@ -515,6 +593,109 @@ impl AppRuntime {
             .filter(|p| p.is_file())
             .or_else(chess_audio::detect_whisper)?;
         Some(WhisperConfig::new(exe, model, cfg.whisper_language.clone()))
+    }
+
+    fn has_transcriber(&self) -> bool {
+        self.effective_whisper().is_some() || self.superwhisper_exe.is_some()
+    }
+
+    fn sync_dictation_ui(&self) {
+        let available = self.superwhisper_exe.is_some();
+        let shortcut = self.superwhisper_shortcut.as_deref();
+        let (study_phase, master_phase) = match &self.dictation_active {
+            Some((target, phase)) if target.is_study() => (phase.as_str(), "idle"),
+            Some((target, phase)) if target.is_master() => ("idle", phase.as_str()),
+            _ => ("idle", "idle"),
+        };
+        if let Some(ref sv) = self.study_view {
+            sv.set_dictation_ui(available, study_phase, shortcut);
+        }
+        if let Some(ref tv) = self.train_view {
+            tv.set_dictation_ui(available, master_phase, shortcut);
+        }
+    }
+
+    fn cancel_active_dictation(&mut self) {
+        self.pending_dictation_insert = None;
+        self.dictation_cancel.store(true, Ordering::Relaxed);
+        self.dictation_gen.bump();
+        if self.dictation_active.take().is_some()
+            && let Some(exe) = self.superwhisper_exe.clone()
+        {
+            thread::spawn(move || {
+                superwhisper::cancel_dictation(&exe);
+            });
+        }
+        self.sync_dictation_ui();
+    }
+
+    fn toggle_dictation(&mut self, target: DictationTarget) {
+        let Some(exe) = self.superwhisper_exe.clone() else {
+            self.show_toast("Superwhisper is not installed on this system.");
+            return;
+        };
+
+        // Clicking Stop on the currently recording textarea finishes recording and triggers transcription.
+        if let Some((active_target, phase)) = &mut self.dictation_active {
+            if active_target.same_slot(&target) {
+                if phase == "recording" {
+                    *phase = "transcribing".into();
+                    self.sync_dictation_ui();
+                    thread::spawn(move || {
+                        let _ = superwhisper::stop_dictation(&exe);
+                    });
+                }
+                return;
+            }
+            // Switching dictation to a different textarea cancels the previous session first.
+            self.cancel_active_dictation();
+        }
+
+        // Keep keyboard focus in the target GtkTextView so Superwhisper's native
+        // Wayland/fcitx5 text commit and AT-SPI cursor context target the right field.
+        match &target {
+            DictationTarget::StudyComment { .. } => {
+                if let Some(ref sv) = self.study_view {
+                    sv.focus_comment();
+                }
+            }
+            DictationTarget::MasterNote { .. } => {
+                if let Some(ref tv) = self.train_view {
+                    tv.focus_master_note();
+                }
+            }
+        }
+
+        self.pending_dictation_insert = None;
+        let generation = self.dictation_gen.bump();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dictation_cancel = Arc::clone(&cancel);
+        self.dictation_active = Some((target, "recording".into()));
+        self.sync_dictation_ui();
+
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let outcome = match superwhisper::start_dictation(&exe) {
+                Ok(session_id) => {
+                    let tx_phase = tx.clone();
+                    superwhisper::watch_until_done(&exe, session_id, &cancel, move |phase| {
+                        let ui_phase = match phase {
+                            "transcribing" | "processing" => "transcribing",
+                            _ => "recording",
+                        };
+                        let _ = tx_phase.send(AppEvent::DictationPhase {
+                            generation,
+                            phase: ui_phase.to_string(),
+                        });
+                    })
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(AppEvent::DictationDone {
+                generation,
+                outcome,
+            });
+        });
     }
 
     fn sync_repertoire(&self) {
@@ -547,7 +728,7 @@ impl AppRuntime {
                 &self.config.borrow(),
                 theme.palette(),
                 self.effective_engine().is_some(),
-                self.effective_whisper().is_some(),
+                self.has_transcriber(),
                 self.job.is_active(),
             );
         }
@@ -611,8 +792,7 @@ impl AppRuntime {
         }
 
         // Lichess Puzzles profile & offline pack stats
-        self.train.puzzle_profile =
-            puzzles::load_profile(&self.paths.database).unwrap_or_default();
+        self.train.puzzle_profile = puzzles::load_profile(&self.paths.database).unwrap_or_default();
         self.train.puzzle_pack = puzzles::pack_stats(&self.paths.database).unwrap_or_default();
         if !self.puzzles_source_initialized {
             self.puzzles_source_initialized = true;
@@ -631,27 +811,93 @@ impl AppRuntime {
         self.picker_cancel.store(true, Ordering::Relaxed);
         let Some(ref col) = self.train.picker_db else {
             self.train.picker_games.clear();
+            self.train.picker_total = 0;
+            self.train.picker_loading = false;
             return;
         };
         let generation = self.picker_gen.bump();
         let cancel = Arc::new(AtomicBool::new(false));
         self.picker_cancel = Arc::clone(&cancel);
+        self.train.picker_loading = true;
         let q = self.train.picker_query.trim();
+        let fen = self
+            .train
+            .picker_position
+            .is_filtered()
+            .then(|| self.train.picker_position.current_fen().to_string());
+        let (eco_from, eco_to) = self
+            .train
+            .picker_opening
+            .as_ref()
+            .map(|o| (Some(o.eco_from.clone()), Some(o.eco_to.clone())))
+            .unwrap_or((None, None));
         let filters = Filters {
             collection: col.clone(),
+            fen,
             games_only: true,
             query: (!q.is_empty()).then(|| q.to_string()),
+            eco_from,
+            eco_to,
             min_plies: Some(12),
             ..Default::default()
         };
         let db_path = self.paths.database.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let games = store::search(&db_path, &filters, cancel)
-                .map(|r| r.games)
-                .unwrap_or_default();
-            let _ = tx.send(AppEvent::PickerGamesDone { generation, games });
+            let (games, total) = store::search(&db_path, &filters, cancel)
+                .map(|r| (r.games, r.total))
+                .unwrap_or_else(|_| (Vec::new(), 0));
+            let _ = tx.send(AppEvent::PickerGamesDone {
+                generation,
+                games,
+                total,
+            });
         });
+    }
+
+    fn launch_guess_the_move(
+        &mut self,
+        game_id: i64,
+        game: chess::Game,
+        target_node: Option<usize>,
+        target_fen: Option<&str>,
+        side_pref: &str,
+        fallback_side: &str,
+    ) -> Result<(), String> {
+        self.cancel_active_dictation();
+        self.voice_recorder.cancel();
+        let now = chesscom::now();
+        let id = format!("gtm-{now}-{game_id}");
+        let secs = self.train.picker_seconds;
+        let start_m = self.train.picker_start_move;
+        let sess = if target_node.is_some_and(|n| n > 0) || target_fen.is_some() {
+            let ply =
+                ActiveMasterSession::find_position_ply(&game, target_node, target_fen).unwrap_or(0);
+            ActiveMasterSession::start_new_at_ply(
+                id,
+                game_id,
+                game,
+                side_pref,
+                fallback_side,
+                ply,
+                secs,
+                now,
+            )?
+        } else {
+            ActiveMasterSession::start_new(id, game_id, game, side_pref, start_m, secs, now)?
+        };
+        let rec = sess.to_record(now);
+        let _ = store::save_master_session(&self.paths.database, &rec);
+        self.train.active_master = Some(sess);
+        self.train.active_tab = TrainTab::GuessMove;
+        self.last_master_tick = Instant::now();
+        if !self.train_loaded {
+            self.refresh_train();
+        } else {
+            self.sync_train();
+        }
+        self.switch_hub(Hub::Train);
+        Ok(())
     }
 
     fn persist_active_master(&self) {
@@ -802,10 +1048,14 @@ impl AppRuntime {
         duration_secs: f64,
         in_history: bool,
     ) {
-        let Some(cfg) = self.effective_whisper() else {
-            self.show_toast("Configure whisper-cli and a GGML model in Preferences → Audio.");
+        let whisper_cfg = self.effective_whisper();
+        let sw_exe = self.superwhisper_exe.clone();
+        if whisper_cfg.is_none() && sw_exe.is_none() {
+            self.show_toast(
+                "Install Omarchy Superwhisper or configure whisper-cli in Preferences → Audio.",
+            );
             return;
-        };
+        }
         if !chess_audio::is_valid_recording_id(&recording_id) {
             self.show_toast("Invalid recording filename.");
             return;
@@ -819,8 +1069,14 @@ impl AppRuntime {
 
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = chess_audio::transcribe(&cfg, &wav_path, duration_secs, &cancel)
-                .map(|t| t.text.trim().to_string());
+            let res = if let Some(cfg) = whisper_cfg {
+                chess_audio::transcribe(&cfg, &wav_path, duration_secs, &cancel)
+                    .map(|t| t.text.trim().to_string())
+            } else if let Some(exe) = sw_exe {
+                superwhisper::transcribe_file(&exe, &wav_path, &cancel)
+            } else {
+                Err("No transcription backend available.".into())
+            };
             let _ = tx.send(AppEvent::TranscriptDone {
                 recording_id,
                 in_history,
@@ -1325,7 +1581,9 @@ impl AppRuntime {
                 let game = chess::parse_games(saved.pgn.as_bytes())
                     .ok()
                     .and_then(|mut gs| gs.drain(..).next())
-                    .unwrap_or_else(|| chess::Game::new(chess::START_FEN).expect("valid start FEN"));
+                    .unwrap_or_else(|| {
+                        chess::Game::new(chess::START_FEN).expect("valid start FEN")
+                    });
                 let saved_review = saved
                     .source_game_id
                     .and_then(|gid| personal_analysis::load(&db_path, gid).ok().flatten())
@@ -1349,7 +1607,8 @@ impl AppRuntime {
                     source_game_id: saved.source_game_id,
                     is_draft: saved.is_draft,
                 };
-                self.study.load_study(source, game, 0, saved_review, back_link);
+                self.study
+                    .load_study(source, game, 0, saved_review, back_link);
                 self.study.orientation = if played_black {
                     Orientation::Black
                 } else {
@@ -1973,7 +2232,8 @@ impl AppRuntime {
                         .nodes
                         .iter()
                         .position(|n| {
-                            chess::position_key(&n.fen).ok().as_deref() == Some(target_key.as_slice())
+                            chess::position_key(&n.fen).ok().as_deref()
+                                == Some(target_key.as_slice())
                         })
                         .unwrap_or(0);
                     self.refresh_databases();
@@ -1990,6 +2250,26 @@ impl AppRuntime {
                     self.study.active_tab = StudyTab::Moves;
                     self.on_position_changed(true, false);
                     self.show_toast("Loaded master game (saved to Lichess Masters).");
+                }
+                Err(err) => self.show_toast(&format!("Could not load master game: {err}")),
+            },
+            AppEvent::ExplorerGuessMasterGameLoaded {
+                target_fen,
+                fallback_side,
+                result,
+            } => match result {
+                Ok((game_id, game)) => {
+                    self.refresh_databases();
+                    if let Err(err) = self.launch_guess_the_move(
+                        game_id,
+                        game,
+                        None,
+                        Some(&target_fen),
+                        "winner",
+                        &fallback_side,
+                    ) {
+                        self.show_toast(&err);
+                    }
                 }
                 Err(err) => self.show_toast(&format!("Could not load master game: {err}")),
             },
@@ -2010,9 +2290,15 @@ impl AppRuntime {
                     self.refresh_banner();
                 }
             }
-            AppEvent::PickerGamesDone { generation, games } => {
+            AppEvent::PickerGamesDone {
+                generation,
+                games,
+                total,
+            } => {
                 if self.picker_gen.is_current(generation) {
                     self.train.picker_games = games;
+                    self.train.picker_total = total;
+                    self.train.picker_loading = false;
                     if self.train_loaded {
                         self.sync_train();
                     }
@@ -2162,9 +2448,7 @@ impl AppRuntime {
                     {
                         self.trigger_explorer();
                     }
-                    self.show_toast(&format!(
-                        "Reset Lichess Masters ({deleted} games removed)."
-                    ));
+                    self.show_toast(&format!("Reset Lichess Masters ({deleted} games removed)."));
                 }
                 Err(err) => self.show_toast(&format!("Could not reset Lichess Masters: {err}")),
             },
@@ -2181,7 +2465,13 @@ impl AppRuntime {
                         if self.train_loaded {
                             self.refresh_train();
                         }
-                        if stats.imported > 0 || self.games.databases.iter().any(|(n, _)| n == lichess::MASTERS_COLLECTION) {
+                        if stats.imported > 0
+                            || self
+                                .games
+                                .databases
+                                .iter()
+                                .any(|(n, _)| n == lichess::MASTERS_COLLECTION)
+                        {
                             if self.current_hub() == Hub::Games {
                                 self.games.filters.database =
                                     Some(lichess::MASTERS_COLLECTION.to_string());
@@ -2769,11 +3059,565 @@ impl AppRuntime {
                 }
                 self.sync_train();
             }
+            AppEvent::SuperwhisperReady { shortcut } => {
+                self.superwhisper_shortcut = shortcut;
+                self.sync_dictation_ui();
+            }
+            AppEvent::DictationPhase { generation, phase } => {
+                if !self.dictation_gen.is_current(generation) {
+                    return;
+                }
+                if let Some((_, ref mut cur)) = self.dictation_active
+                    && *cur != phase
+                {
+                    *cur = phase;
+                    self.sync_dictation_ui();
+                }
+            }
+            AppEvent::DictationDone {
+                generation,
+                outcome,
+            } => {
+                if !self.dictation_gen.is_current(generation) {
+                    return;
+                }
+                let active = self.dictation_active.take();
+                self.sync_dictation_ui();
+                match outcome {
+                    Ok(res) if res.cancelled => {}
+                    Ok(res) if res.error.is_some() => {
+                        if let Some(err) = res.error {
+                            self.show_toast(&format!("Superwhisper: {err}"));
+                        }
+                    }
+                    Ok(res) => {
+                        if let (Some((target, _)), Some(text)) = (active, res.text) {
+                            // Give Superwhisper's native Wayland/fcitx5 commit or auto-paste
+                            // a brief moment to land before falling back to direct buffer insert.
+                            self.pending_dictation_insert =
+                                Some((Instant::now() + Duration::from_millis(240), target, text));
+                        }
+                    }
+                    Err(err) => self.show_toast(&format!("Superwhisper: {err}")),
+                }
+            }
         }
     }
 }
 
+/// Live handle to a built `chess-study` GTK 4 / Libadwaita window, used by
+/// in-app user-flow integration tests to inspect real widget/app state, drive
+/// keyboard/board interactions, and shut down cleanly without leaking threads.
+pub struct AppHandle {
+    window: adw::ApplicationWindow,
+    rt: Rc<RefCell<AppRuntime>>,
+    closed: Rc<Cell<bool>>,
+}
+
+impl AppHandle {
+    pub fn window(&self) -> &adw::ApplicationWindow {
+        &self.window
+    }
+
+    pub fn press_key(&self, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+        handle_window_key(&self.rt, &self.window, key, mods)
+    }
+
+    pub fn current_hub(&self) -> Hub {
+        self.rt.borrow().current_hub()
+    }
+
+    pub fn switch_hub(&self, hub: Hub) {
+        self.rt.borrow().switch_hub(hub);
+    }
+
+    pub fn study_fen(&self) -> String {
+        self.rt.borrow().study.current_fen().to_string()
+    }
+
+    pub fn study_node(&self) -> usize {
+        self.rt.borrow().study.current_node
+    }
+
+    pub fn study_nodes_len(&self) -> usize {
+        self.rt.borrow().study.game.nodes.len()
+    }
+
+    pub fn study_san(&self) -> String {
+        let r = self.rt.borrow();
+        r.study
+            .game
+            .nodes
+            .get(r.study.current_node)
+            .map(|n| n.san.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn study_tab(&self) -> StudyTab {
+        self.rt.borrow().study.active_tab
+    }
+
+    pub fn study_orientation(&self) -> Orientation {
+        self.rt.borrow().study.orientation
+    }
+
+    pub fn study_comment(&self) -> String {
+        self.rt.borrow().study.current_comment().to_string()
+    }
+
+    pub fn study_eval_bar(&self) -> bool {
+        self.rt.borrow().study.show_eval_bar
+    }
+
+    pub fn study_draw_mode(&self) -> bool {
+        self.rt.borrow().study.draw_mode
+    }
+
+    pub fn study_inline_comments(&self) -> bool {
+        self.rt.borrow().study.show_inline_comments
+    }
+
+    pub fn study_game_id(&self) -> Option<i64> {
+        self.rt.borrow().study.game_id
+    }
+
+    pub fn study_source(&self) -> Option<(i64, String, bool)> {
+        self.rt
+            .borrow()
+            .study
+            .study_source
+            .as_ref()
+            .map(|s| (s.id, s.title.clone(), s.is_draft))
+    }
+
+    pub fn study_linked_study(&self) -> Option<(i64, String)> {
+        self.rt.borrow().study.linked_study.clone()
+    }
+
+    pub fn study_back_label(&self) -> Option<String> {
+        self.rt
+            .borrow()
+            .study
+            .back_link
+            .as_ref()
+            .map(|b| b.label.clone())
+    }
+
+    pub fn study_nags(&self) -> Vec<u8> {
+        let r = self.rt.borrow();
+        r.study
+            .game
+            .nodes
+            .get(r.study.current_node)
+            .map(|n| n.nags.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn study_annotations(
+        &self,
+    ) -> (
+        Vec<chess_state::board::Highlight>,
+        Vec<chess_state::board::Arrow>,
+    ) {
+        let r = self.rt.borrow();
+        (
+            r.study.interaction.highlights.clone(),
+            r.study.interaction.arrows.clone(),
+        )
+    }
+
+    pub fn study_engine_enabled(&self) -> bool {
+        self.rt.borrow().study.engine_enabled
+    }
+
+    pub fn study_engine_best(&self) -> Option<String> {
+        self.rt
+            .borrow()
+            .study
+            .engine_result
+            .as_ref()
+            .map(|res| res.best_move.clone())
+    }
+
+    pub fn study_engine_lines_len(&self) -> usize {
+        self.rt
+            .borrow()
+            .study
+            .engine_result
+            .as_ref()
+            .map(|res| {
+                res.variations
+                    .len()
+                    .max(usize::from(!res.best_move.is_empty()))
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn study_play_vs_engine_active(&self) -> bool {
+        self.rt.borrow().study.play_vs_engine.is_some()
+    }
+
+    pub fn study_review_moments_len(&self) -> usize {
+        self.rt
+            .borrow()
+            .study
+            .review_summary
+            .as_ref()
+            .map(|s| s.key_moments.len())
+            .unwrap_or(0)
+    }
+
+    pub fn study_explorer_total(&self) -> Option<u64> {
+        self.rt
+            .borrow()
+            .study
+            .explorer_result
+            .as_ref()
+            .map(|res| res.total)
+    }
+
+    pub fn study_board_focusable(&self) -> bool {
+        self.rt
+            .borrow()
+            .study_view
+            .as_ref()
+            .is_some_and(|v| v.board().widget().is_focusable())
+    }
+
+    pub fn study_board_is_promotion_open(&self) -> bool {
+        self.rt
+            .borrow()
+            .study_view
+            .as_ref()
+            .is_some_and(|v| v.board().is_promotion_open())
+    }
+
+    pub fn click_study_square(&self, sq: chess_state::board::Square) {
+        let view = self.rt.borrow().study_view.clone();
+        if let Some(v) = view {
+            v.board().click_square(sq);
+        }
+    }
+
+    pub fn select_study_promotion(&self, role: chess_state::board::PieceRole) -> bool {
+        let view = self.rt.borrow().study_view.clone();
+        view.is_some_and(|v| v.board().select_promotion(role))
+    }
+
+    pub fn right_drag_study_squares(
+        &self,
+        from: chess_state::board::Square,
+        to: chess_state::board::Square,
+        color: chess_state::board::AnnotationColor,
+    ) {
+        let view = self.rt.borrow().study_view.clone();
+        if let Some(v) = view {
+            v.board().right_drag_squares(from, to, color);
+        }
+    }
+
+    pub fn trigger_study_action(&self, action: StudyAction) {
+        handle_study_action(&self.rt, action);
+    }
+
+    pub fn studies_count(&self) -> usize {
+        self.rt.borrow().studies.items.len()
+    }
+
+    pub fn studies_filtered_count(&self) -> usize {
+        self.rt.borrow().studies.filtered().len()
+    }
+
+    pub fn games_tab(&self) -> GamesTab {
+        self.rt.borrow().games.active_tab
+    }
+
+    pub fn games_total(&self) -> u64 {
+        self.rt
+            .borrow()
+            .games
+            .search_result
+            .as_ref()
+            .map(|r| r.total)
+            .unwrap_or(0)
+    }
+
+    pub fn games_rows_len(&self) -> usize {
+        self.rt
+            .borrow()
+            .games
+            .search_result
+            .as_ref()
+            .map(|r| r.games.len())
+            .unwrap_or(0)
+    }
+
+    pub fn games_selected_len(&self) -> usize {
+        self.rt.borrow().games.selected_ids.len()
+    }
+
+    pub fn games_has_stats(&self) -> bool {
+        self.rt.borrow().games.stats_json.is_some()
+    }
+
+    pub fn games_has_insights(&self) -> bool {
+        self.rt.borrow().games.insights.is_some()
+    }
+
+    pub fn games_insights_mistakes_len(&self) -> usize {
+        self.rt
+            .borrow()
+            .games
+            .insights
+            .as_ref()
+            .map(|i| i.patterns.len())
+            .unwrap_or(0)
+    }
+
+    pub fn games_scout_reports_len(&self) -> usize {
+        self.rt.borrow().games.scout_reports.len()
+    }
+
+    pub fn games_scout_loaded(&self) -> bool {
+        self.rt.borrow().games.scout_report.is_some()
+    }
+
+    pub fn games_filter_chips_len(&self) -> usize {
+        self.rt.borrow().games.filters.active_chips().len()
+    }
+
+    pub fn trigger_pgn_import(&self, path: PathBuf, collection: String) {
+        self.rt.borrow_mut().start_pgn_import(path, collection);
+    }
+
+    pub fn trigger_games_action(&self, action: GamesAction) {
+        handle_games_action(&self.rt, action);
+    }
+
+    pub fn train_tab(&self) -> TrainTab {
+        self.rt.borrow().train.active_tab
+    }
+
+    pub fn train_gym_state(&self) -> Option<(String, String, Option<usize>)> {
+        let r = self.rt.borrow();
+        r.train
+            .active_attempt
+            .as_ref()
+            .map(|a| (a.mode.clone(), a.state.clone(), r.train.gym_solution_node))
+    }
+
+    pub fn train_gym_eval_bar_shown(&self) -> bool {
+        self.rt
+            .borrow()
+            .train_view
+            .as_ref()
+            .is_some_and(|v| v.gym_board().is_eval_bar_shown())
+    }
+
+    pub fn click_gym_square(&self, sq: chess_state::board::Square) {
+        let view = self.rt.borrow().train_view.clone();
+        if let Some(v) = view {
+            v.gym_board().click_square(sq);
+        }
+    }
+
+    pub fn train_puzzle_summary(&self) -> Option<(String, bool, usize, Option<usize>)> {
+        let r = self.rt.borrow();
+        r.train.active_puzzle.as_ref().map(|ap| {
+            (
+                ap.puzzle.id.clone(),
+                ap.is_complete(),
+                ap.step,
+                ap.solution_cursor,
+            )
+        })
+    }
+
+    pub fn train_puzzle_next_uci(&self) -> Option<String> {
+        let r = self.rt.borrow();
+        r.train
+            .active_puzzle
+            .as_ref()
+            .and_then(|ap| ap.puzzle.solution.get(ap.step).cloned())
+    }
+
+    pub fn train_puzzle_rating(&self) -> (i64, u64, u64) {
+        let r = self.rt.borrow();
+        (
+            r.train.puzzle_profile.rounded_rating(),
+            r.train.puzzle_profile.solved,
+            r.train.puzzle_profile.streak,
+        )
+    }
+
+    pub fn click_puzzle_square(&self, sq: chess_state::board::Square) {
+        let view = self.rt.borrow().train_view.clone();
+        if let Some(v) = view {
+            v.puzzle_board().click_square(sq);
+        }
+    }
+
+    pub fn train_master_phase(&self) -> Option<(String, usize, usize)> {
+        let r = self.rt.borrow();
+        r.train.active_master.as_ref().map(|m| {
+            let phase = match m.phase {
+                MasterPhase::Choosing => "choosing",
+                MasterPhase::Explaining { .. } => "explaining",
+                MasterPhase::Revealed => "revealed",
+                MasterPhase::Complete => "complete",
+            };
+            (phase.to_string(), m.cursor, m.entries.len())
+        })
+    }
+
+    pub fn train_master_expected_uci(&self) -> Option<String> {
+        let r = self.rt.borrow();
+        let ms = r.train.active_master.as_ref()?;
+        let nid = *ms.mainline.get(ms.cursor + 1)?;
+        ms.game.nodes.get(nid).map(|n| n.uci.clone())
+    }
+
+    pub fn train_has_resumable_master(&self) -> bool {
+        self.rt.borrow().train.resumable_session.is_some()
+    }
+
+    pub fn train_history_len(&self) -> usize {
+        self.rt.borrow().train.reviews.len()
+    }
+
+    pub fn click_master_square(&self, sq: chess_state::board::Square) {
+        let view = self.rt.borrow().train_view.clone();
+        if let Some(v) = view {
+            v.master_board().click_square(sq);
+        }
+    }
+
+    pub fn click_picker_square(&self, sq: chess_state::board::Square) {
+        let view = self.rt.borrow().train_view.clone();
+        if let Some(v) = view {
+            v.picker_board().click_square(sq);
+        }
+    }
+
+    pub fn trigger_train_action(&self, action: TrainAction) {
+        handle_train_action(&self.rt, action);
+    }
+
+    pub fn repertoire_chapters_len(&self) -> usize {
+        self.rt.borrow().repertoire.chapters.len()
+    }
+
+    pub fn repertoire_current_node(&self) -> usize {
+        self.rt.borrow().repertoire.current_node
+    }
+
+    pub fn repertoire_drill_state(&self) -> Option<(usize, usize, bool, Option<String>)> {
+        let r = self.rt.borrow();
+        r.repertoire.drill.as_ref().map(|d| {
+            let expected = d.current().and_then(|p| p.expected_ucis.first().cloned());
+            (d.cursor, d.prompts.len(), d.is_complete(), expected)
+        })
+    }
+
+    pub fn click_repertoire_square(&self, sq: chess_state::board::Square) {
+        let view = self.rt.borrow().repertoire_view.clone();
+        if let Some(v) = view {
+            v.board().click_square(sq);
+        }
+    }
+
+    pub fn trigger_repertoire_action(&self, action: RepertoireAction) {
+        handle_repertoire_action(&self.rt, action);
+    }
+
+    pub fn set_layout_for_size(&self, w: i32, h: i32) {
+        self.window.set_default_size(w, h);
+        self.window.allocate(w, h, -1, None);
+        let r = self.rt.borrow();
+        if let Some(ref sv) = r.study_view {
+            sv.set_layout_width(w <= 760, w <= 1100);
+        }
+        if let Some(ref stv) = r.studies_view {
+            stv.set_narrow(w <= 760);
+        }
+        if let Some(ref gv) = r.games_view {
+            gv.set_narrow(w <= 760);
+        }
+        if let Some(ref tv) = r.train_view {
+            tv.set_layout(w <= 760, w <= 1100);
+        }
+        if let Some(ref rv) = r.repertoire_view {
+            rv.set_layout(w <= 760, w <= 1100);
+        }
+    }
+
+    pub fn job_is_active(&self) -> bool {
+        self.rt.borrow().job.is_active()
+    }
+
+    pub fn config_snapshot(&self) -> AppConfig {
+        self.rt.borrow().config.borrow().clone()
+    }
+
+    pub fn flush_pending_saves(&self) {
+        let mut r = self.rt.borrow_mut();
+        if r.pending_config_save_at.is_some() {
+            r.save_config_now();
+        }
+        if r.pending_game_save_at.is_some() {
+            r.flush_game_save();
+        }
+    }
+
+    pub fn recent_toasts(&self) -> Vec<String> {
+        self.rt.borrow().recent_toasts.borrow().clone()
+    }
+
+    pub fn clear_toasts(&self) {
+        self.rt.borrow().recent_toasts.borrow_mut().clear();
+    }
+
+    pub fn close(&self) {
+        if !self.closed.replace(true) {
+            self.rt.borrow_mut().shutdown();
+        }
+        if let Some(dialog) = self.window.visible_dialog() {
+            dialog.force_close();
+        }
+        self.window.close();
+    }
+}
+
+impl Drop for AppHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning: Option<String>) {
+    let _ = build_window_inner(gtk_app, paths, startup_warning, false);
+}
+
+pub fn build_window_handle(
+    gtk_app: &adw::Application,
+    paths: AppPaths,
+    startup_warning: Option<String>,
+    quiet: bool,
+) -> AppHandle {
+    let (window, rt, closed) = build_window_inner(gtk_app, paths, startup_warning, quiet);
+    AppHandle { window, rt, closed }
+}
+
+fn build_window_inner(
+    gtk_app: &adw::Application,
+    paths: AppPaths,
+    startup_warning: Option<String>,
+    quiet: bool,
+) -> (
+    adw::ApplicationWindow,
+    Rc<RefCell<AppRuntime>>,
+    Rc<Cell<bool>>,
+) {
     let config = Rc::new(RefCell::new(AppConfig::load(&paths.config_file)));
     let theme = ThemeController::install(config.borrow().theme_mode);
     let assets = Rc::new(RefCell::new(AssetCache::new(paths.clone())));
@@ -2889,6 +3733,8 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
     let voice_recorder = VoiceRecorderController::new(paths.audio_dir.clone());
     let rt = Rc::new(RefCell::new(AppRuntime {
         paths,
+        quiet,
+        recent_toasts: RefCell::new(Vec::new()),
         config: Rc::clone(&config),
         theme: Some(theme),
         audio_player,
@@ -2898,7 +3744,11 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         studies_loaded: false,
         games: GamesState::default(),
         games_loaded: false,
-        train: TrainState::new(),
+        train: {
+            let mut t = TrainState::new();
+            t.picker_seconds = config.borrow().guess_think_seconds;
+            t
+        },
         train_loaded: false,
         repertoire: RepertoireState::default(),
         repertoire_loaded: false,
@@ -2907,6 +3757,12 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         job_cancel: None,
         gym_check_cancel: Arc::new(AtomicBool::new(false)),
         whisper_cancel: Arc::new(AtomicBool::new(false)),
+        superwhisper_exe: superwhisper::detect_superwhisper(),
+        superwhisper_shortcut: None,
+        dictation_gen: GenCounter::default(),
+        dictation_cancel: Arc::new(AtomicBool::new(false)),
+        dictation_active: None,
+        pending_dictation_insert: None,
         record_gen: GenCounter::default(),
         picker_gen: GenCounter::default(),
         picker_cancel: Arc::new(AtomicBool::new(false)),
@@ -3080,6 +3936,7 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
                         }
                     }
                     "train" if r.train_view.is_some() => {
+                        r.last_master_tick = Instant::now();
                         if !r.train_loaded {
                             r.refresh_train();
                         } else {
@@ -3215,253 +4072,16 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         banner_stop.connect_clicked(move |_| rt.borrow_mut().stop_active_job());
     }
 
-    // Global & Study keyboard shortcuts
+    // Global & Study keyboard shortcuts (Capture phase so move-stepping arrows
+    // always navigate moves even when a non-text widget like a button or list
+    // holds focus, while still yielding to dialogs, popovers, and text inputs).
     let key_ctrl = gtk::EventControllerKey::new();
+    key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
     {
         let rt = Rc::clone(&rt);
         let win = window.clone();
-        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
-            // Do not stack duplicate modals or hijack keys while an AdwDialog is open.
-            if win.visible_dialog().is_some() {
-                return glib::Propagation::Proceed;
-            }
-            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
-            let other_mod = mods.intersects(
-                gdk::ModifierType::ALT_MASK
-                    | gdk::ModifierType::SUPER_MASK
-                    | gdk::ModifierType::META_MASK,
-            );
-            if other_mod {
-                return glib::Propagation::Proceed;
-            }
-            if ctrl {
-                match key {
-                    gdk::Key::k | gdk::Key::K => {
-                        open_palette(&rt);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::comma => {
-                        open_settings(&rt);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::_1 => {
-                        rt.borrow().switch_hub(Hub::Study);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::_2 => {
-                        rt.borrow().switch_hub(Hub::Studies);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::_3 => {
-                        rt.borrow().switch_hub(Hub::Games);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::_4 => {
-                        rt.borrow().switch_hub(Hub::Train);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::_5 => {
-                        rt.borrow().switch_hub(Hub::Repertoire);
-                        return glib::Propagation::Stop;
-                    }
-                    _ => return glib::Propagation::Proceed,
-                }
-            }
-
-            if is_typing_focus(&win) {
-                if key == gdk::Key::Escape {
-                    gtk::prelude::GtkWindowExt::set_focus(&win, gtk::Widget::NONE);
-                    return glib::Propagation::Stop;
-                }
-                return glib::Propagation::Proceed;
-            }
-
-            if key == gdk::Key::question {
-                palette::show_shortcuts_dialog(&win);
-                return glib::Propagation::Stop;
-            }
-
-            let hub = rt.borrow().current_hub();
-            if hub == Hub::Studies && key == gdk::Key::slash {
-                if let Some(ref stv) = rt.borrow().studies_view {
-                    stv.focus_search();
-                }
-                return glib::Propagation::Stop;
-            }
-            if hub == Hub::Games && key == gdk::Key::slash {
-                if let Some(ref gv) = rt.borrow().games_view {
-                    gv.focus_search();
-                }
-                return glib::Propagation::Stop;
-            }
-            if hub == Hub::Train && rt.borrow().train.active_tab == TrainTab::Puzzles {
-                let (is_complete, can_next) = {
-                    let r = rt.borrow();
-                    let comp = r
-                        .train
-                        .active_puzzle
-                        .as_ref()
-                        .is_some_and(|ap| ap.is_complete());
-                    let next = !r.train.puzzle_loading
-                        && r.train.active_puzzle.as_ref().is_some_and(|ap| {
-                            ap.is_complete()
-                                || matches!(
-                                    ap.phase,
-                                    chess_state::train::PuzzlePhase::Failed { .. }
-                                )
-                        });
-                    (comp, next)
-                };
-                match key {
-                    gdk::Key::Left if is_complete => {
-                        handle_train_action(&rt, TrainAction::PuzzleStepSolution(-1));
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::Right if is_complete => {
-                        handle_train_action(&rt, TrainAction::PuzzleStepSolution(1));
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::space | gdk::Key::Return if can_next => {
-                        handle_train_action(&rt, TrainAction::PuzzleLoadNext);
-                        return glib::Propagation::Stop;
-                    }
-                    _ => {}
-                }
-            }
-            if hub == Hub::Repertoire && rt.borrow().repertoire.drill.is_none() {
-                match key {
-                    gdk::Key::Left | gdk::Key::h | gdk::Key::H => {
-                        handle_repertoire_action(&rt, RepertoireAction::StepPrev);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::Right | gdk::Key::l | gdk::Key::L => {
-                        handle_repertoire_action(&rt, RepertoireAction::StepNext);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::Home => {
-                        handle_repertoire_action(&rt, RepertoireAction::StepFirst);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::End => {
-                        handle_repertoire_action(&rt, RepertoireAction::StepLast);
-                        return glib::Propagation::Stop;
-                    }
-                    _ => {}
-                }
-            }
-            if hub != Hub::Study {
-                return glib::Propagation::Proceed;
-            }
-
-            let board_focused = rt
-                .borrow()
-                .study_view
-                .as_ref()
-                .is_some_and(|v| v.board_has_focus());
-
-            match key {
-                gdk::Key::Escape => {
-                    if rt.borrow().study.draw_mode {
-                        handle_study_action(&rt, StudyAction::ToggleDrawMode(false));
-                        return glib::Propagation::Stop;
-                    }
-                    let consumed = rt
-                        .borrow()
-                        .study_view
-                        .as_ref()
-                        .is_some_and(|v| v.escape_board_layer());
-                    if consumed {
-                        return glib::Propagation::Stop;
-                    }
-                }
-                gdk::Key::c if !ctrl && !other_mod => {
-                    let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
-                    if shift {
-                        handle_study_action(&rt, StudyAction::ToggleInlineComments);
-                    } else {
-                        handle_study_action(&rt, StudyAction::SwitchTab(StudyTab::Moves));
-                        if let Some(ref sv) = rt.borrow().study_view {
-                            sv.focus_comment();
-                        }
-                    }
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::C if !ctrl && !other_mod => {
-                    handle_study_action(&rt, StudyAction::ToggleInlineComments);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::d | gdk::Key::D if !ctrl && !other_mod => {
-                    let next = !rt.borrow().study.draw_mode;
-                    handle_study_action(&rt, StudyAction::ToggleDrawMode(next));
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::space if !board_focused && !ctrl && !other_mod => {
-                    handle_study_action(&rt, StudyAction::PlayBestEngineMove);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::f | gdk::Key::F => {
-                    handle_study_action(&rt, StudyAction::FlipBoard);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::e | gdk::Key::E => {
-                    let next = !rt.borrow().study.engine_enabled;
-                    handle_study_action(&rt, StudyAction::EngineToggle(next));
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::h | gdk::Key::H => {
-                    handle_study_action(&rt, StudyAction::StepPrev);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::l | gdk::Key::L => {
-                    handle_study_action(&rt, StudyAction::StepNext);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::Left if !board_focused => {
-                    if mods.contains(gdk::ModifierType::SHIFT_MASK) {
-                        handle_study_action(&rt, StudyAction::ExitVariation);
-                    } else {
-                        handle_study_action(&rt, StudyAction::StepPrev);
-                    }
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::Right if !board_focused => {
-                    if mods.contains(gdk::ModifierType::SHIFT_MASK) {
-                        handle_study_action(&rt, StudyAction::EnterVariation);
-                    } else {
-                        handle_study_action(&rt, StudyAction::StepNext);
-                    }
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::Home => {
-                    handle_study_action(&rt, StudyAction::StepFirst);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::End => {
-                    handle_study_action(&rt, StudyAction::StepLast);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::Up if !board_focused => {
-                    let cycled = rt.borrow_mut().study.cycle_variation(-1);
-                    if cycled {
-                        rt.borrow_mut().on_position_changed(false, false);
-                    } else {
-                        handle_study_action(&rt, StudyAction::StepFirst);
-                    }
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::Down if !board_focused => {
-                    let cycled = rt.borrow_mut().study.cycle_variation(1);
-                    if cycled {
-                        rt.borrow_mut().on_position_changed(false, false);
-                    } else {
-                        handle_study_action(&rt, StudyAction::StepLast);
-                    }
-                    return glib::Propagation::Stop;
-                }
-                _ => {}
-            }
-            glib::Propagation::Proceed
-        });
+        key_ctrl
+            .connect_key_pressed(move |_, key, _, mods| handle_window_key(&rt, &win, key, mods));
     }
     window.add_controller(key_ctrl);
 
@@ -3520,7 +4140,7 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         });
     }
 
-    // Initial database list, gentle rail eval warmup, & UI render
+    // Initial database list, gentle rail eval warmup, Superwhisper detection, & UI render
     {
         let mut r = rt.borrow_mut();
         r.refresh_databases();
@@ -3528,6 +4148,20 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
             r.pending_rail_at = Some(Instant::now() + Duration::from_millis(120));
         }
         r.sync_study(SyncFlags::ALL);
+        r.sync_dictation_ui();
+        if !r.quiet
+            && std::env::var_os("OMARCHY_LOOK_SCREENSHOT").is_none()
+            && let Some(exe) = r.superwhisper_exe.clone()
+        {
+            let tx = r.tx.clone();
+            thread::spawn(move || {
+                if let Ok(st) = superwhisper::query_status(&exe) {
+                    let _ = tx.send(AppEvent::SuperwhisperReady {
+                        shortcut: st.toggle_shortcut,
+                    });
+                }
+            });
+        }
     }
 
     // Main-thread event pump (async worker messages, live Omarchy theme reload, debounces)
@@ -3538,83 +4172,105 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
             if closed.get() {
                 return glib::ControlFlow::Break;
             }
-            let mut r = rt.borrow_mut();
-            let theme_changed = r.theme.as_mut().is_some_and(ThemeController::poll_update);
-            if theme_changed {
-                r.sync_study(SyncFlags::THEME);
-                r.sync_games(GamesSyncFlags::ALL);
-                if r.train_loaded {
-                    r.sync_train();
-                }
-                if r.repertoire_loaded {
-                    r.sync_repertoire();
-                }
-            }
-            let now = Instant::now();
-            // Live ~30 Hz voice recorder RMS peak meter update
-            if r.voice_recorder.is_recording() {
-                let (active, lvl, secs) = r.voice_recorder.poll_meter();
-                r.train.recording_active = active;
-                r.train.recording_level = lvl;
-                r.train.recording_secs = secs;
-                if let (Some(tv), Some(theme)) = (&r.train_view, &r.theme) {
-                    tv.update_meter(active, lvl, secs, theme.palette());
-                }
-            }
-            // 1 Hz Guess-the-Move thinking countdown timer
-            if now.duration_since(r.last_master_tick) >= Duration::from_secs(1) {
-                r.last_master_tick = now;
-                if let Some(ref mut ms) = r.train.active_master
-                    && matches!(ms.phase, MasterPhase::Choosing)
-                    && ms.seconds_left > 0
-                {
-                    ms.seconds_left -= 1;
-                    let left = ms.seconds_left;
-                    if let Some(ref tv) = r.train_view {
-                        tv.update_timer_label(left);
+            let mut deferred_dictation: Option<(DictationTarget, String)> = None;
+            {
+                let mut r = rt.borrow_mut();
+                let theme_changed = r.theme.as_mut().is_some_and(ThemeController::poll_update);
+                if theme_changed {
+                    r.sync_study(SyncFlags::THEME);
+                    r.sync_games(GamesSyncFlags::ALL);
+                    if r.train_loaded {
+                        r.sync_train();
+                    }
+                    if r.repertoire_loaded {
+                        r.sync_repertoire();
                     }
                 }
-            }
-            if let Some(deadline) = r.pending_rail_at
-                && now >= deadline
-            {
-                r.trigger_rail_now();
-            }
-            if let Some(deadline) = r.pending_explorer_at
-                && now >= deadline
-            {
-                r.trigger_explorer();
-            }
-            if let Some(deadline) = r.pending_games_search_at
-                && now >= deadline
-            {
-                r.pending_games_search_at = None;
-                match r.games.active_tab {
-                    GamesTab::Games => r.trigger_games_list(),
-                    GamesTab::Openings => r.sync_games(GamesSyncFlags {
-                        openings: true,
-                        filters: true,
-                        ..GamesSyncFlags::CHROME_ONLY
-                    }),
-                    _ => {}
+                let now = Instant::now();
+                // Live ~30 Hz voice recorder RMS peak meter update
+                if r.voice_recorder.is_recording() {
+                    let (active, lvl, secs) = r.voice_recorder.poll_meter();
+                    r.train.recording_active = active;
+                    r.train.recording_level = lvl;
+                    r.train.recording_secs = secs;
+                    if let (Some(tv), Some(theme)) = (&r.train_view, &r.theme) {
+                        tv.update_meter(active, lvl, secs, theme.palette());
+                    }
+                }
+                // 1 Hz Guess-the-Move thinking countdown timer (only ticks while actively viewing Guess the Move)
+                if now.duration_since(r.last_master_tick) >= Duration::from_secs(1) {
+                    r.last_master_tick = now;
+                    let viewing_guess =
+                        r.current_hub() == Hub::Train && r.train.active_tab == TrainTab::GuessMove;
+                    let unlocked_now = if viewing_guess
+                        && let Some(ref mut ms) = r.train.active_master
+                        && matches!(ms.phase, MasterPhase::Choosing)
+                        && ms.seconds_left > 0
+                    {
+                        ms.seconds_left -= 1;
+                        let left = ms.seconds_left;
+                        if let Some(ref tv) = r.train_view {
+                            tv.update_timer_label(left);
+                        }
+                        left == 0
+                    } else {
+                        false
+                    };
+                    if unlocked_now {
+                        r.play_move_sound(false);
+                        r.sync_train();
+                    }
+                }
+                if let Some(deadline) = r.pending_rail_at
+                    && now >= deadline
+                {
+                    r.trigger_rail_now();
+                }
+                if let Some(deadline) = r.pending_explorer_at
+                    && now >= deadline
+                {
+                    r.trigger_explorer();
+                }
+                if let Some(deadline) = r.pending_games_search_at
+                    && now >= deadline
+                {
+                    r.pending_games_search_at = None;
+                    match r.games.active_tab {
+                        GamesTab::Games => r.trigger_games_list(),
+                        GamesTab::Openings => r.sync_games(GamesSyncFlags {
+                            openings: true,
+                            filters: true,
+                            ..GamesSyncFlags::CHROME_ONLY
+                        }),
+                        _ => {}
+                    }
+                }
+                if let Some(deadline) = r.pending_config_save_at
+                    && now >= deadline
+                {
+                    r.save_config_now();
+                }
+                if let Some(deadline) = r.pending_game_save_at
+                    && now >= deadline
+                {
+                    r.flush_game_save();
+                }
+                if let Some((deadline, _, _)) = &r.pending_dictation_insert
+                    && now >= *deadline
+                    && let Some((_, target, text)) = r.pending_dictation_insert.take()
+                {
+                    deferred_dictation = Some((target, text));
+                }
+                let mut drained = Vec::new();
+                while let Ok(ev) = rx.try_recv() {
+                    drained.push(ev);
+                }
+                for ev in drained {
+                    r.handle_event(ev);
                 }
             }
-            if let Some(deadline) = r.pending_config_save_at
-                && now >= deadline
-            {
-                r.save_config_now();
-            }
-            if let Some(deadline) = r.pending_game_save_at
-                && now >= deadline
-            {
-                r.flush_game_save();
-            }
-            let mut drained = Vec::new();
-            while let Ok(ev) = rx.try_recv() {
-                drained.push(ev);
-            }
-            for ev in drained {
-                r.handle_event(ev);
+            if let Some((target, text)) = deferred_dictation {
+                apply_dictated_fallback(&rt, target, &text);
             }
             glib::ControlFlow::Continue
         });
@@ -3639,6 +4295,8 @@ pub fn build_window(gtk_app: &adw::Application, paths: AppPaths, startup_warning
         &train_view,
         &repertoire_view,
     );
+
+    (window, rt, closed)
 }
 
 /// Supports Omarchy's `omarchy agent look app` offscreen screenshot protocol
@@ -3886,23 +4544,104 @@ fn apply_look_actions(rt: &Rc<RefCell<AppRuntime>>, win: &adw::ApplicationWindow
                 rt.borrow().switch_hub(Hub::Train);
                 handle_train_action(rt, TrainAction::SwitchTab(TrainTab::GuessMove));
             }
+            "train:guess_position" => {
+                rt.borrow_mut().refresh_train();
+                rt.borrow().switch_hub(Hub::Train);
+                handle_train_action(rt, TrainAction::SwitchTab(TrainTab::GuessMove));
+                handle_train_action(rt, TrainAction::PickerTogglePosition(true));
+                for uci in ["e2e4", "c7c5", "g1f3", "d7d6"] {
+                    handle_train_action(rt, TrainAction::PickerPositionMove(uci.into()));
+                }
+            }
+            "study:explorer_guess" => {
+                rt.borrow().switch_hub(Hub::Study);
+                handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Explorer));
+                for uci in ["e2e4", "c7c5", "g1f3"] {
+                    handle_study_action(rt, StudyAction::PlayUci(uci.into()));
+                }
+            }
             "train:guess_resume" => {
                 rt.borrow_mut().refresh_train();
                 rt.borrow().switch_hub(Hub::Train);
                 handle_train_action(rt, TrainAction::SwitchTab(TrainTab::GuessMove));
                 handle_train_action(rt, TrainAction::MasterResumeSaved);
             }
+            "train:guess_locked" => {
+                rt.borrow_mut().refresh_train();
+                rt.borrow().switch_hub(Hub::Train);
+                handle_train_action(rt, TrainAction::SwitchTab(TrainTab::GuessMove));
+                let first_gid = {
+                    let r = rt.borrow();
+                    let db_col = r.train.picker_db.clone();
+                    db_col.and_then(|col| {
+                        store::search(
+                            &r.paths.database,
+                            &Filters {
+                                collection: col,
+                                games_only: true,
+                                min_plies: Some(12),
+                                ..Default::default()
+                            },
+                            Arc::new(AtomicBool::new(false)),
+                        )
+                        .ok()
+                        .and_then(|res| res.games.first().map(|g| g.id))
+                    })
+                };
+                if let Some(gid) = first_gid {
+                    handle_train_action(
+                        rt,
+                        TrainAction::MasterStartGame {
+                            game_id: gid,
+                            node: 0,
+                        },
+                    );
+                }
+            }
             "train:guess_explain" => {
                 rt.borrow_mut().refresh_train();
                 rt.borrow().switch_hub(Hub::Train);
                 handle_train_action(rt, TrainAction::SwitchTab(TrainTab::GuessMove));
                 handle_train_action(rt, TrainAction::MasterResumeSaved);
-                let first_uci = rt
-                    .borrow()
-                    .train
-                    .active_master
-                    .as_ref()
-                    .and_then(|s| s.board_state.legal_moves.first().map(|m| m.uci.clone()));
+                if rt.borrow().train.active_master.is_none() {
+                    let first_gid = {
+                        let r = rt.borrow();
+                        let db_col = r.train.picker_db.clone();
+                        db_col.and_then(|col| {
+                            store::search(
+                                &r.paths.database,
+                                &Filters {
+                                    collection: col,
+                                    games_only: true,
+                                    min_plies: Some(12),
+                                    ..Default::default()
+                                },
+                                Arc::new(AtomicBool::new(false)),
+                            )
+                            .ok()
+                            .and_then(|res| res.games.first().map(|g| g.id))
+                        })
+                    };
+                    if let Some(gid) = first_gid {
+                        handle_train_action(
+                            rt,
+                            TrainAction::MasterStartGame {
+                                game_id: gid,
+                                node: 0,
+                            },
+                        );
+                    }
+                }
+                let first_uci = {
+                    let mut r = rt.borrow_mut();
+                    if let Some(ref mut s) = r.train.active_master {
+                        s.seconds_left = 0;
+                    }
+                    r.train
+                        .active_master
+                        .as_ref()
+                        .and_then(|s| s.board_state.legal_moves.first().map(|m| m.uci.clone()))
+                };
                 if let Some(uci) = first_uci {
                     handle_train_action(rt, TrainAction::MasterGuessMove(uci));
                 }
@@ -3928,11 +4667,378 @@ fn apply_look_actions(rt: &Rc<RefCell<AppRuntime>>, win: &adw::ApplicationWindow
     }
 }
 
+fn apply_dictated_fallback(rt: &Rc<RefCell<AppRuntime>>, target: DictationTarget, text: &str) {
+    match target {
+        DictationTarget::StudyComment { node, baseline } => {
+            let sv_opt = {
+                let r = rt.borrow();
+                if r.study.current_node == node {
+                    r.study_view.clone()
+                } else {
+                    None
+                }
+            };
+            if let Some(sv) = sv_opt {
+                let current = sv.current_comment_text();
+                if !superwhisper::text_already_landed(&baseline, &current, text) {
+                    sv.insert_dictated_comment(text);
+                }
+            }
+        }
+        DictationTarget::MasterNote {
+            session_id,
+            cursor,
+            baseline,
+        } => {
+            let tv_opt = {
+                let r = rt.borrow();
+                let same = r.train.active_master.as_ref().is_some_and(|s| {
+                    s.id == session_id
+                        && s.cursor == cursor
+                        && matches!(s.phase, MasterPhase::Explaining { .. })
+                });
+                if same { r.train_view.clone() } else { None }
+            };
+            if let Some(tv) = tv_opt {
+                let current = tv.current_master_note_text();
+                if !superwhisper::text_already_landed(&baseline, &current, text) {
+                    tv.insert_dictated_master_note(text);
+                }
+            }
+        }
+    }
+}
+
+fn widget_is_live_in_window(w: &gtk::Widget, window: &adw::ApplicationWindow) -> bool {
+    let win_widget: &gtk::Widget = window.upcast_ref();
+    let mut cur = Some(w.clone());
+    while let Some(node) = cur {
+        if !node.is_visible() {
+            return false;
+        }
+        if &node == win_widget {
+            return true;
+        }
+        if let Some(parent) = node.parent() {
+            if let Ok(stack) = parent.clone().downcast::<gtk::Stack>()
+                && stack.visible_child().as_ref() != Some(&node)
+            {
+                return false;
+            }
+            if let Ok(vstack) = parent.clone().downcast::<adw::ViewStack>()
+                && vstack.visible_child().as_ref() != Some(&node)
+            {
+                return false;
+            }
+            cur = Some(parent);
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
 fn is_typing_focus(window: &adw::ApplicationWindow) -> bool {
     let Some(focus) = gtk::prelude::GtkWindowExt::focus(window) else {
         return false;
     };
-    focus.is::<gtk::Editable>() || focus.is::<gtk::TextView>()
+    widget_is_live_in_window(&focus, window)
+        && (focus.is::<gtk::Editable>() || focus.is::<gtk::TextView>())
+}
+
+fn is_popover_focus(window: &adw::ApplicationWindow) -> bool {
+    let Some(focus) = gtk::prelude::GtkWindowExt::focus(window) else {
+        return false;
+    };
+    let Some(pop) = focus.clone().downcast::<gtk::Popover>().ok().or_else(|| {
+        focus
+            .ancestor(gtk::Popover::static_type())
+            .and_then(|w| w.downcast::<gtk::Popover>().ok())
+    }) else {
+        return false;
+    };
+    pop.is_visible()
+        && pop
+            .parent()
+            .is_some_and(|p| widget_is_live_in_window(&p, window))
+}
+
+fn is_activatable_focus(window: &adw::ApplicationWindow) -> bool {
+    let Some(focus) = gtk::prelude::GtkWindowExt::focus(window) else {
+        return false;
+    };
+    widget_is_live_in_window(&focus, window)
+        && (focus.is::<gtk::Button>()
+            || focus.is::<gtk::Switch>()
+            || focus.is::<gtk::CheckButton>()
+            || focus.is::<gtk::MenuButton>()
+            || focus.is::<gtk::DropDown>())
+}
+
+fn handle_window_key(
+    rt: &Rc<RefCell<AppRuntime>>,
+    win: &adw::ApplicationWindow,
+    key: gdk::Key,
+    mods: gdk::ModifierType,
+) -> glib::Propagation {
+    // Do not stack duplicate modals or hijack keys while an AdwDialog or Popover is open.
+    if win.visible_dialog().is_some() || is_popover_focus(win) {
+        return glib::Propagation::Proceed;
+    }
+    let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+    let other_mod = mods.intersects(
+        gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK,
+    );
+    if other_mod {
+        return glib::Propagation::Proceed;
+    }
+    if ctrl {
+        match key {
+            gdk::Key::k | gdk::Key::K => {
+                open_palette(rt);
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::comma => {
+                open_settings(rt);
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::_1 => {
+                rt.borrow().switch_hub(Hub::Study);
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::_2 => {
+                rt.borrow().switch_hub(Hub::Studies);
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::_3 => {
+                rt.borrow().switch_hub(Hub::Games);
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::_4 => {
+                rt.borrow().switch_hub(Hub::Train);
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::_5 => {
+                rt.borrow().switch_hub(Hub::Repertoire);
+                return glib::Propagation::Stop;
+            }
+            _ => return glib::Propagation::Proceed,
+        }
+    }
+
+    if is_typing_focus(win) {
+        if key == gdk::Key::Escape {
+            if rt.borrow().dictation_active.is_some() {
+                rt.borrow_mut().cancel_active_dictation();
+                return glib::Propagation::Stop;
+            }
+            gtk::prelude::GtkWindowExt::set_focus(win, gtk::Widget::NONE);
+            return glib::Propagation::Stop;
+        }
+        return glib::Propagation::Proceed;
+    }
+
+    if key == gdk::Key::question {
+        palette::show_shortcuts_dialog(win);
+        return glib::Propagation::Stop;
+    }
+
+    let hub = rt.borrow().current_hub();
+    if hub == Hub::Studies && key == gdk::Key::slash {
+        if let Some(ref stv) = rt.borrow().studies_view {
+            stv.focus_search();
+        }
+        return glib::Propagation::Stop;
+    }
+    if hub == Hub::Games && key == gdk::Key::slash {
+        if let Some(ref gv) = rt.borrow().games_view {
+            gv.focus_search();
+        }
+        return glib::Propagation::Stop;
+    }
+    if hub == Hub::Train && rt.borrow().train.active_tab == TrainTab::Gym {
+        let has_solution = rt
+            .borrow()
+            .train
+            .active_attempt
+            .as_ref()
+            .is_some_and(|v| v.solution.is_some());
+        if has_solution {
+            match key {
+                gdk::Key::Left => {
+                    handle_train_action(rt, TrainAction::GymStepSolution(-1));
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::Right => {
+                    handle_train_action(rt, TrainAction::GymStepSolution(1));
+                    return glib::Propagation::Stop;
+                }
+                gdk::Key::Home => {
+                    handle_train_action(rt, TrainAction::GymStepSolution(0));
+                    return glib::Propagation::Stop;
+                }
+                _ => {}
+            }
+        }
+    }
+    if hub == Hub::Train && rt.borrow().train.active_tab == TrainTab::Puzzles {
+        let (is_complete, can_next) = {
+            let r = rt.borrow();
+            let comp = r
+                .train
+                .active_puzzle
+                .as_ref()
+                .is_some_and(|ap| ap.is_complete());
+            let next = !r.train.puzzle_loading
+                && r.train.active_puzzle.as_ref().is_some_and(|ap| {
+                    ap.is_complete()
+                        || matches!(ap.phase, chess_state::train::PuzzlePhase::Failed { .. })
+                });
+            (comp, next)
+        };
+        match key {
+            gdk::Key::Left if is_complete => {
+                handle_train_action(rt, TrainAction::PuzzleStepSolution(-1));
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::Right if is_complete => {
+                handle_train_action(rt, TrainAction::PuzzleStepSolution(1));
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::space | gdk::Key::Return if can_next && !is_activatable_focus(win) => {
+                handle_train_action(rt, TrainAction::PuzzleLoadNext);
+                return glib::Propagation::Stop;
+            }
+            _ => {}
+        }
+    }
+    if hub == Hub::Repertoire && rt.borrow().repertoire.drill.is_none() {
+        match key {
+            gdk::Key::Left | gdk::Key::h | gdk::Key::H => {
+                handle_repertoire_action(rt, RepertoireAction::StepPrev);
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::Right | gdk::Key::l | gdk::Key::L => {
+                handle_repertoire_action(rt, RepertoireAction::StepNext);
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::Home => {
+                handle_repertoire_action(rt, RepertoireAction::StepFirst);
+                return glib::Propagation::Stop;
+            }
+            gdk::Key::End => {
+                handle_repertoire_action(rt, RepertoireAction::StepLast);
+                return glib::Propagation::Stop;
+            }
+            _ => {}
+        }
+    }
+    if hub != Hub::Study {
+        return glib::Propagation::Proceed;
+    }
+
+    match key {
+        gdk::Key::Escape => {
+            if rt.borrow().study.draw_mode {
+                handle_study_action(rt, StudyAction::ToggleDrawMode(false));
+                return glib::Propagation::Stop;
+            }
+            let consumed = rt
+                .borrow()
+                .study_view
+                .as_ref()
+                .is_some_and(|v| v.escape_board_layer());
+            if consumed {
+                return glib::Propagation::Stop;
+            }
+        }
+        gdk::Key::c if !ctrl && !other_mod => {
+            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            if shift {
+                handle_study_action(rt, StudyAction::ToggleInlineComments);
+            } else {
+                handle_study_action(rt, StudyAction::SwitchTab(StudyTab::Moves));
+                if let Some(ref sv) = rt.borrow().study_view {
+                    sv.focus_comment();
+                }
+            }
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::C if !ctrl && !other_mod => {
+            handle_study_action(rt, StudyAction::ToggleInlineComments);
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::d | gdk::Key::D if !ctrl && !other_mod => {
+            let next = !rt.borrow().study.draw_mode;
+            handle_study_action(rt, StudyAction::ToggleDrawMode(next));
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::space if !is_activatable_focus(win) && !ctrl && !other_mod => {
+            handle_study_action(rt, StudyAction::PlayBestEngineMove);
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::f | gdk::Key::F => {
+            handle_study_action(rt, StudyAction::FlipBoard);
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::e | gdk::Key::E => {
+            let next = !rt.borrow().study.engine_enabled;
+            handle_study_action(rt, StudyAction::EngineToggle(next));
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::h | gdk::Key::H => {
+            handle_study_action(rt, StudyAction::StepPrev);
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::l | gdk::Key::L => {
+            handle_study_action(rt, StudyAction::StepNext);
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::Left => {
+            if mods.contains(gdk::ModifierType::SHIFT_MASK) {
+                handle_study_action(rt, StudyAction::ExitVariation);
+            } else {
+                handle_study_action(rt, StudyAction::StepPrev);
+            }
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::Right => {
+            if mods.contains(gdk::ModifierType::SHIFT_MASK) {
+                handle_study_action(rt, StudyAction::EnterVariation);
+            } else {
+                handle_study_action(rt, StudyAction::StepNext);
+            }
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::Home => {
+            handle_study_action(rt, StudyAction::StepFirst);
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::End => {
+            handle_study_action(rt, StudyAction::StepLast);
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::Up => {
+            let cycled = rt.borrow_mut().study.cycle_variation(-1);
+            if cycled {
+                rt.borrow_mut().on_position_changed(false, false);
+            } else {
+                handle_study_action(rt, StudyAction::StepFirst);
+            }
+            return glib::Propagation::Stop;
+        }
+        gdk::Key::Down => {
+            let cycled = rt.borrow_mut().study.cycle_variation(1);
+            if cycled {
+                rt.borrow_mut().on_position_changed(false, false);
+            } else {
+                handle_study_action(rt, StudyAction::StepLast);
+            }
+            return glib::Propagation::Stop;
+        }
+        _ => {}
+    }
+    glib::Propagation::Proceed
 }
 
 fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
@@ -4091,13 +5197,12 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
                         }),
                     );
                     r.study.orientation = orient;
-                    r.study.active_tab = if prev_tab == StudyTab::Review
-                        && r.study.review_summary.is_some()
-                    {
-                        StudyTab::Review
-                    } else {
-                        prev_tab
-                    };
+                    r.study.active_tab =
+                        if prev_tab == StudyTab::Review && r.study.review_summary.is_some() {
+                            StudyTab::Review
+                        } else {
+                            prev_tab
+                        };
                     r.refresh_studies();
                     r.on_position_changed(true, false);
                     r.show_toast(&format!("Saved unlocked copy \"{title}\" in Studies."));
@@ -4154,6 +5259,19 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
                 rebuild_moves: changed,
                 ..SyncFlags::BOARD_ONLY
             });
+        }
+        StudyAction::ToggleDictateComment => {
+            let mut r = rt.borrow_mut();
+            let baseline = r
+                .study_view
+                .as_ref()
+                .map(|sv| sv.current_comment_text())
+                .unwrap_or_else(|| r.study.current_comment());
+            let target = DictationTarget::StudyComment {
+                node: r.study.current_node,
+                baseline,
+            };
+            r.toggle_dictation(target);
         }
         StudyAction::ToggleInlineComments => {
             let mut r = rt.borrow_mut();
@@ -4393,11 +5511,121 @@ fn handle_study_action(rt: &Rc<RefCell<AppRuntime>>, action: StudyAction) {
                     })
                     .and_then(|mut game| {
                         lichess::prepare_master_game_for_storage(&mut game);
-                        let gid =
-                            store::import_single_game(&db_path, lichess::MASTERS_COLLECTION, &game)?;
+                        let gid = store::import_single_game(
+                            &db_path,
+                            lichess::MASTERS_COLLECTION,
+                            &game,
+                        )?;
                         Ok((gid, game))
                     });
                 let _ = tx.send(AppEvent::MasterGameLoaded { target_key, result });
+            });
+        }
+        StudyAction::ExplorerGuessFromPosition => {
+            let mut r = rt.borrow_mut();
+            let pos = PickerPositionState::from_game_position(
+                &r.study.game,
+                r.study.current_node,
+                r.study.orientation,
+            );
+            let preferred_db = match r.study.explorer_source {
+                ExplorerSource::Local => r.study.explorer_db.clone(),
+                ExplorerSource::LichessMasters => {
+                    if r.games
+                        .databases
+                        .iter()
+                        .any(|(n, _)| n == lichess::MASTERS_COLLECTION)
+                    {
+                        Some(lichess::MASTERS_COLLECTION.to_string())
+                    } else {
+                        r.study.explorer_db.clone()
+                    }
+                }
+            };
+            if let Some(db) = preferred_db {
+                r.train.picker_db = Some(db);
+            }
+            r.train.picker_position = pos;
+            r.train.picker_position_open = true;
+            r.train.picker_opening = None;
+            r.train.picker_query.clear();
+            r.train.picker_side = "winner".into();
+            r.train.active_master = None;
+            r.train.active_tab = TrainTab::GuessMove;
+            if !r.train_loaded {
+                r.refresh_train();
+            } else {
+                r.reload_picker_games();
+                r.sync_train();
+            }
+            r.switch_hub(Hub::Train);
+        }
+        StudyAction::ExplorerGuessGame(game_id, node) => {
+            let mut r = rt.borrow_mut();
+            let study_fen = r.study.current_fen().to_string();
+            let fallback_side = if r.study.orientation == Orientation::Black {
+                "black"
+            } else {
+                "white"
+            };
+            match store::load_game(&r.paths.database, game_id) {
+                Ok(game) => {
+                    if let Err(err) = r.launch_guess_the_move(
+                        game_id,
+                        game,
+                        Some(node),
+                        Some(&study_fen),
+                        "winner",
+                        fallback_side,
+                    ) {
+                        r.show_toast(&err);
+                    }
+                }
+                Err(err) => r.show_toast(&format!("Could not open game: {err}")),
+            }
+        }
+        StudyAction::ExplorerGuessMasterGame(id) => {
+            let (db_path, token, target_fen, fallback_side, tx) = {
+                let r = rt.borrow();
+                let fen = r.study.current_fen().to_string();
+                let fallback = if r.study.orientation == Orientation::Black {
+                    "black"
+                } else {
+                    "white"
+                }
+                .to_string();
+                r.show_toast("Loading master game for Guess the Move…");
+                (
+                    r.paths.database.clone(),
+                    r.config.borrow().lichess_token.clone(),
+                    fen,
+                    fallback,
+                    r.tx.clone(),
+                )
+            };
+            thread::spawn(move || {
+                let cancel = AtomicBool::new(false);
+                let result = lichess::fetch_master_game_pgn(&id, token.as_deref(), &cancel)
+                    .and_then(|pgn| {
+                        chess::parse_games(pgn.as_bytes())?
+                            .drain(..)
+                            .next()
+                            .ok_or_else(|| "Master game PGN had no moves.".to_string())
+                    })
+                    .and_then(|mut game| {
+                        lichess::prepare_master_game_for_storage(&mut game);
+                        let gid = store::import_single_game(
+                            &db_path,
+                            lichess::MASTERS_COLLECTION,
+                            &game,
+                        )?;
+                        Ok((gid, game))
+                    });
+                let _ = tx.send(AppEvent::ExplorerGuessMasterGameLoaded {
+                    target_fen,
+                    fallback_side,
+                    result,
+                });
             });
         }
         StudyAction::EngineToggle(enabled) => {
@@ -4693,6 +5921,8 @@ fn open_settings(rt: &Rc<RefCell<AppRuntime>>) {
             } else if matches!(r.study.engine_state, EngineWorkerState::Unset) {
                 r.study.engine_state = EngineWorkerState::Idle;
             }
+            let think_secs = r.config.borrow().guess_think_seconds;
+            r.train.picker_seconds = think_secs;
             r.schedule_config_save();
             r.sync_study(SyncFlags {
                 rebuild_moves: false,
@@ -5753,6 +6983,9 @@ fn handle_train_action(rt: &Rc<RefCell<AppRuntime>>, action: TrainAction) {
         TrainAction::SwitchTab(tab) => {
             let mut r = rt.borrow_mut();
             r.train.active_tab = tab;
+            if tab == TrainTab::GuessMove {
+                r.last_master_tick = Instant::now();
+            }
             if !r.train_loaded {
                 r.refresh_train();
             } else {
@@ -6180,6 +7413,64 @@ fn handle_train_action(rt: &Rc<RefCell<AppRuntime>>, action: TrainAction) {
             r.reload_picker_games();
             r.sync_train();
         }
+        TrainAction::PickerSetOpening(opening) => {
+            let mut r = rt.borrow_mut();
+            r.train.picker_opening = opening;
+            r.reload_picker_games();
+            r.sync_train();
+        }
+        TrainAction::PickerTogglePosition(open) => {
+            let mut r = rt.borrow_mut();
+            r.train.picker_position_open = open;
+            r.sync_train();
+        }
+        TrainAction::PickerPositionMove(uci) => {
+            let mut r = rt.borrow_mut();
+            let is_cap = r
+                .train
+                .picker_position
+                .board_state
+                .legal_moves
+                .iter()
+                .find(|m| m.uci.eq_ignore_ascii_case(&uci))
+                .is_some_and(|m| m.san.contains('x'));
+            if r.train.picker_position.play_uci(&uci).is_ok() {
+                r.play_move_sound(is_cap);
+                r.reload_picker_games();
+                r.sync_train();
+            }
+        }
+        TrainAction::PickerPositionStep(delta) => {
+            let mut r = rt.borrow_mut();
+            let moved = if delta < 0 {
+                r.train.picker_position.step_back()
+            } else {
+                r.train.picker_position.step_forward()
+            };
+            if moved {
+                r.reload_picker_games();
+                r.sync_train();
+            }
+        }
+        TrainAction::PickerPositionFlip => {
+            let mut r = rt.borrow_mut();
+            r.train.picker_position.flip();
+            r.sync_train();
+        }
+        TrainAction::PickerPositionReset => {
+            let mut r = rt.borrow_mut();
+            r.train.picker_position.reset();
+            r.reload_picker_games();
+            r.sync_train();
+        }
+        TrainAction::PickerClearFilters => {
+            let mut r = rt.borrow_mut();
+            r.train.picker_position.reset();
+            r.train.picker_opening = None;
+            r.train.picker_query.clear();
+            r.reload_picker_games();
+            r.sync_train();
+        }
         TrainAction::PickerSetSide(side) => {
             let mut r = rt.borrow_mut();
             r.train.picker_side = side;
@@ -6191,39 +7482,119 @@ fn handle_train_action(rt: &Rc<RefCell<AppRuntime>>, action: TrainAction) {
         }
         TrainAction::PickerSetSeconds(secs) => {
             let mut r = rt.borrow_mut();
-            r.train.picker_seconds = secs.clamp(15, 600);
+            let clamped = secs.min(600);
+            r.train.picker_seconds = clamped;
+            r.config.borrow_mut().guess_think_seconds = clamped;
+            r.schedule_config_save();
         }
-        TrainAction::MasterStartGame(game_id) => {
+        TrainAction::MasterStartGame { game_id, node } => {
             let mut r = rt.borrow_mut();
-            r.voice_recorder.cancel();
-            let now = chesscom::now();
-            let id = format!("gtm-{now}-{game_id}");
-            let side = r.train.picker_side.clone();
-            let start_m = r.train.picker_start_move;
-            let secs = r.train.picker_seconds;
-            match store::load_game(&r.paths.database, game_id).and_then(|g| {
-                ActiveMasterSession::start_new(id, game_id, g, &side, start_m, secs, now)
-            }) {
-                Ok(sess) => {
-                    let rec = sess.to_record(now);
-                    let _ = store::save_master_session(&r.paths.database, &rec);
-                    r.train.active_master = Some(sess);
-                    r.last_master_tick = Instant::now();
-                    r.sync_train();
+            let side_pref = r.train.picker_side.clone();
+            let pos_filtered = r.train.picker_position.is_filtered();
+            let target_fen =
+                pos_filtered.then(|| r.train.picker_position.current_fen().to_string());
+            let target_node = pos_filtered.then_some(node);
+            let fallback_side = if r.train.picker_position.orientation == Orientation::Black {
+                "black"
+            } else {
+                "white"
+            };
+            match store::load_game(&r.paths.database, game_id) {
+                Ok(g) => {
+                    if let Err(err) = r.launch_guess_the_move(
+                        game_id,
+                        g,
+                        target_node,
+                        target_fen.as_deref(),
+                        &side_pref,
+                        fallback_side,
+                    ) {
+                        r.show_toast(&err);
+                    }
                 }
                 Err(err) => r.show_toast(&format!("Could not start session: {err}")),
             }
+        }
+        TrainAction::MasterStartRandom => {
+            let mut r = rt.borrow_mut();
+            if r.train.picker_games.is_empty() {
+                r.show_toast("No matching games available for current filters.");
+                return;
+            }
+            let side_pref = r.train.picker_side.clone();
+            let pos_filtered = r.train.picker_position.is_filtered();
+            let target_fen =
+                pos_filtered.then(|| r.train.picker_position.current_fen().to_string());
+            let fallback_side = if r.train.picker_position.orientation == Orientation::Black {
+                "black"
+            } else {
+                "white"
+            };
+            // Prefer decisive games when playing as the winner, falling back to all candidates.
+            let mut candidates: Vec<(i64, usize)> = if side_pref == "winner" {
+                let decisive: Vec<(i64, usize)> = r
+                    .train
+                    .picker_games
+                    .iter()
+                    .filter(|g| g.result == "1-0" || g.result == "0-1")
+                    .map(|g| (g.id, g.node))
+                    .collect();
+                if decisive.is_empty() {
+                    r.train
+                        .picker_games
+                        .iter()
+                        .map(|g| (g.id, g.node))
+                        .collect()
+                } else {
+                    decisive
+                }
+            } else {
+                r.train
+                    .picker_games
+                    .iter()
+                    .map(|g| (g.id, g.node))
+                    .collect()
+            };
+            // Deterministic-free fast shuffle using wall-clock nanoseconds.
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as usize)
+                .unwrap_or(1);
+            let n = candidates.len();
+            candidates.rotate_left(seed % n);
+            let mut last_err = "Could not start a random matching game.".to_string();
+            for (gid, node) in candidates {
+                let Ok(g) = store::load_game(&r.paths.database, gid) else {
+                    continue;
+                };
+                match r.launch_guess_the_move(
+                    gid,
+                    g,
+                    pos_filtered.then_some(node),
+                    target_fen.as_deref(),
+                    &side_pref,
+                    fallback_side,
+                ) {
+                    Ok(()) => return,
+                    Err(e) => last_err = e,
+                }
+            }
+            r.show_toast(&last_err);
         }
         TrainAction::MasterResumeSaved => {
             let mut r = rt.borrow_mut();
             let Some((rec, _)) = r.train.resumable_session.clone() else {
                 return;
             };
+            let think_secs = r.train.picker_seconds;
             match store::load_game(&r.paths.database, rec.game_id)
                 .and_then(|g| ActiveMasterSession::from_record(rec, g))
             {
-                Ok(sess) => {
+                Ok(mut sess) => {
+                    // Restarting / resuming a game resets the thinking clock to the full duration.
+                    sess.reset_thinking_clock(think_secs);
                     r.train.active_master = Some(sess);
+                    r.persist_active_master();
                     r.last_master_tick = Instant::now();
                     r.sync_train();
                 }
@@ -6251,10 +7622,61 @@ fn handle_train_action(rt: &Rc<RefCell<AppRuntime>>, action: TrainAction) {
                 None => {}
             }
         }
+        TrainAction::MasterUndoGuess => {
+            let mut r = rt.borrow_mut();
+            if r.voice_recorder.is_recording() {
+                r.show_toast("Stop recording before changing move.");
+                return;
+            }
+            if r.dictation_active
+                .as_ref()
+                .is_some_and(|(t, _)| t.is_master())
+            {
+                r.show_toast("Stop dictation before changing move.");
+                return;
+            }
+            let undone = r
+                .train
+                .active_master
+                .as_mut()
+                .is_some_and(ActiveMasterSession::undo_guess);
+            if undone {
+                r.persist_active_master();
+                r.play_move_sound(false);
+                r.sync_train();
+            }
+        }
         TrainAction::MasterNoteChanged(text) => {
             let mut r = rt.borrow_mut();
-            if let Some(ref mut s) = r.train.active_master {
+            let readiness_changed = if let Some(ref mut s) = r.train.active_master {
+                let was_ready = s.has_explanation();
                 s.pending_note = text;
+                was_ready != s.has_explanation()
+            } else {
+                false
+            };
+            if readiness_changed {
+                r.sync_train();
+            }
+        }
+        TrainAction::MasterToggleDictate => {
+            let mut r = rt.borrow_mut();
+            let target = r.train.active_master.as_ref().and_then(|s| {
+                matches!(s.phase, MasterPhase::Explaining { .. }).then(|| {
+                    let baseline = r
+                        .train_view
+                        .as_ref()
+                        .map(|tv| tv.current_master_note_text())
+                        .unwrap_or_else(|| s.pending_note.clone());
+                    DictationTarget::MasterNote {
+                        session_id: s.id.clone(),
+                        cursor: s.cursor,
+                        baseline,
+                    }
+                })
+            });
+            if let Some(target) = target {
+                r.toggle_dictation(target);
             }
         }
         TrainAction::MasterToggleRecord => {
@@ -6278,8 +7700,8 @@ fn handle_train_action(rt: &Rc<RefCell<AppRuntime>>, action: TrainAction) {
                         }
                         r.persist_active_master();
                         r.sync_train();
-                        // Auto-transcribe silently when optional whisper-cli + model are configured.
-                        if r.effective_whisper().is_some() {
+                        // Auto-transcribe silently when Superwhisper or whisper-cli is available.
+                        if r.has_transcriber() {
                             r.start_whisper_transcription(recording_id, duration_secs, false);
                         }
                     }
@@ -6357,6 +7779,13 @@ fn handle_train_action(rt: &Rc<RefCell<AppRuntime>>, action: TrainAction) {
                 r.show_toast("Stop recording before revealing.");
                 return;
             }
+            if r.dictation_active
+                .as_ref()
+                .is_some_and(|(t, _)| t.is_master())
+            {
+                r.show_toast("Stop dictation before revealing.");
+                return;
+            }
             let engine_opt = r.effective_engine();
             let Some(ref mut s) = r.train.active_master else {
                 return;
@@ -6364,6 +7793,10 @@ fn handle_train_action(rt: &Rc<RefCell<AppRuntime>>, action: TrainAction) {
             let MasterPhase::Explaining { ref guess_uci, .. } = s.phase else {
                 return;
             };
+            if !s.has_explanation() {
+                r.show_toast("Explain your move with text or audio before revealing.");
+                return;
+            }
             if let Some(exe) = engine_opt {
                 let fen = s.current_fen().to_string();
                 let turn = s.side.clone();
@@ -6422,6 +7855,7 @@ fn handle_train_action(rt: &Rc<RefCell<AppRuntime>>, action: TrainAction) {
         }
         TrainAction::MasterFinishAndSave => {
             let mut r = rt.borrow_mut();
+            r.cancel_active_dictation();
             r.voice_recorder.cancel();
             let Some(sess) = r.train.active_master.take() else {
                 return;
@@ -6471,6 +7905,7 @@ fn handle_train_action(rt: &Rc<RefCell<AppRuntime>>, action: TrainAction) {
         }
         TrainAction::MasterAbandonActive => {
             let mut r = rt.borrow_mut();
+            r.cancel_active_dictation();
             r.voice_recorder.cancel();
             r.persist_active_master();
             r.train.active_master = None;
@@ -7129,11 +8564,7 @@ fn open_puzzle_pack_dialog(rt: &Rc<RefCell<AppRuntime>>) {
         .build();
     group.add(&band_row);
 
-    const POP_OPTS: &[(&str, i64)] = &[
-        ("85+ (Curated)", 85),
-        ("70+ (Broader)", 70),
-        ("Any", -100),
-    ];
+    const POP_OPTS: &[(&str, i64)] = &[("85+ (Curated)", 85), ("70+ (Broader)", 70), ("Any", -100)];
     let pop_labels: Vec<&str> = POP_OPTS.iter().map(|(l, _)| *l).collect();
     let pop_row = adw::ComboRow::builder()
         .title("Minimum quality")

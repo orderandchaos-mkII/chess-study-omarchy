@@ -10,12 +10,15 @@ use crate::{
     widgets::board::{BoardRenderModel, BoardWidget},
 };
 use adw::prelude::*;
-use chess_core::{chess, puzzles};
+use chess_core::{chess, openings, puzzles};
 use chess_state::{
     board::{BoardInteraction, Orientation, parse_uci_squares},
     config::AppConfig,
     games::ChesscomAccount,
-    train::{MasterPhase, PuzzleMode, PuzzlePhase, PuzzleSource, TrainState, TrainTab},
+    train::{
+        MasterPhase, PickerOpeningFilter, PuzzleMode, PuzzlePhase, PuzzleSource, TrainState,
+        TrainTab,
+    },
 };
 use chess_theme::OmarchyPalette;
 use gtk4::{self as gtk, cairo};
@@ -68,14 +71,24 @@ pub enum TrainAction {
     // Guess the Move
     PickerSelectDb(String),
     PickerSearchChanged(String),
+    PickerSetOpening(Option<PickerOpeningFilter>),
+    PickerTogglePosition(bool),
+    PickerPositionMove(String),
+    PickerPositionStep(i32),
+    PickerPositionFlip,
+    PickerPositionReset,
+    PickerClearFilters,
     PickerSetSide(String),
     PickerSetStartMove(u32),
     PickerSetSeconds(u64),
-    MasterStartGame(i64),
+    MasterStartGame { game_id: i64, node: usize },
+    MasterStartRandom,
     MasterResumeSaved,
     MasterDiscardSaved,
     MasterGuessMove(String),
+    MasterUndoGuess,
     MasterNoteChanged(String),
+    MasterToggleDictate,
     MasterToggleRecord,
     MasterPlayPendingAudio,
     MasterDiscardPendingAudio,
@@ -179,10 +192,27 @@ pub struct TrainView {
     picker_db_names: Rc<RefCell<Vec<String>>>,
     picker_db_labels: RefCell<Vec<String>>,
     picker_search: gtk::SearchEntry,
+    picker_winner_btn: gtk::ToggleButton,
     picker_white_btn: gtk::ToggleButton,
     picker_black_btn: gtk::ToggleButton,
+    picker_start_move_box: gtk::Box,
+    picker_from_pos_pill: gtk::Label,
     picker_move_spin: gtk::SpinButton,
     picker_sec_spin: gtk::SpinButton,
+    picker_random_btn: gtk::Button,
+    picker_pos_toggle: gtk::ToggleButton,
+    picker_opening_btn: gtk::MenuButton,
+    picker_chips_box: gtk::FlowBox,
+    picker_body_box: gtk::Box,
+    picker_pos_col: gtk::Box,
+    picker_pos_opening_lbl: gtk::Label,
+    picker_pos_line_lbl: gtk::Label,
+    picker_board: BoardWidget,
+    picker_pos_back_btn: gtk::Button,
+    picker_pos_fwd_btn: gtk::Button,
+    picker_pos_reset_btn: gtk::Button,
+    last_picker_pos_key: RefCell<(usize, String, Orientation)>,
+    picker_header_lbl: gtk::Label,
     picker_rows_box: gtk::Box,
 
     master_active_box: gtk::Box,
@@ -192,9 +222,15 @@ pub struct TrainView {
     master_title_lbl: gtk::Label,
     master_timer_lbl: gtk::Label,
     master_status_lbl: gtk::Label,
+    master_think_card: gtk::Box,
+    master_think_countdown_lbl: gtk::Label,
     master_explain_box: gtk::Box,
     master_guess_lbl: gtk::Label,
-    master_note_entry: gtk::Entry,
+    master_undo_btn: gtk::Button,
+    master_note_view: gtk::TextView,
+    master_note_placeholder: gtk::Label,
+    master_note_dictate_btn: gtk::Button,
+    master_note_clear_btn: gtk::Button,
     rec_btn: gtk::Button,
     rec_meter: gtk::DrawingArea,
     rec_meter_state: Rc<RefCell<(f32, bool, OmarchyPalette)>>,
@@ -865,7 +901,9 @@ impl TrainView {
         }
         let puzzle_pack_btn = gtk::Button::builder()
             .label("Offline Pack")
-            .tooltip_text("Download Lichess CC0 puzzles locally for instant offline rating & theme filtering")
+            .tooltip_text(
+                "Download Lichess CC0 puzzles locally for instant offline rating & theme filtering",
+            )
             .build();
         {
             let cb = Rc::clone(&on_action);
@@ -1257,10 +1295,11 @@ impl TrainView {
         resume_card.append(&resume_btns);
         picker_page.append(&resume_card);
 
-        // Setup strip: DB + Side + Start move + Timer + Search
+        // Setup strip: Row 1 (DB + Side + Start move / From position + Timer + Random)
+        //              Row 2 (Filter by position + Opening selector + Search player/opening/ECO)
         let setup_card = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(10)
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
             .css_classes(["chess-stat-card"])
             .build();
         let picker_db_names = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -1279,13 +1318,40 @@ impl TrainView {
                 }
             });
         }
-        let side_grp = gtk::Box::builder().css_classes(["linked"]).build();
-        let picker_white_btn = gtk::ToggleButton::builder().label("White").build();
-        let picker_black_btn = gtk::ToggleButton::builder().label("Black").build();
-        picker_black_btn.set_group(Some(&picker_white_btn));
+        let side_grp = gtk::Box::builder()
+            .css_classes(["linked", "chess-tab-strip"])
+            .build();
+        let picker_winner_btn = gtk::ToggleButton::builder()
+            .label("Winner")
+            .tooltip_text("Play as the winning player (auto-plays opponent's move first if needed)")
+            .can_focus(false)
+            .build();
+        let picker_white_btn = gtk::ToggleButton::builder()
+            .label("White")
+            .can_focus(false)
+            .build();
+        let picker_black_btn = gtk::ToggleButton::builder()
+            .label("Black")
+            .can_focus(false)
+            .build();
+        picker_white_btn.set_group(Some(&picker_winner_btn));
+        picker_black_btn.set_group(Some(&picker_winner_btn));
         syncing_ui.set(true);
-        picker_white_btn.set_active(true);
+        match initial.picker_side.as_str() {
+            "white" => picker_white_btn.set_active(true),
+            "black" => picker_black_btn.set_active(true),
+            _ => picker_winner_btn.set_active(true),
+        }
         syncing_ui.set(false);
+        {
+            let cb = Rc::clone(&on_action);
+            let g = Rc::clone(&syncing_ui);
+            picker_winner_btn.connect_toggled(move |b| {
+                if !g.get() && b.is_active() {
+                    cb(TrainAction::PickerSetSide("winner".into()));
+                }
+            });
+        }
         {
             let cb = Rc::clone(&on_action);
             let g = Rc::clone(&syncing_ui);
@@ -1304,6 +1370,7 @@ impl TrainView {
                 }
             });
         }
+        side_grp.append(&picker_winner_btn);
         side_grp.append(&picker_white_btn);
         side_grp.append(&picker_black_btn);
 
@@ -1319,9 +1386,31 @@ impl TrainView {
                 }
             });
         }
-        let picker_sec_spin = gtk::SpinButton::with_range(15.0, 600.0, 15.0);
-        picker_sec_spin.set_value(initial.picker_seconds.max(15) as f64);
+        let picker_start_move_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        picker_start_move_box.append(
+            &gtk::Label::builder()
+                .label("Start move")
+                .css_classes(["caption", "dim-label"])
+                .build(),
+        );
+        picker_start_move_box.append(&picker_move_spin);
+
+        let picker_from_pos_pill = gtk::Label::builder()
+            .label("Starts at filtered position")
+            .visible(false)
+            .valign(gtk::Align::Center)
+            .css_classes(["caption", "chess-pill"])
+            .build();
+
+        let picker_sec_spin = gtk::SpinButton::with_range(0.0, 600.0, 15.0);
+        picker_sec_spin.set_value(initial.picker_seconds.min(600) as f64);
         picker_sec_spin.set_width_chars(4);
+        picker_sec_spin.set_tooltip_text(Some(
+            "Minimum thinking countdown before moves unlock (default 120s; 0 = no wait)",
+        ));
         {
             let cb = Rc::clone(&on_action);
             let g = Rc::clone(&syncing_ui);
@@ -1331,8 +1420,160 @@ impl TrainView {
                 }
             });
         }
+        let picker_random_btn = gtk::Button::builder()
+            .label("Random game")
+            .tooltip_text("Start a random matching game without spoiling players or result")
+            .css_classes(["suggested-action"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            picker_random_btn.connect_clicked(move |_| cb(TrainAction::MasterStartRandom));
+        }
+
+        let picker_pos_toggle = gtk::ToggleButton::builder()
+            .label("Filter by position")
+            .tooltip_text(
+                "Play out moves on a mini-board to find games reaching that exact position",
+            )
+            .active(initial.picker_position_open)
+            .can_focus(false)
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            let g = Rc::clone(&syncing_ui);
+            picker_pos_toggle.connect_toggled(move |b| {
+                if !g.get() {
+                    cb(TrainAction::PickerTogglePosition(b.is_active()));
+                }
+            });
+        }
+
+        // Searchable Opening Family popover
+        let opening_pop_outer = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(6)
+            .margin_start(10)
+            .margin_end(10)
+            .margin_top(10)
+            .margin_bottom(10)
+            .width_request(280)
+            .build();
+        let opening_filter_entry = gtk::SearchEntry::builder()
+            .placeholder_text("Search opening…")
+            .build();
+        let opening_list_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(2)
+            .build();
+        let opening_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .max_content_height(300)
+            .propagate_natural_height(true)
+            .child(&opening_list_box)
+            .build();
+        opening_pop_outer.append(&opening_filter_entry);
+        opening_pop_outer.append(&opening_scroll);
+        let opening_popover = gtk::Popover::builder().child(&opening_pop_outer).build();
+
+        let populate_openings = {
+            let list_box = opening_list_box.clone();
+            let pop = opening_popover.clone();
+            let cb = Rc::clone(&on_action);
+            Rc::new(move |query: &str| {
+                clear_box(&list_box);
+                let needle = chess_core::openings::normalize_key(query);
+                if needle.is_empty() {
+                    let all_btn = gtk::Button::builder()
+                        .label("All openings")
+                        .can_focus(false)
+                        .css_classes(["flat", "chess-row-btn"])
+                        .build();
+                    let cb_all = Rc::clone(&cb);
+                    let pop_all = pop.clone();
+                    all_btn.connect_clicked(move |_| {
+                        pop_all.popdown();
+                        cb_all(TrainAction::PickerSetOpening(None));
+                    });
+                    list_box.append(&all_btn);
+                    list_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                }
+                let mut shown = 0usize;
+                for fam in openings::OPENING_FAMILIES {
+                    let matches = needle.is_empty()
+                        || openings::normalize_key(fam.name).contains(&needle)
+                        || fam.aliases.contains(&needle)
+                        || fam.eco_from.to_ascii_lowercase().contains(&needle)
+                        || fam.eco_to.to_ascii_lowercase().contains(&needle);
+                    if !matches {
+                        continue;
+                    }
+                    shown += 1;
+                    let eco_tag = if fam.eco_from == fam.eco_to {
+                        fam.eco_from.to_string()
+                    } else {
+                        format!("{}–{}", fam.eco_from, fam.eco_to)
+                    };
+                    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    row.append(
+                        &gtk::Label::builder()
+                            .label(fam.name)
+                            .xalign(0.0)
+                            .hexpand(true)
+                            .ellipsize(gtk::pango::EllipsizeMode::End)
+                            .build(),
+                    );
+                    row.append(
+                        &gtk::Label::builder()
+                            .label(&eco_tag)
+                            .css_classes(["caption", "dim-label", "tabular-nums"])
+                            .build(),
+                    );
+                    let btn = gtk::Button::builder()
+                        .child(&row)
+                        .can_focus(false)
+                        .css_classes(["flat", "chess-row-btn"])
+                        .build();
+                    let filter = PickerOpeningFilter {
+                        name: fam.name.to_string(),
+                        eco_from: fam.eco_from.to_string(),
+                        eco_to: fam.eco_to.to_string(),
+                    };
+                    let cb_f = Rc::clone(&cb);
+                    let pop_f = pop.clone();
+                    btn.connect_clicked(move |_| {
+                        pop_f.popdown();
+                        cb_f(TrainAction::PickerSetOpening(Some(filter.clone())));
+                    });
+                    list_box.append(&btn);
+                }
+                if shown == 0 {
+                    list_box.append(
+                        &gtk::Label::builder()
+                            .label("No matching opening family")
+                            .margin_top(12)
+                            .margin_bottom(12)
+                            .css_classes(["caption", "dim-label"])
+                            .build(),
+                    );
+                }
+            })
+        };
+        populate_openings("");
+        {
+            let pop_fn = Rc::clone(&populate_openings);
+            opening_filter_entry.connect_search_changed(move |e| {
+                pop_fn(e.text().as_str());
+            });
+        }
+        let picker_opening_btn = gtk::MenuButton::builder()
+            .label("All openings")
+            .popover(&opening_popover)
+            .tooltip_text("Filter games by opening family & ECO range")
+            .build();
+
         let picker_search = gtk::SearchEntry::builder()
-            .placeholder_text("Filter player…")
+            .placeholder_text("Filter player, opening, or ECO…")
             .hexpand(true)
             .build();
         {
@@ -1350,49 +1591,184 @@ impl TrainView {
             .build();
         setup_row_a.append(&picker_db_dropdown);
         setup_row_a.append(&side_grp);
+        setup_row_a.append(&picker_start_move_box);
+        setup_row_a.append(&picker_from_pos_pill);
+        setup_row_a.append(
+            &gtk::Label::builder()
+                .label("Think timer (s)")
+                .css_classes(["caption", "dim-label"])
+                .build(),
+        );
+        setup_row_a.append(&picker_sec_spin);
+        setup_row_a.append(&gtk::Box::builder().hexpand(true).build());
+        setup_row_a.append(&picker_random_btn);
 
         let setup_row_b = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(8)
             .build();
-        setup_row_b.append(
-            &gtk::Label::builder()
-                .label("Start move")
-                .css_classes(["caption", "dim-label"])
-                .build(),
-        );
-        setup_row_b.append(&picker_move_spin);
-        setup_row_b.append(
-            &gtk::Label::builder()
-                .label("Timer (s)")
-                .css_classes(["caption", "dim-label"])
-                .build(),
-        );
-        setup_row_b.append(&picker_sec_spin);
+        setup_row_b.append(&picker_pos_toggle);
+        setup_row_b.append(&picker_opening_btn);
+        setup_row_b.append(&picker_search);
 
         setup_card.append(&setup_row_a);
         setup_card.append(&setup_row_b);
-        setup_card.append(&picker_search);
         picker_page.append(&setup_card);
+
+        let picker_chips_box = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(false)
+            .halign(gtk::Align::Start)
+            .row_spacing(4)
+            .column_spacing(6)
+            .max_children_per_line(8)
+            .visible(false)
+            .build();
+        picker_page.append(&picker_chips_box);
+
+        // Collapsible inline position board (left) + Matching games list (right)
+        let picker_body_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+
+        let picker_pos_col = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .width_request(360)
+            .hexpand(false)
+            .vexpand(true)
+            .visible(initial.picker_position_open)
+            .css_classes(["chess-surface"])
+            .build();
+        let pos_inner = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(8)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(10)
+            .margin_bottom(12)
+            .vexpand(true)
+            .build();
+        pos_inner.append(
+            &gtk::Label::builder()
+                .label("PLAY OUT A POSITION")
+                .xalign(0.0)
+                .css_classes(["chess-section-label"])
+                .build(),
+        );
+        let picker_pos_opening_lbl = gtk::Label::builder()
+            .label("Starting position — play moves to filter games")
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(38)
+            .css_classes(["caption", "dim-label"])
+            .build();
+        pos_inner.append(&picker_pos_opening_lbl);
+        let picker_board = BoardWidget::new(
+            BoardRenderModel::with_defaults(
+                chess::START_FEN.to_string(),
+                "white".to_string(),
+                false,
+                initial.picker_position.board_state.legal_moves.clone(),
+                Orientation::White,
+                BoardInteraction::default(),
+                palette.clone(),
+                config.board_preset,
+                config.piece_set,
+                config.wood_grain,
+                config.coords,
+                false,
+            ),
+            Rc::clone(&assets),
+        );
+        picker_board.widget().set_size_request(300, 300);
+        {
+            let cb = Rc::clone(&on_action);
+            picker_board.connect_move(move |uci| cb(TrainAction::PickerPositionMove(uci)));
+        }
+        pos_inner.append(picker_board.widget());
+        let picker_pos_line_lbl = gtk::Label::builder()
+            .label("")
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(38)
+            .visible(false)
+            .css_classes(["caption", "dim-label", "tabular-nums"])
+            .build();
+        pos_inner.append(&picker_pos_line_lbl);
+
+        let pos_btns = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        let pos_nav_grp = gtk::Box::builder().css_classes(["linked"]).build();
+        let picker_pos_back_btn = gtk::Button::builder()
+            .icon_name("go-previous-symbolic")
+            .tooltip_text("Take back move")
+            .sensitive(false)
+            .build();
+        let picker_pos_fwd_btn = gtk::Button::builder()
+            .icon_name("go-next-symbolic")
+            .tooltip_text("Step forward")
+            .sensitive(false)
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            picker_pos_back_btn.connect_clicked(move |_| cb(TrainAction::PickerPositionStep(-1)));
+        }
+        {
+            let cb = Rc::clone(&on_action);
+            picker_pos_fwd_btn.connect_clicked(move |_| cb(TrainAction::PickerPositionStep(1)));
+        }
+        pos_nav_grp.append(&picker_pos_back_btn);
+        pos_nav_grp.append(&picker_pos_fwd_btn);
+        let picker_pos_flip_btn = gtk::Button::builder()
+            .label("Flip")
+            .css_classes(["flat"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            picker_pos_flip_btn.connect_clicked(move |_| cb(TrainAction::PickerPositionFlip));
+        }
+        let picker_pos_reset_btn = gtk::Button::builder()
+            .label("Reset")
+            .css_classes(["flat"])
+            .sensitive(false)
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            picker_pos_reset_btn.connect_clicked(move |_| cb(TrainAction::PickerPositionReset));
+        }
+        pos_btns.append(&pos_nav_grp);
+        pos_btns.append(&picker_pos_flip_btn);
+        pos_btns.append(&gtk::Box::builder().hexpand(true).build());
+        pos_btns.append(&picker_pos_reset_btn);
+        pos_inner.append(&pos_btns);
+        picker_pos_col.append(&pos_inner);
 
         let picker_surface = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(4)
             .css_classes(["chess-surface"])
+            .hexpand(true)
             .vexpand(true)
             .build();
-        picker_surface.append(
-            &gtk::Label::builder()
-                .label("PICK A GAME TO START — SESSION PERSISTS AUTOMATICALLY IN SQLITE")
-                .xalign(0.0)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .margin_start(14)
-                .margin_end(14)
-                .margin_top(10)
-                .margin_bottom(4)
-                .css_classes(["chess-section-label"])
-                .build(),
-        );
+        let picker_header_lbl = gtk::Label::builder()
+            .label("PICK A GAME TO START — SESSION PERSISTS AUTOMATICALLY IN SQLITE")
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .margin_start(14)
+            .margin_end(14)
+            .margin_top(10)
+            .margin_bottom(4)
+            .css_classes(["chess-section-label"])
+            .build();
+        picker_surface.append(&picker_header_lbl);
         picker_surface.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let picker_rows_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -1408,7 +1784,9 @@ impl TrainView {
             .child(&picker_rows_box)
             .build();
         picker_surface.append(&picker_scroll);
-        picker_page.append(&picker_surface);
+        picker_body_box.append(&picker_pos_col);
+        picker_body_box.append(&picker_surface);
+        picker_page.append(&picker_body_box);
         master_stack.add_named(&picker_page, Some("picker"));
 
         // Active Guess-the-Move session board + recorder panel
@@ -1488,6 +1866,32 @@ impl TrainView {
             .css_classes(["title-4"])
             .build();
 
+        // Thinking countdown lock card (prevents hasty, impulsive moves until timer finishes)
+        let master_think_card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(5)
+            .css_classes(["chess-stat-card"])
+            .visible(false)
+            .build();
+        let master_think_countdown_lbl = gtk::Label::builder()
+            .label("Board locked · 02:00 remaining")
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(32)
+            .css_classes(["heading", "tabular-nums"])
+            .build();
+        let master_think_hint_lbl = gtk::Label::builder()
+            .label("Calculate candidate moves and replies before playing. You can right-click to draw calculation arrows while thinking.")
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .max_width_chars(36)
+            .css_classes(["caption", "dim-label"])
+            .build();
+        master_think_card.append(&master_think_countdown_lbl);
+        master_think_card.append(&master_think_hint_lbl);
+
         // Explaining phase card + inline voice note recorder
         let master_explain_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -1495,23 +1899,136 @@ impl TrainView {
             .css_classes(["chess-stat-card"])
             .visible(false)
             .build();
+        let explain_hdr = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
         let master_guess_lbl = gtk::Label::builder()
             .xalign(0.0)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["heading"])
             .build();
-        let master_note_entry = gtk::Entry::builder()
-            .placeholder_text("Explain your idea before revealing (optional)…")
+        let undo_inner = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .build();
+        undo_inner.append(
+            &gtk::Image::builder()
+                .icon_name("edit-undo-symbolic")
+                .pixel_size(14)
+                .build(),
+        );
+        undo_inner.append(&gtk::Label::new(Some("Change move")));
+        let master_undo_btn = gtk::Button::builder()
+            .child(&undo_inner)
+            .tooltip_text("Undo candidate move and choose a different one (keeps your notes)")
+            .can_focus(false)
+            .css_classes(["flat", "caption"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            master_undo_btn.connect_clicked(move |_| cb(TrainAction::MasterUndoGuess));
+        }
+        explain_hdr.append(&master_guess_lbl);
+        explain_hdr.append(&master_undo_btn);
+
+        let note_hdr = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        let note_hdr_lbl = gtk::Label::builder()
+            .label("EXPLANATION")
+            .xalign(0.0)
+            .hexpand(true)
+            .valign(gtk::Align::Center)
+            .css_classes(["chess-section-label"])
+            .build();
+        let master_note_dictate_btn = gtk::Button::builder()
+            .icon_name("audio-input-microphone-symbolic")
+            .tooltip_text("Dictate explanation with Superwhisper")
+            .can_focus(false)
+            .visible(false)
+            .css_classes(["flat", "chess-nag-btn"])
+            .build();
+        {
+            let cb = Rc::clone(&on_action);
+            master_note_dictate_btn.connect_clicked(move |_| cb(TrainAction::MasterToggleDictate));
+        }
+        let master_note_clear_btn = gtk::Button::builder()
+            .icon_name("user-trash-symbolic")
+            .tooltip_text("Clear explanation note")
+            .can_focus(false)
+            .sensitive(false)
+            .css_classes(["flat", "chess-nag-btn"])
+            .build();
+        note_hdr.append(&note_hdr_lbl);
+        note_hdr.append(&master_note_dictate_btn);
+        note_hdr.append(&master_note_clear_btn);
+
+        let master_note_view = gtk::TextView::builder()
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .accepts_tab(false)
+            .left_margin(8)
+            .right_margin(8)
+            .top_margin(6)
+            .bottom_margin(6)
+            .hexpand(true)
+            .vexpand(false)
+            .css_classes(["chess-note-view"])
+            .build();
+        master_note_view.update_property(&[gtk::accessible::Property::Label("Move explanation")]);
+        let master_note_placeholder = gtk::Label::builder()
+            .label("Write or dictate your idea, or record audio below…")
+            .xalign(0.0)
+            .yalign(0.0)
+            .margin_start(9)
+            .margin_top(6)
+            .can_target(false)
+            .css_classes(["dim-label", "caption"])
             .build();
         {
             let cb = Rc::clone(&on_action);
             let g = Rc::clone(&syncing_ui);
-            master_note_entry.connect_changed(move |e| {
+            let ph = master_note_placeholder.clone();
+            let clr = master_note_clear_btn.clone();
+            master_note_view.buffer().connect_changed(move |buf| {
+                let text = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), false)
+                    .to_string();
+                let empty = text.is_empty();
+                ph.set_visible(empty);
+                let has_text = !text.trim().is_empty();
+                clr.set_sensitive(has_text);
+                if has_text {
+                    clr.add_css_class("destructive-action");
+                } else {
+                    clr.remove_css_class("destructive-action");
+                }
                 if !g.get() {
-                    cb(TrainAction::MasterNoteChanged(e.text().to_string()));
+                    cb(TrainAction::MasterNoteChanged(text));
                 }
             });
         }
+        {
+            let view_ref = master_note_view.clone();
+            master_note_clear_btn.connect_clicked(move |_| {
+                view_ref.buffer().set_text("");
+            });
+        }
+        let master_note_overlay = gtk::Overlay::builder().child(&master_note_view).build();
+        master_note_overlay.add_overlay(&master_note_placeholder);
+        let master_note_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .height_request(104)
+            .hexpand(true)
+            .vexpand(false)
+            .propagate_natural_height(false)
+            .css_classes(["chess-note-scroll"])
+            .child(&master_note_overlay)
+            .build();
 
         // Inline PipeWire/ALSA recorder bar
         let rec_row = gtk::Box::builder()
@@ -1573,7 +2090,7 @@ impl TrainView {
             .build();
         let audio_transcribe_btn = gtk::Button::builder()
             .label("Transcribe")
-            .tooltip_text("Run local whisper-cli transcription")
+            .tooltip_text("Transcribe voice note with Superwhisper or whisper-cli")
             .css_classes(["flat"])
             .build();
         {
@@ -1613,8 +2130,9 @@ impl TrainView {
             master_reveal_btn.connect_clicked(move |_| cb(TrainAction::MasterReveal));
         }
 
-        master_explain_box.append(&master_guess_lbl);
-        master_explain_box.append(&master_note_entry);
+        master_explain_box.append(&explain_hdr);
+        master_explain_box.append(&note_hdr);
+        master_explain_box.append(&master_note_scroll);
         master_explain_box.append(&rec_row);
         master_explain_box.append(&audio_chip_box);
         master_explain_box.append(&master_reveal_btn);
@@ -1702,6 +2220,7 @@ impl TrainView {
         master_body.append(&mr_top);
         master_body.append(&master_title_lbl);
         master_body.append(&master_status_lbl);
+        master_body.append(&master_think_card);
         master_body.append(&master_explain_box);
         master_body.append(&master_result_box);
         master_body.append(&mr_act);
@@ -1869,10 +2388,27 @@ impl TrainView {
             picker_db_names,
             picker_db_labels: RefCell::new(vec!["No database".into()]),
             picker_search,
+            picker_winner_btn,
             picker_white_btn,
             picker_black_btn,
+            picker_start_move_box,
+            picker_from_pos_pill,
             picker_move_spin,
             picker_sec_spin,
+            picker_random_btn,
+            picker_pos_toggle,
+            picker_opening_btn,
+            picker_chips_box,
+            picker_body_box,
+            picker_pos_col,
+            picker_pos_opening_lbl,
+            picker_pos_line_lbl,
+            picker_board,
+            picker_pos_back_btn,
+            picker_pos_fwd_btn,
+            picker_pos_reset_btn,
+            last_picker_pos_key: RefCell::new((0, chess::START_FEN.into(), Orientation::White)),
+            picker_header_lbl,
             picker_rows_box,
             master_active_box,
             master_board,
@@ -1881,9 +2417,15 @@ impl TrainView {
             master_title_lbl,
             master_timer_lbl,
             master_status_lbl,
+            master_think_card,
+            master_think_countdown_lbl,
             master_explain_box,
             master_guess_lbl,
-            master_note_entry,
+            master_undo_btn,
+            master_note_view,
+            master_note_placeholder,
+            master_note_dictate_btn,
+            master_note_clear_btn,
             rec_btn,
             rec_meter,
             rec_meter_state,
@@ -1913,6 +2455,22 @@ impl TrainView {
         &self.root
     }
 
+    pub fn gym_board(&self) -> &BoardWidget {
+        &self.gym_board
+    }
+
+    pub fn puzzle_board(&self) -> &BoardWidget {
+        &self.puzzle_board
+    }
+
+    pub fn picker_board(&self) -> &BoardWidget {
+        &self.picker_board
+    }
+
+    pub fn master_board(&self) -> &BoardWidget {
+        &self.master_board
+    }
+
     pub fn disable_transitions_for_capture(&self) {
         self.tab_stack
             .set_transition_type(gtk::StackTransitionType::None);
@@ -1924,6 +2482,10 @@ impl TrainView {
             self.root.set_margin_end(10);
             self.resume_card.set_orientation(gtk::Orientation::Vertical);
             self.setup_card.set_orientation(gtk::Orientation::Vertical);
+            self.picker_body_box
+                .set_orientation(gtk::Orientation::Vertical);
+            self.picker_pos_col.set_width_request(-1);
+            self.picker_pos_col.set_hexpand(true);
             self.gym_focus_box
                 .set_orientation(gtk::Orientation::Vertical);
             self.gym_right_col.set_width_request(-1);
@@ -1952,11 +2514,12 @@ impl TrainView {
             self.root.set_margin_end(m);
             self.resume_card
                 .set_orientation(gtk::Orientation::Horizontal);
-            self.setup_card.set_orientation(if compact {
-                gtk::Orientation::Vertical
-            } else {
-                gtk::Orientation::Horizontal
-            });
+            self.setup_card.set_orientation(gtk::Orientation::Vertical);
+            self.picker_body_box
+                .set_orientation(gtk::Orientation::Horizontal);
+            self.picker_pos_col
+                .set_width_request(if compact { 310 } else { 360 });
+            self.picker_pos_col.set_hexpand(false);
             self.gym_focus_box
                 .set_orientation(gtk::Orientation::Horizontal);
             self.gym_right_col
@@ -1997,8 +2560,79 @@ impl TrainView {
 
     /// Lightweight 1 Hz thinking countdown label update.
     pub fn update_timer_label(&self, secs_left: u64) {
-        self.master_timer_lbl
-            .set_label(&format!("{:02}:{:02}", secs_left / 60, secs_left % 60));
+        self.master_timer_lbl.remove_css_class("grade-best");
+        if secs_left == 0 {
+            self.master_timer_lbl.set_label("Ready");
+            self.master_timer_lbl.add_css_class("grade-best");
+            self.master_think_card.set_visible(false);
+        } else {
+            let formatted = format!("{:02}:{:02}", secs_left / 60, secs_left % 60);
+            self.master_timer_lbl.set_label(&formatted);
+            self.master_think_countdown_lbl
+                .set_label(&format!("Board locked · {formatted} remaining"));
+        }
+    }
+
+    pub fn focus_master_note(&self) {
+        if !self.master_note_view.has_focus() {
+            self.master_note_view.grab_focus();
+        }
+    }
+
+    pub fn current_master_note_text(&self) -> String {
+        let buf = self.master_note_view.buffer();
+        buf.text(&buf.start_iter(), &buf.end_iter(), false)
+            .to_string()
+    }
+
+    pub fn insert_dictated_master_note(&self, dictated: &str) {
+        let buf = self.master_note_view.buffer();
+        let insert_mark = buf.get_insert();
+        let mut iter = buf.iter_at_mark(&insert_mark);
+        let before = buf.text(&buf.start_iter(), &iter, false).to_string();
+        let after = buf.text(&iter, &buf.end_iter(), false).to_string();
+        let chunk = crate::superwhisper::format_insertion(&before, &after, dictated);
+        if !chunk.is_empty() {
+            buf.insert(&mut iter, &chunk);
+        }
+        self.master_note_view.grab_focus();
+    }
+
+    pub fn set_dictation_ui(&self, available: bool, phase: &str, shortcut: Option<&str>) {
+        self.master_note_dictate_btn.set_visible(available);
+        if !available {
+            return;
+        }
+        self.master_note_dictate_btn
+            .remove_css_class("destructive-action");
+        match phase {
+            "recording" => {
+                self.master_note_dictate_btn
+                    .set_icon_name("media-playback-stop-symbolic");
+                self.master_note_dictate_btn
+                    .add_css_class("destructive-action");
+                self.master_note_dictate_btn.set_sensitive(true);
+                self.master_note_dictate_btn
+                    .set_tooltip_text(Some("Stop Superwhisper dictation"));
+            }
+            "transcribing" => {
+                self.master_note_dictate_btn
+                    .set_icon_name("audio-input-microphone-symbolic");
+                self.master_note_dictate_btn.set_sensitive(false);
+                self.master_note_dictate_btn
+                    .set_tooltip_text(Some("Transcribing with Superwhisper…"));
+            }
+            _ => {
+                self.master_note_dictate_btn
+                    .set_icon_name("audio-input-microphone-symbolic");
+                self.master_note_dictate_btn.set_sensitive(true);
+                let tip = match shortcut {
+                    Some(sc) if !sc.is_empty() => format!("Dictate with Superwhisper ({sc})"),
+                    _ => "Dictate with Superwhisper".into(),
+                };
+                self.master_note_dictate_btn.set_tooltip_text(Some(&tip));
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2482,11 +3116,8 @@ impl TrainView {
                 format!("{d}")
             };
             self.puzzle_delta_lbl.set_label(&text);
-            self.puzzle_delta_lbl.add_css_class(if d > 0 {
-                "grade-best"
-            } else {
-                "grade-blunder"
-            });
+            self.puzzle_delta_lbl
+                .add_css_class(if d > 0 { "grade-best" } else { "grade-blunder" });
             self.puzzle_delta_lbl.set_visible(true);
         } else {
             self.puzzle_delta_lbl.set_visible(false);
@@ -2664,7 +3295,8 @@ impl TrainView {
                 }
             }
             PuzzlePhase::WaitingReply => {
-                self.puzzle_prompt_lbl.set_label("Good move! Opponent responding…");
+                self.puzzle_prompt_lbl
+                    .set_label("Good move! Opponent responding…");
                 self.puzzle_verdict_box.set_visible(false);
             }
             PuzzlePhase::Failed {
@@ -2764,8 +3396,7 @@ impl TrainView {
         self.puzzle_retry_btn.set_visible(is_failed);
         self.puzzle_replay_btn.set_visible(complete);
         self.puzzle_next_btn.set_label("Next puzzle →");
-        self.puzzle_next_btn
-            .set_visible(complete || is_failed);
+        self.puzzle_next_btn.set_visible(complete || is_failed);
         self.puzzle_next_btn.set_sensitive(!st.puzzle_loading);
         self.puzzle_hint_btn.set_visible(is_solving);
         self.puzzle_hint_btn.set_sensitive(!st.puzzle_loading);
@@ -2783,7 +3414,7 @@ impl TrainView {
     ) {
         if let Some(ref s) = st.active_master {
             self.master_stack.set_visible_child_name("active");
-            let fen = s.current_fen().to_string();
+            let fen = s.display_fen().to_string();
             let phase_tag = match &s.phase {
                 MasterPhase::Choosing => "choose",
                 MasterPhase::Explaining { .. } => "explain",
@@ -2821,7 +3452,7 @@ impl TrainView {
                 m.coords = config.coords;
                 m.show_eval_bar = false;
                 m.engine_arrow = None;
-                m.input_locked = !matches!(s.phase, MasterPhase::Choosing);
+                m.input_locked = !matches!(s.phase, MasterPhase::Choosing) || s.seconds_left > 0;
             });
 
             self.master_header_lbl.set_label(&format!(
@@ -2845,21 +3476,68 @@ impl TrainView {
 
             match &s.phase {
                 MasterPhase::Choosing => {
-                    self.master_status_lbl
-                        .set_label("Choose your move on the board");
+                    let locked_thinking = s.is_thinking_locked();
+                    if locked_thinking {
+                        if s.entries.is_empty()
+                            && let Some(ref intro) = s.intro_opponent_move
+                        {
+                            self.master_status_lbl.set_label(&format!(
+                                "Opponent played {intro} — calculate before moving"
+                            ));
+                        } else {
+                            self.master_status_lbl
+                                .set_label("Thinking time — calculate before moving");
+                        }
+                    } else if s.has_explanation() {
+                        self.master_status_lbl
+                            .set_label("Choose a different move (your explanation is kept)");
+                    } else if s.entries.is_empty()
+                        && let Some(ref intro) = s.intro_opponent_move
+                    {
+                        self.master_status_lbl
+                            .set_label(&format!("Opponent played {intro} — choose your move"));
+                    } else {
+                        self.master_status_lbl
+                            .set_label("Choose your move on the board");
+                    }
+                    self.master_think_card.set_visible(locked_thinking);
                     self.master_explain_box.set_visible(false);
                     self.master_result_box.set_visible(false);
                     self.master_next_btn.set_visible(false);
                     self.master_finish_btn.set_visible(!s.entries.is_empty());
                 }
                 MasterPhase::Explaining { guess_san, .. } => {
-                    self.master_status_lbl
-                        .set_label("Explain your move (optional)");
+                    self.master_think_card.set_visible(false);
+                    self.master_status_lbl.set_label("Explain your move");
                     self.master_explain_box.set_visible(true);
                     self.master_guess_lbl
-                        .set_label(&format!("Candidate locked: {guess_san}"));
-                    if self.master_note_entry.text().as_str() != s.pending_note {
-                        self.master_note_entry.set_text(&s.pending_note);
+                        .set_label(&format!("Candidate: {guess_san}"));
+                    self.master_undo_btn
+                        .set_sensitive(!st.recording_active && !s.checking_eval);
+                    let buf = self.master_note_view.buffer();
+                    let cur_text = buf
+                        .text(&buf.start_iter(), &buf.end_iter(), false)
+                        .to_string();
+                    if (pos_changed || !self.master_note_view.has_focus())
+                        && cur_text != s.pending_note
+                    {
+                        buf.set_text(&s.pending_note);
+                    }
+                    let visible_text = if self.master_note_view.has_focus() && !pos_changed {
+                        cur_text
+                    } else {
+                        s.pending_note.clone()
+                    };
+                    self.master_note_placeholder
+                        .set_visible(visible_text.is_empty());
+                    let has_note = !visible_text.trim().is_empty();
+                    self.master_note_clear_btn.set_sensitive(has_note);
+                    if has_note {
+                        self.master_note_clear_btn
+                            .add_css_class("destructive-action");
+                    } else {
+                        self.master_note_clear_btn
+                            .remove_css_class("destructive-action");
                     }
                     self.rec_btn.set_label(if st.recording_active {
                         "■ Stop"
@@ -2895,18 +3573,35 @@ impl TrainView {
                     } else {
                         self.audio_chip_box.set_visible(false);
                     }
-                    self.master_reveal_btn
-                        .set_sensitive(!st.recording_active && !s.checking_eval);
+                    let has_explanation = has_note || s.pending_audio.is_some();
+                    let can_reveal = has_explanation && !st.recording_active && !s.checking_eval;
+                    self.master_reveal_btn.set_sensitive(can_reveal);
+                    if can_reveal {
+                        self.master_reveal_btn.add_css_class("suggested-action");
+                    } else {
+                        self.master_reveal_btn.remove_css_class("suggested-action");
+                    }
                     self.master_reveal_btn.set_label(if s.checking_eval {
                         "Checking with Stockfish…"
+                    } else if !has_explanation {
+                        "Explain via text or audio to reveal"
                     } else {
                         "Reveal master move"
                     });
+                    self.master_reveal_btn
+                        .set_tooltip_text(Some(if st.recording_active {
+                            "Stop recording before revealing the master move"
+                        } else if !has_explanation {
+                            "Write a note or record a voice explanation before revealing"
+                        } else {
+                            "Reveal the master move and compare your idea"
+                        }));
                     self.master_result_box.set_visible(false);
                     self.master_next_btn.set_visible(false);
                     self.master_finish_btn.set_visible(false);
                 }
                 MasterPhase::Revealed => {
+                    self.master_think_card.set_visible(false);
                     self.master_explain_box.set_visible(false);
                     if let Some(last) = s.entries.last() {
                         self.master_status_lbl.set_label(if last.matched_master {
@@ -2948,6 +3643,7 @@ impl TrainView {
                     self.master_finish_btn.set_visible(true);
                 }
                 MasterPhase::Complete => {
+                    self.master_think_card.set_visible(false);
                     self.master_status_lbl.set_label(&format!(
                         "Session complete · {}/{} matched",
                         s.matched_count(),
@@ -2962,7 +3658,13 @@ impl TrainView {
             return;
         }
 
-        // Picker view
+        // Picker view — ensure board is cleanly unlocked & stale session state cleared on exit
+        *self.last_master_key.borrow_mut() = (None, 0, String::new(), String::new());
+        self.master_think_card.set_visible(false);
+        self.master_board.update(true, |m| {
+            m.input_locked = false;
+            m.interaction = BoardInteraction::default();
+        });
         self.master_stack.set_visible_child_name("picker");
         if let Some((ref rec, ref title)) = st.resumable_session {
             self.resume_card.set_visible(true);
@@ -3015,8 +3717,15 @@ impl TrainView {
         }
         self.picker_db_dropdown.set_sensitive(!databases.is_empty());
 
-        self.picker_white_btn.set_active(st.picker_side != "black");
+        self.picker_winner_btn.set_active(
+            st.picker_side == "winner" || (st.picker_side != "white" && st.picker_side != "black"),
+        );
+        self.picker_white_btn.set_active(st.picker_side == "white");
         self.picker_black_btn.set_active(st.picker_side == "black");
+
+        let pos_filtered = st.picker_position.is_filtered();
+        self.picker_start_move_box.set_visible(!pos_filtered);
+        self.picker_from_pos_pill.set_visible(pos_filtered);
         if self.picker_move_spin.value().round() as u32 != st.picker_start_move {
             self.picker_move_spin
                 .set_value(f64::from(st.picker_start_move));
@@ -3027,12 +3736,149 @@ impl TrainView {
         if self.picker_search.text().as_str() != st.picker_query {
             self.picker_search.set_text(&st.picker_query);
         }
+        self.picker_pos_toggle.set_active(st.picker_position_open);
+        self.picker_pos_col.set_visible(st.picker_position_open);
+        let opening_lbl = st
+            .picker_opening
+            .as_ref()
+            .map(|o| o.name.as_str())
+            .unwrap_or("All openings");
+        if self.picker_opening_btn.label().as_deref() != Some(opening_lbl) {
+            self.picker_opening_btn.set_label(opening_lbl);
+        }
+        self.picker_random_btn
+            .set_sensitive(!st.picker_games.is_empty() && !st.picker_loading);
+
+        // Active filter chips (Position + Opening)
+        clear_flowbox(&self.picker_chips_box);
+        let mut chip_count = 0usize;
+        if pos_filtered {
+            chip_count += 1;
+            let btn = gtk::Button::builder()
+                .label(format!("{} ×", st.picker_position.chip_label()))
+                .can_focus(false)
+                .css_classes(["flat", "chess-chip"])
+                .tooltip_text("Click to clear position filter")
+                .build();
+            let cb = Rc::clone(&self.on_action);
+            btn.connect_clicked(move |_| cb(TrainAction::PickerPositionReset));
+            self.picker_chips_box.insert(&btn, -1);
+        }
+        if let Some(ref op) = st.picker_opening {
+            chip_count += 1;
+            let eco_tag = if op.eco_from == op.eco_to {
+                op.eco_from.clone()
+            } else {
+                format!("{}–{}", op.eco_from, op.eco_to)
+            };
+            let btn = gtk::Button::builder()
+                .label(format!("Opening: {} ({eco_tag}) ×", op.name))
+                .can_focus(false)
+                .css_classes(["flat", "chess-chip"])
+                .tooltip_text("Click to clear opening filter")
+                .build();
+            let cb = Rc::clone(&self.on_action);
+            btn.connect_clicked(move |_| cb(TrainAction::PickerSetOpening(None)));
+            self.picker_chips_box.insert(&btn, -1);
+        }
+        if chip_count > 1 {
+            let clear = gtk::Button::builder()
+                .label("Clear all")
+                .can_focus(false)
+                .css_classes(["flat", "caption"])
+                .build();
+            let cb = Rc::clone(&self.on_action);
+            clear.connect_clicked(move |_| cb(TrainAction::PickerClearFilters));
+            self.picker_chips_box.insert(&clear, -1);
+        }
+        self.picker_chips_box.set_visible(chip_count > 0);
+
+        // Sync inline position mini-board when open
+        if st.picker_position_open {
+            let pp = &st.picker_position;
+            let pfen = pp.current_fen().to_string();
+            let pkey = (pp.current_node, pfen.clone(), pp.orientation);
+            let pos_changed = {
+                let mut prev = self.last_picker_pos_key.borrow_mut();
+                if *prev != pkey {
+                    *prev = pkey;
+                    true
+                } else {
+                    false
+                }
+            };
+            self.picker_board.update(pos_changed, |m| {
+                m.fen = pfen;
+                m.turn = pp.board_state.turn.clone();
+                m.in_check = pp.board_state.check;
+                m.legal_moves = pp.board_state.legal_moves.clone();
+                m.orientation = pp.orientation;
+                if pos_changed {
+                    m.interaction = pp.interaction.clone();
+                }
+                m.palette = palette.clone();
+                m.preset = config.board_preset;
+                m.piece_set = config.piece_set;
+                m.wood_grain = config.wood_grain;
+                m.coords = config.coords;
+                m.show_eval_bar = false;
+                m.eval_score = None;
+                m.engine_arrow = None;
+                m.input_locked = false;
+            });
+            self.picker_pos_opening_lbl.set_label(&pp.opening_label());
+            let line_txt = pp.line_san();
+            self.picker_pos_line_lbl.set_label(&line_txt);
+            self.picker_pos_line_lbl.set_visible(!line_txt.is_empty());
+            self.picker_pos_back_btn.set_sensitive(pp.can_step_back());
+            self.picker_pos_fwd_btn.set_sensitive(pp.can_step_forward());
+            self.picker_pos_reset_btn.set_sensitive(pp.is_filtered());
+        }
+
+        // Dynamic picker list header
+        let hdr_text = if st.picker_loading {
+            "SEARCHING MATCHING GAMES…".to_string()
+        } else if pos_filtered {
+            format!(
+                "{} MATCHING GAMES · STARTS AT FILTERED POSITION",
+                st.picker_total
+            )
+        } else if st.picker_total > 0 {
+            format!(
+                "{} MATCHING GAMES · PICK ONE OR CLICK RANDOM GAME",
+                st.picker_total
+            )
+        } else {
+            "PICK A GAME TO START — SESSION PERSISTS AUTOMATICALLY IN SQLITE".to_string()
+        };
+        self.picker_header_lbl.set_label(&hdr_text);
 
         clear_box(&self.picker_rows_box);
-        if st.picker_games.is_empty() {
+        if st.picker_loading && st.picker_games.is_empty() {
             self.picker_rows_box.append(
                 &gtk::Label::builder()
-                    .label("Import a PGN database or connect Chess.com in the Games hub to practise Guess the Move.")
+                    .label("Searching database…")
+                    .halign(gtk::Align::Center)
+                    .margin_top(42)
+                    .css_classes(["caption", "dim-label"])
+                    .build(),
+            );
+            return;
+        }
+        if st.picker_games.is_empty() {
+            let empty_msg = if databases.is_empty() {
+                "Import a PGN database or connect Chess.com in the Games hub to practise Guess the Move."
+            } else if pos_filtered
+                || st.picker_opening.is_some()
+                || !st.picker_query.trim().is_empty()
+            {
+                "No games match the current position or opening filter — take back a move or clear filters."
+            } else {
+                "No games with at least 6 moves in this database."
+            };
+            self.picker_rows_box.append(
+                &gtk::Label::builder()
+                    .label(empty_msg)
                     .wrap(true)
                     .halign(gtk::Align::Center)
                     .margin_top(42)
@@ -3043,30 +3889,55 @@ impl TrainView {
         }
         for g in &st.picker_games {
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-            line.append(
+            let left_col = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(2)
+                .hexpand(true)
+                .build();
+            left_col.append(
                 &gtk::Label::builder()
                     .label(format!("{} – {}", g.white, g.black))
                     .xalign(0.0)
-                    .hexpand(true)
                     .ellipsize(gtk::pango::EllipsizeMode::End)
                     .build(),
             );
+            let opening_sub = if !g.opening.trim().is_empty() {
+                if !g.eco.is_empty() {
+                    format!("{} · {}", g.eco, g.opening.trim())
+                } else {
+                    g.opening.trim().to_string()
+                }
+            } else if !g.eco.is_empty() {
+                g.eco.clone()
+            } else {
+                String::new()
+            };
+            if !opening_sub.is_empty() {
+                left_col.append(
+                    &gtk::Label::builder()
+                        .label(&opening_sub)
+                        .xalign(0.0)
+                        .ellipsize(gtk::pango::EllipsizeMode::End)
+                        .css_classes(["caption", "dim-label"])
+                        .build(),
+                );
+            }
+            line.append(&left_col);
             let res = if g.result == "1/2-1/2" {
                 "½-½"
             } else {
                 g.result.as_str()
             };
+            let year = g.date.get(..4).unwrap_or("");
+            let meta_lbl = if !year.is_empty() && year != "????" {
+                format!("{res} · {} moves · {year}", g.plies.div_ceil(2))
+            } else {
+                format!("{res} · {} moves", g.plies.div_ceil(2))
+            };
             line.append(
                 &gtk::Label::builder()
-                    .label(format!(
-                        "{res} · {} moves · {}",
-                        g.plies.div_ceil(2),
-                        if g.eco.is_empty() {
-                            "—"
-                        } else {
-                            g.eco.as_str()
-                        }
-                    ))
+                    .label(meta_lbl)
+                    .valign(gtk::Align::Center)
                     .css_classes(["caption", "dim-label", "tabular-nums"])
                     .build(),
             );
@@ -3077,8 +3948,9 @@ impl TrainView {
                 .css_classes(["flat", "chess-row-btn"])
                 .build();
             let gid = g.id;
+            let node = g.node;
             let cb = Rc::clone(&self.on_action);
-            btn.connect_clicked(move |_| cb(TrainAction::MasterStartGame(gid)));
+            btn.connect_clicked(move |_| cb(TrainAction::MasterStartGame { game_id: gid, node }));
             self.picker_rows_box.append(&btn);
         }
     }
@@ -3098,7 +3970,7 @@ impl TrainView {
             );
             self.history_detail_box.append(
                 &gtk::Label::builder()
-                    .label("Complete a Guess the Move session to replay voice notes, run optional whisper-cli transcription, and export annotated PGNs.")
+                    .label("Complete a Guess the Move session to replay voice notes, transcribe them with Superwhisper or whisper-cli, and export annotated PGNs.")
                     .wrap(true)
                     .halign(gtk::Align::Center)
                     .margin_top(60)

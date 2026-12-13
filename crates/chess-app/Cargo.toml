@@ -11,6 +11,10 @@ description = "Native GTK 4 / Libadwaita chess study workspace for Omarchy"
 name = "chess-study"
 path = "src/main.rs"
 
+[[test]]
+name = "user_flows"
+harness = false
+
 [workspace]
 
 [dependencies]

@@ -305,7 +305,8 @@ pub fn parse_api_puzzle(raw: &str, daily_date: Option<&str>) -> Result<Puzzle, S
 }
 
 fn parse_api_batch_first(raw: &str) -> Result<Puzzle, String> {
-    let v: Json = serde_json::from_str(raw).map_err(|e| format!("Invalid puzzle batch JSON: {e}"))?;
+    let v: Json =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid puzzle batch JSON: {e}"))?;
     let first = v["puzzles"]
         .as_array()
         .and_then(|a| a.first())
@@ -1084,10 +1085,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_db(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "chess-study-puzzles-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("chess-study-puzzles-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("study.sqlite");

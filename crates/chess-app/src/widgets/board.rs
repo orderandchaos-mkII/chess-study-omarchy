@@ -1,7 +1,7 @@
 //! Custom HiDPI chessboard widget rendered onto a `gtk::DrawingArea` with
 //! `resvg`-cached SVG pieces, optional JPEG wood grain, click-to-move, pointer
-//! drag-and-drop, right-click arrows/highlights, single-Tab-stop roving
-//! keyboard focus, and a `gtk::Popover` promotion picker.
+//! drag-and-drop, right-click arrows/highlights, and a `gtk::Popover` promotion
+//! picker.
 
 use crate::{assets::AssetCache, widgets::eval_bar};
 use chess_core::chess::LegalMove;
@@ -123,6 +123,8 @@ pub struct BoardWidget {
     area: gtk::DrawingArea,
     model: Rc<RefCell<BoardRenderModel>>,
     promo_popover: gtk::Popover,
+    promo_box: gtk::Box,
+    dispatch_action: Rc<dyn Fn(BoardAction)>,
     cursor_name: Rc<Cell<Option<&'static str>>>,
     on_move: MoveCallback,
     on_stage_width: StageWidthCallback,
@@ -155,7 +157,7 @@ impl BoardWidget {
         let area = gtk::DrawingArea::builder()
             .hexpand(true)
             .vexpand(true)
-            .focusable(true)
+            .focusable(false)
             .content_width(140)
             .content_height(140)
             .build();
@@ -641,96 +643,12 @@ impl BoardWidget {
         }
         area.add_controller(right_drag);
 
-        // Focus ring for single-Tab-stop roving keyboard cursor
-        let focus_ctrl = gtk::EventControllerFocus::new();
-        {
-            let area = area.clone();
-            let model = Rc::clone(&model);
-            focus_ctrl.connect_enter(move |_| {
-                model.borrow_mut().interaction.keyboard_focus = true;
-                area.queue_draw();
-            });
-        }
-        {
-            let area = area.clone();
-            let model = Rc::clone(&model);
-            focus_ctrl.connect_leave(move |_| {
-                model.borrow_mut().interaction.keyboard_focus = false;
-                area.queue_draw();
-            });
-        }
-        area.add_controller(focus_ctrl);
-
-        // Keyboard roving focus (arrows + Space/Enter + Escape)
-        let key_ctrl = gtk::EventControllerKey::new();
-        {
-            let area = area.clone();
-            let model = Rc::clone(&model);
-            let dispatch = Rc::clone(&dispatch_action);
-            let promo_popover = promo_popover.clone();
-            key_ctrl.connect_key_pressed(move |_, key, _, mods| {
-                if mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK) {
-                    return glib::Propagation::Proceed;
-                }
-                let mut m = model.borrow_mut();
-                let orient = m.orientation;
-                match key {
-                    gdk::Key::Left => {
-                        m.interaction.move_cursor(-1, 0, orient);
-                        area.queue_draw();
-                        glib::Propagation::Stop
-                    }
-                    gdk::Key::Right => {
-                        m.interaction.move_cursor(1, 0, orient);
-                        area.queue_draw();
-                        glib::Propagation::Stop
-                    }
-                    gdk::Key::Up => {
-                        m.interaction.move_cursor(0, -1, orient);
-                        area.queue_draw();
-                        glib::Propagation::Stop
-                    }
-                    gdk::Key::Down => {
-                        m.interaction.move_cursor(0, 1, orient);
-                        area.queue_draw();
-                        glib::Propagation::Stop
-                    }
-                    gdk::Key::space | gdk::Key::Return | gdk::Key::KP_Enter => {
-                        if m.input_locked {
-                            return glib::Propagation::Stop;
-                        }
-                        let sq = m.interaction.cursor;
-                        let legal = m.legal_moves.clone();
-                        let action = m.interaction.select_or_move(sq, &legal);
-                        drop(m);
-                        dispatch(action);
-                        glib::Propagation::Stop
-                    }
-                    gdk::Key::Escape => {
-                        let had_promo = m.interaction.pending_promotion.is_some();
-                        m.right_preview = None;
-                        let consumed = m.interaction.escape_layer();
-                        drop(m);
-                        if had_promo || promo_popover.is_visible() {
-                            promo_popover.popdown();
-                        }
-                        area.queue_draw();
-                        if consumed {
-                            glib::Propagation::Stop
-                        } else {
-                            glib::Propagation::Proceed
-                        }
-                    }
-                    _ => glib::Propagation::Proceed,
-                }
-            });
-        }
-        area.add_controller(key_ctrl);
-
         Self {
             area,
             model,
             promo_popover,
+            promo_box,
+            dispatch_action,
             cursor_name,
             on_move,
             on_stage_width,
@@ -743,8 +661,115 @@ impl BoardWidget {
         &self.area
     }
 
-    pub fn has_focus(&self) -> bool {
-        self.area.has_focus()
+    /// Simulates a primary click on `sq`, exercising the same selection, move,
+    /// draw-mode, and promotion-popover pipeline as pointer input.
+    pub fn click_square(&self, sq: Square) {
+        unfocus_editable_in_window(&self.area);
+        let (action, ann_update) = {
+            let mut m = self.model.borrow_mut();
+            if m.draw_mode {
+                m.interaction.selected = None;
+                m.interaction.dragging = None;
+                m.interaction.right_drag_start = Some(sq);
+                let color = m.annotation_color;
+                let changed = m.interaction.finish_right_drag(sq, color);
+                let upd = changed.then(|| {
+                    (
+                        m.interaction.highlights.clone(),
+                        m.interaction.arrows.clone(),
+                    )
+                });
+                (BoardAction::None, upd)
+            } else if m.input_locked {
+                m.interaction.dragging = None;
+                m.interaction.selected = None;
+                (BoardAction::None, None)
+            } else {
+                let legal = m.legal_moves.clone();
+                (m.interaction.select_or_move(sq, &legal), None)
+            }
+        };
+        if let Some((hls, arrs)) = ann_update {
+            self.area.queue_draw();
+            if let Some(cb) = self.on_annotations.borrow().as_ref().cloned() {
+                cb(hls, arrs);
+            }
+        } else {
+            (self.dispatch_action)(action);
+        }
+    }
+
+    /// Clicks the real promotion button inside the open promotion popover.
+    pub fn select_promotion(&self, role: PieceRole) -> bool {
+        let want = match role {
+            PieceRole::Queen => "Promote to Queen",
+            PieceRole::Rook => "Promote to Rook",
+            PieceRole::Bishop => "Promote to Bishop",
+            PieceRole::Knight => "Promote to Knight",
+            _ => return false,
+        };
+        let mut child = self.promo_box.first_child();
+        while let Some(w) = child {
+            if let Ok(btn) = w.clone().downcast::<gtk::Button>()
+                && btn.tooltip_text().as_deref() == Some(want)
+            {
+                btn.emit_clicked();
+                return true;
+            }
+            child = w.next_sibling();
+        }
+        false
+    }
+
+    /// Simulates a right-click (`from == to`) or right-drag (`from != to`) annotation.
+    pub fn right_drag_squares(&self, from: Square, to: Square, color: AnnotationColor) {
+        unfocus_editable_in_window(&self.area);
+        let ann_update = {
+            let mut m = self.model.borrow_mut();
+            m.right_preview = None;
+            m.interaction.right_drag_start = Some(from);
+            let changed = m.interaction.finish_right_drag(to, color);
+            changed.then(|| {
+                (
+                    m.interaction.highlights.clone(),
+                    m.interaction.arrows.clone(),
+                )
+            })
+        };
+        self.area.queue_draw();
+        if let Some((hls, arrs)) = ann_update
+            && let Some(cb) = self.on_annotations.borrow().as_ref().cloned()
+        {
+            cb(hls, arrs);
+        }
+    }
+
+    pub fn is_promotion_open(&self) -> bool {
+        self.promo_popover.is_visible()
+    }
+
+    pub fn fen(&self) -> String {
+        self.model.borrow().fen.clone()
+    }
+
+    pub fn orientation(&self) -> Orientation {
+        self.model.borrow().orientation
+    }
+
+    pub fn annotations(&self) -> (Vec<Highlight>, Vec<Arrow>) {
+        let m = self.model.borrow();
+        (
+            m.interaction.highlights.clone(),
+            m.interaction.arrows.clone(),
+        )
+    }
+
+    pub fn is_input_locked(&self) -> bool {
+        self.model.borrow().input_locked
+    }
+
+    pub fn is_eval_bar_shown(&self) -> bool {
+        self.model.borrow().show_eval_bar
     }
 
     pub fn connect_move<F>(&self, callback: F)
@@ -773,21 +798,24 @@ impl BoardWidget {
 
     /// Updates visual/model fields. When `reset_interaction` is `false` (e.g.
     /// background engine/explorer/theme ticks), active drags, selections,
-    /// arrows, highlights, roving cursor, and any open promotion popover are
-    /// preserved intact.
+    /// arrows, highlights, and any open promotion popover are preserved intact.
     pub fn update<F>(&self, reset_interaction: bool, f: F)
     where
         F: FnOnce(&mut BoardRenderModel),
     {
-        let has_focus = self.area.has_focus();
-        let (coords, show_eval) = {
+        let (coords, show_eval, locked_now) = {
             let mut m = self.model.borrow_mut();
             f(&mut m);
-            m.interaction.keyboard_focus = has_focus;
+            m.interaction.keyboard_focus = false;
             if reset_interaction {
                 m.right_preview = None;
             }
-            (m.coords, m.show_eval_bar)
+            if m.input_locked {
+                m.interaction.selected = None;
+                m.interaction.dragging = None;
+                m.interaction.pending_promotion = None;
+            }
+            (m.coords, m.show_eval_bar, m.input_locked)
         };
         let w = self.area.width();
         let h = self.area.height();
@@ -800,7 +828,7 @@ impl BoardWidget {
                 }
             }
         }
-        if reset_interaction {
+        if reset_interaction || locked_now {
             set_cursor_cached(&self.area, &self.cursor_name, None);
             if self.promo_popover.is_visible() {
                 self.promo_popover.popdown();
@@ -1072,7 +1100,9 @@ fn draw_board(
             let _ = cr.fill();
         }
     }
-    if let Some(sel) = m.interaction.selected {
+    if !m.input_locked
+        && let Some(sel) = m.interaction.selected
+    {
         let (r, g, b) = colors.selected.to_floats();
         let (x, y, s) = geo.square_rect(sel, m.orientation);
         cr.set_source_rgba(r, g, b, 0.38);
@@ -1108,7 +1138,9 @@ fn draw_board(
     }
 
     // 4. Legal move targets for active selection + drag hover ring
-    if let Some(sel) = m.interaction.selected {
+    if !m.input_locked
+        && let Some(sel) = m.interaction.selected
+    {
         let targets = m.interaction.legal_targets_from(sel, &m.legal_moves);
         let drag_hover = m
             .interaction
@@ -1201,22 +1233,6 @@ fn draw_board(
             prev.color.rgb(),
             0.46,
         );
-    }
-
-    // 9. Crisp roving keyboard focus indicator
-    if m.interaction.keyboard_focus {
-        let (x, y, s) = geo.square_rect(m.interaction.cursor, m.orientation);
-        let (r, g, b) = m.palette.accent.to_floats();
-        let inset = 2.5;
-        cr.set_source_rgba(r, g, b, 0.95);
-        cr.set_line_width(3.0);
-        cr.rectangle(
-            x + inset,
-            y + inset,
-            (s - inset * 2.0).max(1.0),
-            (s - inset * 2.0).max(1.0),
-        );
-        let _ = cr.stroke();
     }
 
     // Release rounded board clip before drawing outside coordinates, frame, and lifted dragged piece

@@ -77,6 +77,14 @@ impl ThemeController {
     }
 }
 
+impl Drop for ThemeController {
+    fn drop(&mut self) {
+        if let Some(display) = gdk::Display::default() {
+            gtk::style_context_remove_provider_for_display(&display, &self.provider);
+        }
+    }
+}
+
 fn resolve_palette(mode: ThemeMode, omarchy: &OmarchyPalette) -> OmarchyPalette {
     match mode {
         ThemeMode::FollowOmarchy => omarchy.clone(),

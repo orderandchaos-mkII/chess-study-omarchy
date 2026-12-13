@@ -18,7 +18,8 @@ pub const MASTERS_COLLECTION: &str = "Lichess Masters";
 const EXPLORER_BASE: &str = "https://explorer.lichess.ovh/masters";
 const BROADCAST_LIST_URL: &str = "https://database.lichess.org/broadcast/list.txt";
 const BROADCAST_PREFIX: &str = "https://database.lichess.org/broadcast/lichess_db_broadcast_";
-pub(crate) const USER_AGENT: &str = "ChessStudy/0.1 (local desktop study; Lichess Masters Explorer)";
+pub(crate) const USER_AGENT: &str =
+    "ChessStudy/0.1 (local desktop study; Lichess Masters Explorer)";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MasterMove {
@@ -204,7 +205,9 @@ pub fn sync_broadcast_masters(
         state.month_label = month_label.clone();
         state.months_done = idx;
 
-        let prev = store::lichess_broadcast_archive(db_path, url).ok().flatten();
+        let prev = store::lichess_broadcast_archive(db_path, url)
+            .ok()
+            .flatten();
         let prev_covers_request = prev.as_ref().is_some_and(|p| {
             p.complete && p.min_elo <= min_elo && archive_speeds_cover(&p.speeds, &norm_speeds)
         });
@@ -251,7 +254,7 @@ pub fn sync_broadcast_masters(
             break;
         }
 
-        let mut child = Command::new(&zstd_bin)
+        let mut child = Command::new(zstd_bin)
             .args(["-d", "-c", "--"])
             .arg(&tmp.path)
             .stdout(Stdio::piped())
@@ -552,13 +555,9 @@ pub fn filter_and_clean_broadcast_game(
     }
     if !allowed_speeds.is_empty() {
         let control = game.headers.get("TimeControl").map(String::as_str);
-        let event = game
-            .headers
-            .get("Event")
-            .map(String::as_str)
-            .unwrap_or("");
+        let event = game.headers.get("Event").map(String::as_str).unwrap_or("");
         let cat = crate::time_control::classify_with_tournament(control, event, None).category;
-        if !allowed_speeds.iter().any(|s| s.eq_ignore_ascii_case(&cat)) {
+        if !allowed_speeds.iter().any(|s| s.eq_ignore_ascii_case(cat)) {
             return false;
         }
     }
@@ -831,8 +830,7 @@ fn run_curl(
         ("If-None-Match", if_none_match),
         ("If-Modified-Since", if_modified_since),
     ] {
-        if let Some(v) =
-            val.filter(|s| s.len() < 500 && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+        if let Some(v) = val.filter(|s| s.len() < 500 && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
         {
             cmd.args(["--header", &format!("{name}: {v}")]);
         }
@@ -984,14 +982,22 @@ https://database.lichess.org/broadcast/lichess_db_broadcast_2026-10.pgn.zst
         let classical_rapid = vec!["classical".to_string(), "rapid".to_string()];
         let blitz_only = vec!["blitz".to_string()];
         let mut g = chess::parse_games(raw.as_bytes()).unwrap().remove(0);
-        assert!(filter_and_clean_broadcast_game(&mut g, 2200, &classical_rapid));
+        assert!(filter_and_clean_broadcast_game(
+            &mut g,
+            2200,
+            &classical_rapid
+        ));
         assert_eq!(g.nodes[1].comment, "[%clk 1:39:58]");
         assert_eq!(g.nodes[4].comment, "[%clk 1:39:20]");
         assert!(g.nodes[4].nags.is_empty());
 
         // Time control filter rejects classical game when blitz-only is requested
         let mut tc_rej = chess::parse_games(raw.as_bytes()).unwrap().remove(0);
-        assert!(!filter_and_clean_broadcast_game(&mut tc_rej, 2200, &blitz_only));
+        assert!(!filter_and_clean_broadcast_game(
+            &mut tc_rej,
+            2200,
+            &blitz_only
+        ));
 
         // Below threshold is rejected
         let mut low = chess::parse_games(raw.as_bytes()).unwrap().remove(0);
@@ -1007,7 +1013,10 @@ https://database.lichess.org/broadcast/lichess_db_broadcast_2026-10.pgn.zst
             .headers
             .insert("Site".into(), "https://lichess.org/other".into());
         assert!(filter_and_clean_broadcast_game(&mut mirror, 2200, &[]));
-        assert_eq!(g.headers.get("SourceRecord"), mirror.headers.get("SourceRecord"));
+        assert_eq!(
+            g.headers.get("SourceRecord"),
+            mirror.headers.get("SourceRecord")
+        );
 
         // Archive speed coverage check
         assert!(archive_speeds_cover("classical,rapid", &classical_rapid));
@@ -1021,7 +1030,8 @@ https://database.lichess.org/broadcast/lichess_db_broadcast_2026-10.pgn.zst
 
     #[test]
     fn parses_http_cache_headers() {
-        let raw = "HTTP/2 200\r\netag: \"abc123\"\r\nLast-Modified: Wed, 01 Oct 2026 00:00:00 GMT\r\n";
+        let raw =
+            "HTTP/2 200\r\netag: \"abc123\"\r\nLast-Modified: Wed, 01 Oct 2026 00:00:00 GMT\r\n";
         let (etag, lm) = parse_cache_headers(raw);
         assert_eq!(etag.as_deref(), Some("\"abc123\""));
         assert_eq!(lm.as_deref(), Some("Wed, 01 Oct 2026 00:00:00 GMT"));

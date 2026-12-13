@@ -189,7 +189,7 @@ pub fn write_transaction(conn: &mut Connection) -> Result<rusqlite::Transaction<
         .map_err(err)
 }
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 19;
+pub const CURRENT_SCHEMA_VERSION: u32 = 20;
 
 pub fn initialize(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -341,7 +341,7 @@ pub fn initialize(path: &Path) -> Result<()> {
                    game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
                    side TEXT NOT NULL CHECK(side IN ('white','black')),
                    start_ply INTEGER NOT NULL DEFAULT 0,
-                   seconds INTEGER NOT NULL CHECK(seconds > 0),
+                   seconds INTEGER NOT NULL CHECK(seconds >= 0),
                    cursor INTEGER NOT NULL DEFAULT 0,
                    guessed_move TEXT,
                    audio_json TEXT,
@@ -447,6 +447,34 @@ pub fn initialize(path: &Path) -> Result<()> {
                    ON lichess_puzzle_attempts(puzzle_id, attempted_at DESC);
                  CREATE INDEX IF NOT EXISTS lichess_puzzle_attempts_time
                    ON lichess_puzzle_attempts(attempted_at DESC, id DESC);",
+            )
+            .map_err(err)?;
+        }
+        if version < 20 {
+            tx.execute_batch(
+                "CREATE TABLE master_sessions_new (
+                   id TEXT PRIMARY KEY,
+                   game_id INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+                   side TEXT NOT NULL CHECK(side IN ('white','black')),
+                   start_ply INTEGER NOT NULL DEFAULT 0,
+                   seconds INTEGER NOT NULL CHECK(seconds >= 0),
+                   cursor INTEGER NOT NULL DEFAULT 0,
+                   guessed_move TEXT,
+                   audio_json TEXT,
+                   revealed INTEGER NOT NULL DEFAULT 0,
+                   started_at INTEGER NOT NULL,
+                   review_json TEXT NOT NULL DEFAULT '[]',
+                   updated INTEGER NOT NULL
+                 );
+                 INSERT INTO master_sessions_new(
+                   id,game_id,side,start_ply,seconds,cursor,guessed_move,audio_json,revealed,started_at,review_json,updated
+                 )
+                 SELECT id,game_id,side,start_ply,seconds,cursor,guessed_move,audio_json,revealed,started_at,review_json,updated
+                 FROM master_sessions;
+                 DROP TABLE master_sessions;
+                 ALTER TABLE master_sessions_new RENAME TO master_sessions;
+                 CREATE INDEX IF NOT EXISTS master_sessions_updated
+                   ON master_sessions(updated DESC, id DESC);",
             )
             .map_err(err)?;
         }
@@ -624,16 +652,33 @@ fn conditions(f: &Filters, need_position: bool) -> Result<(String, Vec<Value>)> 
     if let Some(q) = f.query.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         let needle = q.to_lowercase();
         let needle_opening = needle.replace(['-', '_'], " ");
-        clauses.push(
-            "(instr(g.white_key,?)>0 OR instr(g.black_key,?)>0 OR instr(lower(g.eco),?)>0 OR instr(lower(g.event),?)>0 OR EXISTS(SELECT 1 FROM chesscom_games cg WHERE cg.game_id=g.id AND (instr(replace(replace(lower(cg.opening),'-',' '),'_',' '),?)>0 OR instr(lower(cg.opponent),?)>0)))"
-                .into(),
-        );
+        let mut or_parts = vec![
+            "instr(g.white_key,?)>0".to_string(),
+            "instr(g.black_key,?)>0".to_string(),
+            "instr(lower(g.eco),?)>0".to_string(),
+            "instr(lower(g.event),?)>0".to_string(),
+            "EXISTS(SELECT 1 FROM chesscom_games cg WHERE cg.game_id=g.id AND (instr(replace(replace(lower(cg.opening),'-',' '),'_',' '),?)>0 OR instr(lower(cg.opponent),?)>0))".to_string(),
+        ];
         values.push(needle.clone().into());
         values.push(needle.clone().into());
         values.push(needle.clone().into());
         values.push(needle.clone().into());
         values.push(needle_opening.into());
         values.push(needle.into());
+        for (lo, hi) in crate::openings::eco_ranges_matching_query(q) {
+            or_parts.push("(g.eco>=? AND g.eco<=?)".into());
+            values.push(lo.to_string().into());
+            values.push(hi.to_string().into());
+        }
+        let ecos = crate::openings::ecos_matching_query(q);
+        if !ecos.is_empty() {
+            let ph = vec!["?"; ecos.len()].join(",");
+            or_parts.push(format!("g.eco IN ({ph})"));
+            for eco in ecos {
+                values.push(eco.to_string().into());
+            }
+        }
+        clauses.push(format!("({})", or_parts.join(" OR ")));
     }
     for (field, op, value) in [
         ("eco", ">=", &f.eco_from),
@@ -1726,7 +1771,9 @@ pub fn backfill_source_records(
             )
             .map_err(err)?;
         let iter = stmt
-            .query_map([collection], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .query_map([collection], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
             .map_err(err)?;
         iter.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(err)?
@@ -1736,7 +1783,9 @@ pub fn backfill_source_records(
     }
     let mut existing: std::collections::HashSet<i64> = {
         let mut stmt = db
-            .prepare("SELECT source_record FROM games WHERE collection=?1 AND source_record IS NOT NULL")
+            .prepare(
+                "SELECT source_record FROM games WHERE collection=?1 AND source_record IS NOT NULL",
+            )
             .map_err(err)?;
         let iter = stmt
             .query_map([collection], |r| r.get::<_, i64>(0))
@@ -1758,8 +1807,11 @@ pub fn backfill_source_records(
         };
         let sr = compute(&game);
         if existing.insert(sr) {
-            tx.execute("UPDATE games SET source_record=?1 WHERE id=?2", params![sr, id])
-                .map_err(err)?;
+            tx.execute(
+                "UPDATE games SET source_record=?1 WHERE id=?2",
+                params![sr, id],
+            )
+            .map_err(err)?;
             updated += 1;
         } else {
             // Only remove duplicate mirror if it has no saved review.
@@ -1822,10 +1874,7 @@ pub fn lichess_broadcast_archive(
     .map_err(err)
 }
 
-pub fn save_lichess_broadcast_archive(
-    path: &Path,
-    rec: &LichessBroadcastArchive,
-) -> Result<()> {
+pub fn save_lichess_broadcast_archive(path: &Path, rec: &LichessBroadcastArchive) -> Result<()> {
     let mut db = open_with_timeout(path, Duration::from_secs(15))?;
     let tx = write_transaction(&mut db)?;
     tx.execute(
@@ -2023,7 +2072,10 @@ fn insert_game_with_options(
         .to_lowercase();
     let tx = db.savepoint().map_err(err)?;
     let source_record = h("SourceRecord").parse::<i64>().ok();
-    if !repair && dedup_source_record && let Some(source) = source_record {
+    if !repair
+        && dedup_source_record
+        && let Some(source) = source_record
+    {
         let exists: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM games WHERE collection=?1 AND source_record=?2)",
@@ -2706,7 +2758,7 @@ fn master_session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MasterSess
         game_id: r.get(1)?,
         side: r.get(2)?,
         start_ply: r.get::<_, i64>(3)?.max(0) as u64,
-        seconds: r.get::<_, i64>(4)?.max(1) as u64,
+        seconds: r.get::<_, i64>(4)?.max(0) as u64,
         cursor: r.get::<_, i64>(5)?.max(0) as u64,
         guessed_move: r.get(6)?,
         audio_json: r.get(7)?,
@@ -2723,9 +2775,6 @@ pub fn save_master_session(path: &Path, record: &MasterSessionRecord) -> Result<
     }
     if !matches!(record.side.as_str(), "white" | "black") {
         return Err("Master session side must be 'white' or 'black'".into());
-    }
-    if record.seconds == 0 {
-        return Err("Master session thinking time must be positive".into());
     }
     if let Some(audio) = record.audio_json.as_deref() {
         serde_json::from_str::<serde_json::Value>(audio).map_err(err)?;

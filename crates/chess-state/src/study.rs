@@ -1090,11 +1090,7 @@ mod tests {
         let a3 = st.play_uci("a2a3").unwrap(); // blunder from e5
         st.select_node(e4);
 
-        let pv = vec![
-            "g1f3".to_string(),
-            "b8c6".to_string(),
-            "f1b5".to_string(),
-        ];
+        let pv = vec!["g1f3".to_string(), "b8c6".to_string(), "f1b5".to_string()];
 
         // Click 1 on card: jumps to the blunder move without adding variation yet.
         assert!(!st.step_review_moment(a3, e5, &pv, 6, false));

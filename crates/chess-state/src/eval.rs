@@ -363,9 +363,7 @@ pub fn summarize_review(game: &Game, review: &Json) -> ReviewSummary {
                     _ => m["loss_cp"]
                         .as_i64()
                         .map(|cp| format!("−{:.1} pawns", cp as f64 / 100.0))
-                        .unwrap_or_else(|| {
-                            m["label"].as_str().unwrap_or("Eval swing").to_string()
-                        }),
+                        .unwrap_or_else(|| m["label"].as_str().unwrap_or("Eval swing").to_string()),
                 };
                 let is_error = matches!(g, MoveGrade::Mistake | MoveGrade::Blunder);
                 let mut refutation_pv = if is_error {

@@ -615,6 +615,10 @@ impl RepertoireView {
         &self.root
     }
 
+    pub fn board(&self) -> &BoardWidget {
+        &self.board
+    }
+
     pub fn set_layout(&self, stacked: bool, compact: bool) {
         self.is_narrow.set(stacked);
         if stacked {

@@ -175,6 +175,25 @@ pub fn show_preferences<F, G, H>(
     }
     theme_group.add(&coord_row);
     app_page.add(&theme_group);
+
+    let train_group = adw::PreferencesGroup::builder()
+        .title("Training")
+        .description("Pacing rules for deliberate calculation practice.")
+        .build();
+    let think_row = adw::SpinRow::with_range(0.0, 600.0, 15.0);
+    think_row.set_title("Guess the Move thinking timer (seconds)");
+    think_row.set_subtitle("Board stays locked until this countdown finishes (0 = no wait)");
+    think_row.set_value(config.borrow().guess_think_seconds.min(600) as f64);
+    {
+        let config = Rc::clone(&config);
+        let on_changed = Rc::clone(&on_changed);
+        think_row.connect_value_notify(move |row| {
+            config.borrow_mut().guess_think_seconds = row.value().round().clamp(0.0, 600.0) as u64;
+            on_changed();
+        });
+    }
+    train_group.add(&think_row);
+    app_page.add(&train_group);
     dialog.add(&app_page);
 
     // ── Page 2: Engine ───────────────────────────────────────────────────────
@@ -296,7 +315,7 @@ pub fn show_preferences<F, G, H>(
         .build();
     let audio_group = adw::PreferencesGroup::builder()
         .title("Sound &amp; Voice Notes")
-        .description("Local whisper-cli transcription is strictly optional.")
+        .description("Omarchy Superwhisper dictation works automatically on comment textareas; whisper-cli is an optional fallback.")
         .build();
 
     let sound_row = adw::SwitchRow::builder()
@@ -335,6 +354,16 @@ pub fn show_preferences<F, G, H>(
         .use_markup(false)
         .build();
     audio_group.add(&backend_row);
+
+    let sw_status = crate::superwhisper::detect_superwhisper()
+        .map(|p| format!("Detected: {}", p.display()))
+        .unwrap_or_else(|| "Not installed (Omarchy voice-to-text)".into());
+    let sw_row = adw::ActionRow::builder()
+        .title("Superwhisper")
+        .subtitle(sw_status)
+        .use_markup(false)
+        .build();
+    audio_group.add(&sw_row);
 
     let whisper_status = chess_audio::detect_whisper()
         .map(|p| format!("Detected: {}", p.display()))

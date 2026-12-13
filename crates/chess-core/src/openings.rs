@@ -9,6 +9,258 @@ pub struct OpeningRef {
     pub name: &'static str,
 }
 
+/// Curated opening family / major variation with inclusive ECO range for quick filtering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpeningFamily {
+    pub name: &'static str,
+    pub eco_from: &'static str,
+    pub eco_to: &'static str,
+    pub aliases: &'static str,
+}
+
+pub const OPENING_FAMILIES: &[OpeningFamily] = &[
+    OpeningFamily {
+        name: "Sicilian Defence",
+        eco_from: "B20",
+        eco_to: "B99",
+        aliases: "sicilian",
+    },
+    OpeningFamily {
+        name: "Sicilian · Najdorf",
+        eco_from: "B90",
+        eco_to: "B99",
+        aliases: "sicilian najdorf",
+    },
+    OpeningFamily {
+        name: "Sicilian · Dragon",
+        eco_from: "B70",
+        eco_to: "B79",
+        aliases: "sicilian dragon",
+    },
+    OpeningFamily {
+        name: "Sicilian · Scheveningen",
+        eco_from: "B80",
+        eco_to: "B89",
+        aliases: "sicilian scheveningen",
+    },
+    OpeningFamily {
+        name: "Sicilian · Classical",
+        eco_from: "B56",
+        eco_to: "B69",
+        aliases: "sicilian classical richter rauzer",
+    },
+    OpeningFamily {
+        name: "Sicilian · Sveshnikov",
+        eco_from: "B33",
+        eco_to: "B33",
+        aliases: "sicilian sveshnikov lasker pelikan",
+    },
+    OpeningFamily {
+        name: "Sicilian · Kan / Taimanov",
+        eco_from: "B40",
+        eco_to: "B49",
+        aliases: "sicilian kan taimanov paulsen",
+    },
+    OpeningFamily {
+        name: "Sicilian · Alapin / Closed",
+        eco_from: "B22",
+        eco_to: "B26",
+        aliases: "sicilian alapin closed",
+    },
+    OpeningFamily {
+        name: "French Defence",
+        eco_from: "C00",
+        eco_to: "C19",
+        aliases: "french winawer classical tarrasch advance",
+    },
+    OpeningFamily {
+        name: "Caro-Kann Defence",
+        eco_from: "B10",
+        eco_to: "B19",
+        aliases: "caro kann carokann",
+    },
+    OpeningFamily {
+        name: "Ruy Lopez (Spanish)",
+        eco_from: "C60",
+        eco_to: "C99",
+        aliases: "ruy lopez spanish berlin morphy marshall",
+    },
+    OpeningFamily {
+        name: "Italian Game",
+        eco_from: "C50",
+        eco_to: "C59",
+        aliases: "italian giuoco piano two knights evans",
+    },
+    OpeningFamily {
+        name: "Scotch Game",
+        eco_from: "C44",
+        eco_to: "C45",
+        aliases: "scotch",
+    },
+    OpeningFamily {
+        name: "Petrov Defence",
+        eco_from: "C42",
+        eco_to: "C43",
+        aliases: "petrov petroff russian",
+    },
+    OpeningFamily {
+        name: "Philidor Defence",
+        eco_from: "C41",
+        eco_to: "C41",
+        aliases: "philidor",
+    },
+    OpeningFamily {
+        name: "Vienna Game",
+        eco_from: "C25",
+        eco_to: "C29",
+        aliases: "vienna",
+    },
+    OpeningFamily {
+        name: "King's Gambit",
+        eco_from: "C30",
+        eco_to: "C39",
+        aliases: "kings gambit",
+    },
+    OpeningFamily {
+        name: "Scandinavian Defence",
+        eco_from: "B01",
+        eco_to: "B01",
+        aliases: "scandinavian center counter",
+    },
+    OpeningFamily {
+        name: "Alekhine's Defence",
+        eco_from: "B02",
+        eco_to: "B05",
+        aliases: "alekhine",
+    },
+    OpeningFamily {
+        name: "Pirc / Modern Defence",
+        eco_from: "B06",
+        eco_to: "B09",
+        aliases: "pirc modern robatsch",
+    },
+    OpeningFamily {
+        name: "Queen's Gambit Declined",
+        eco_from: "D30",
+        eco_to: "D69",
+        aliases: "queens gambit declined qgd tarrasch ragozin",
+    },
+    OpeningFamily {
+        name: "Queen's Gambit Accepted",
+        eco_from: "D20",
+        eco_to: "D29",
+        aliases: "queens gambit accepted qga",
+    },
+    OpeningFamily {
+        name: "Slav / Semi-Slav",
+        eco_from: "D10",
+        eco_to: "D19",
+        aliases: "slav semi slav meran",
+    },
+    OpeningFamily {
+        name: "Queen's Pawn / London",
+        eco_from: "D00",
+        eco_to: "D05",
+        aliases: "london colle trompowsky queens pawn",
+    },
+    OpeningFamily {
+        name: "Catalan Opening",
+        eco_from: "E01",
+        eco_to: "E09",
+        aliases: "catalan",
+    },
+    OpeningFamily {
+        name: "Nimzo-Indian Defence",
+        eco_from: "E20",
+        eco_to: "E59",
+        aliases: "nimzo indian nimzoindian",
+    },
+    OpeningFamily {
+        name: "Queen's Indian Defence",
+        eco_from: "E12",
+        eco_to: "E19",
+        aliases: "queens indian qid",
+    },
+    OpeningFamily {
+        name: "Bogo-Indian Defence",
+        eco_from: "E11",
+        eco_to: "E11",
+        aliases: "bogo indian",
+    },
+    OpeningFamily {
+        name: "King's Indian Defence",
+        eco_from: "E60",
+        eco_to: "E99",
+        aliases: "kings indian kid mar del plata samisch",
+    },
+    OpeningFamily {
+        name: "Grünfeld Defence",
+        eco_from: "D70",
+        eco_to: "D99",
+        aliases: "grunfeld gruenfeld",
+    },
+    OpeningFamily {
+        name: "Benoni / Benko",
+        eco_from: "A56",
+        eco_to: "A79",
+        aliases: "benoni benko volga",
+    },
+    OpeningFamily {
+        name: "Dutch Defence",
+        eco_from: "A80",
+        eco_to: "A99",
+        aliases: "dutch leningrad stonewall",
+    },
+    OpeningFamily {
+        name: "English Opening",
+        eco_from: "A10",
+        eco_to: "A39",
+        aliases: "english symmetrical reversed sicilian",
+    },
+    OpeningFamily {
+        name: "Reti / Flank Opening",
+        eco_from: "A04",
+        eco_to: "A09",
+        aliases: "reti flank kings indian attack",
+    },
+];
+
+/// Returns inclusive `(eco_from, eco_to)` ranges from `OPENING_FAMILIES` matching a free-text query.
+pub fn eco_ranges_matching_query(query: &str) -> Vec<(&'static str, &'static str)> {
+    let needle = normalize_key(query);
+    if needle.len() < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for fam in OPENING_FAMILIES {
+        let name_key = normalize_key(fam.name);
+        if name_key.contains(&needle) || fam.aliases.contains(&needle) {
+            let pair = (fam.eco_from, fam.eco_to);
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    out
+}
+
+/// Returns individual ECO codes from the embedded `openings.tsv` reference matching a free-text query.
+pub fn ecos_matching_query(query: &str) -> Vec<&'static str> {
+    let needle = normalize_key(query);
+    if needle.len() < 2 {
+        return Vec::new();
+    }
+    let mut out: Vec<&'static str> = Vec::new();
+    for entry in table().values() {
+        let name_key = normalize_key(entry.name);
+        if name_key.contains(&needle) && !out.contains(&entry.eco) {
+            out.push(entry.eco);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
 fn table() -> &'static HashMap<&'static str, OpeningRef> {
     static TABLE: OnceLock<HashMap<&'static str, OpeningRef>> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -253,5 +505,17 @@ mod tests {
         assert!(name_for_eco("C41").is_some_and(|n| n.contains("Philidor")));
         assert!(name_for_eco("").is_none());
         assert!(name_for_eco("ZZZ").is_none());
+    }
+
+    #[test]
+    fn opening_query_matches_eco_ranges_and_individual_codes() {
+        let najdorf = eco_ranges_matching_query("Najdorf");
+        assert!(najdorf.contains(&("B90", "B99")));
+        let caro = eco_ranges_matching_query("caro-kann");
+        assert!(caro.contains(&("B10", "B19")));
+        let spanish = eco_ranges_matching_query("Spanish");
+        assert!(spanish.contains(&("C60", "C99")));
+        let evans = ecos_matching_query("Evans Gambit");
+        assert!(evans.contains(&"C51"));
     }
 }
